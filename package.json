@@ -30,10 +30,10 @@
     "dsh": ">=0.2.0-rc.2"
   },
   "dependencies": {
-    "yaml": "^2.6.0"
+    "yaml": "^2"
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "^3.18.3"
+    "@deepseek-ai/schemastery": "^3"
   },
   "repository": {
     "type": "git",
