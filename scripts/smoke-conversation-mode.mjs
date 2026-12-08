@@ -156,6 +156,9 @@ const fireTurnEnd = (sessionId, failure) => {
   const handler = listeners.get('session/event')
   if (handler === undefined) throw new Error('engine did not subscribe to session/event')
   handler({ id: sessionId }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: failure } } })
+  // The engine defers out of the host's commit guard (a real setTimeout(0)),
+  // so pump the fake clock to fire it, then drain microtasks.
+  return advance(0)
 }
 
 // 1. the engine subscribes to the host event and wires the subagent lane
@@ -396,6 +399,150 @@ await settle()
 A('T5i a drained plan with no known reset does not release (no retry storm)',
   stormy.followed.length === beforeStorm,
   'resumes=' + (stormy.followed.length - beforeStorm) + ' over 60s')
+CFG.conversationModeStrategy = 'fallback'
+
+// 5j. B2: a session can be demoted AND parked. The sweep must leave it to the
+//     wake loop, or it double-resumes and steals a pacing slot.
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeEnabled = true
+CFG.conversationModeWakeBatch = 1
+CFG.conversationModeWakeIntervalMs = 600000
+CFG.conversationModeBuckets = 'zai:fiveHour'
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+const both = fakeAgent('both1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('both1', { code: 'QUOTA', message: 'quota' })   // step 1: demote to celestia
+await settle()
+fireTurnEnd('both1', { code: 'QUOTA', message: 'quota' })   // step 2: lane out → park
+await settle()
+A('T5j precondition: demoted and parked at once',
+  engine.inspect().demoted.some(d => d.sessionId === 'both1')
+  && engine.inspect().waiting.some(w => w.sessionId === 'both1'),
+  JSON.stringify({ d: engine.inspect().demoted.map(x => x.sessionId), w: engine.inspect().waiting.map(x => x.sessionId) }))
+const beforeBoth = both.followed.length
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+await advance(16000)
+await settle()
+A('T5j the sweep leaves a parked session to the wake loop (no double resume)',
+  both.followed.length === beforeBoth
+  && engine.inspect().waiting.some(w => w.sessionId === 'both1')
+  && engine.inspect().demoted.some(d => d.sessionId === 'both1'),
+  'followed=' + both.followed.length + '/' + beforeBoth
+    + ' waiting=' + JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)))
+
+// 5k. V9: an empty lane must write NO subagent policy event — the host throws
+//     on an empty allowedModels list, so a bad write would poison new sessions.
+CFG.conversationModeWakeIntervalMs = 4000
+const writesBefore = appended.filter(a => a.type === 'subagent/model-selection-policy').length
+CFG.conversationModeLane = ''
+listeners.get('agent/created')?.({ agent: fakeAgent('emptylane-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }) })
+A('T5k an empty lane writes no subagent policy event',
+  appended.filter(a => a.type === 'subagent/model-selection-policy').length === writesBefore,
+  'before=' + writesBefore + ' after=' + appended.filter(a => a.type === 'subagent/model-selection-policy').length)
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+
+// 5l. V8a: an unlimited plan reporting 100% is still HEALTHY — treating it as
+//     drained would strand every demotion on the metered model.
+setPlan('zai', 'fiveHour', { percent: 100, unlimited: true, resetsAt: new Date(NOW + 3600_000).toISOString() })
+const unl = fakeAgent('unl1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('unl1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5l precondition: it was demoted', unl.selection.model !== 'glm-5.3-flash')
+for (let i = 0; i < 4; i += 1) { await advance(16000); await settle() }
+A('T5l an unlimited plan counts as healthy so the sweep restores',
+  unl.selection.provider === 'zai-coding-cn' && unl.selection.model === 'glm-5.3-flash',
+  JSON.stringify(unl.selection))
+
+// 5m. V8b: vendors that report exhaustion in WORDS (no percent) must register
+//     as drained, and as healthy again when the wording clears.
+CFG.conversationModeStrategy = 'pause'
+setPlan('zai', 'fiveHour', { text: 'quota used up' })
+const wordy = fakeAgent('word1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('word1', { code: 'QUOTA', message: 'quota' })
+await settle()
+const wordyBefore = wordy.followed.length
+await advance(20000); await settle()
+A('T5m a word-only exhausted plan holds the conversation',
+  wordy.followed.length === wordyBefore, 'resumes=' + (wordy.followed.length - wordyBefore))
+setPlan('zai', 'fiveHour', { text: 'all good now — plenty left' })
+await advance(4000); await settle()
+A('T5m it releases once the wording clears', wordy.followed.length > wordyBefore)
+CFG.conversationModeStrategy = 'fallback'
+
+// 5n. V7: with no watched bucket there is nothing to wait for, so a parked
+//     conversation must still resume (this clause is its only release path).
+CFG.conversationModeStrategy = 'pause'
+CFG.conversationModeBuckets = ''
+CFG.conversationModeWakeIntervalMs = 4000
+CFG.conversationModeWakeBatch = 5
+for (const id of [...engine.inspect().waiting.map(w => w.sessionId)]) {
+  // drain anything still queued so this stage owns a wake slot
+  fakeAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+}
+await advance(4000); await settle()
+const nop = fakeAgent('nop1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('nop1', { code: 'QUOTA', message: 'quota' })
+await settle()
+const nopBefore = nop.followed.length
+await advance(8000); await settle()
+A('T5n with no watched bucket it resumes instead of waiting forever',
+  nop.followed.length > nopBefore, 'followed=' + nop.followed.length + '/' + nopBefore)
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeBuckets = 'zai:fiveHour'
+
+// 5o. RE-ENTRY: the host holds `entry.appending = true` across the whole
+//     `session/event` dispatch and throws "session append cannot reenter while
+//     another append is being published" on any append made from inside it
+//     (dsh-session/src/index.ts:960-962, 975-988). The engine's reaction is
+//     three appends — model.select, followup, and the durable demotion record
+//     — so it MUST leave the callback before acting.
+//
+//     This stage models that host rule: while the listener runs, every append
+//     the fake agent performs throws; once the listener returns, appends work
+//     again. If the engine still acted synchronously it would silently fail
+//     exactly as it does on the real host.
+let insideDispatch = false
+/** Install the host's re-entry tripwire on one agent. */
+function armTripwire(agent) {
+  const originalSelect = agent.model.select
+  const originalFollow = agent.followup
+  agent.model.select = function (next) {
+    if (insideDispatch) throw new Error('session append cannot reenter while another append is being published')
+    return originalSelect.call(agent.model, next)
+  }
+  agent.followup = function (message) {
+    if (insideDispatch) throw new Error('session append cannot reenter while another append is being published')
+    return originalFollow.call(agent, message)
+  }
+  return agent
+}
+for (const agent of [...agentsById.values()]) armTripwire(agent)
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeEnabled = true
+CFG.conversationModeBuckets = 'zai:fiveHour'
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+const reenter = armTripwire(fakeAgent('reentry-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }))
+insideDispatch = true
+listeners.get('session/event')?.({ id: 'reentry-1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA', message: 'quota' } } } })
+insideDispatch = false
+await advance(0)
+await settle()
+A('T5o the policy acts OUTSIDE the host commit guard (no re-entrant append)',
+  reenter.selection.provider === 'celestia' && reenter.selection.model === 'deepseek-v4.1-flash-1017',
+  JSON.stringify(reenter.selection))
+// Positive control: prove the tripwire is live, i.e. an append attempted while
+// the flag is raised really throws. Without this, a synchronous engine would
+// pass the assertion above by making no append at all.
+let tripwire = false
+// `reenter` was wrapped by the loop above, so its select honours the flag.
+insideDispatch = true
+try {
+  reenter.model.select({ provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+} catch (error) {
+  tripwire = /cannot reenter/.test(String(error))
+} finally {
+  insideDispatch = false
+}
+A('T5o the re-entry tripwire is live (an append during dispatch throws)', tripwire === true)
 CFG.conversationModeStrategy = 'fallback'
 
 // 6. rate limits (not quota) also park, and never demote
