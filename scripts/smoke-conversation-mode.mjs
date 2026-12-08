@@ -122,18 +122,15 @@ let subagentUpdate = null
 const appended = []
 function fakeSession(id) {
   const events = []
-  return {
+  const session = {
     id,
+    __events: events,
     get seq() { return events.length },
     eventAt(seq) { return events[seq] },
     append(type, data) { const e = { type, data }; events.push(e); appended.push({ id, type, data }); return e },
-    appendPluginRecord(type, data) {
-      const e = { type, data, ignorable: true }
-      events.push(e)
-      appended.push({ id, type, data, ignorable: true })
-      return events.length - 1
-    },
   }
+  // Deliberately NO appendPluginRecord method: the host has no such method.
+  return session
 }
 const ctx = {
   get(name) {
@@ -182,7 +179,18 @@ const CFG = {
   conversationModeWakeIntervalMs: 4000,
   conversationModeResumeText: '',
 }
-let engine = installConversationMode(ctx, ctx.logger(), () => CFG)
+// A package-level writer, like `@deepseek-ai/dsh-session`'s export. It is NOT
+// a method on Session; handing the engine a method would silently no-op and
+// the durable record would never be written.
+const hostAppendPluginRecord = (session, type, data) => {
+  const e = { type, data, ignorable: true }
+  session.__events.push(e)
+  appended.push({ id: session.id, type, data, ignorable: true })
+  return session.__events.length - 1
+}
+let engine = installConversationMode(ctx, ctx.logger(), () => CFG, {
+  appendPluginRecord: hostAppendPluginRecord,
+})
 const engineRef = { inspect: () => engine.inspect() }
 
 const fireTurnEnd = (sessionId, failure) => {
@@ -666,8 +674,10 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
     const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
     A('T11 the host half installs the engine with an unwrapping closure',
       /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
-        && /installConversationMode\(ctx, logger, modeConfig\)/.test(hostSource)
-        && !/installConversationMode\(ctx, logger, \(\) => config\)/.test(hostSource),
+        && /installConversationMode\(ctx, logger, modeConfig,/.test(hostSource)
+        && !/installConversationMode\(ctx, logger, \(\) => config/.test(hostSource)
+        // The durable writer is a package export, not a Session method.
+        && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
       'wiring checked')
   }
   A('T11 an unwrapped lane string survives parseLane',
@@ -693,11 +703,17 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   // A session whose log already carries the durable demotion record, sitting
   // on the metered model — exactly the shape after a restart.
   const rebooted = fakeAgent('reboot-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
-  rebooted.session.appendPluginRecord('plugin:conversation-mode/demoted', {
+  hostAppendPluginRecord(rebooted.session, 'plugin:conversation-mode/demoted', {
     provider: 'zai-coding-cn', model: 'glm-5.3-flash',
   })
+  // The demotion record must ACTUALLY exist on the session log (a writer that
+  // silently no-ops — e.g. calling a method the host does not have — would
+  // leave the replay below passing for the wrong reason).
+  A('T12 the durable record really reached the session log',
+    rebooted.session.__events.some(e => e.type === 'plugin:conversation-mode/demoted'
+      && e.ignorable === true), JSON.stringify(rebooted.session.__events.map(e => e.type)))
   // A fresh engine: new in-memory state, same host.
-  const coldEngine = installConversationMode(ctx, ctx.logger(), () => CFG)
+  const coldEngine = installConversationMode(ctx, ctx.logger(), () => CFG, { appendPluginRecord: hostAppendPluginRecord })
   engine.dispose() // supersede the previous installation, as a real re-apply does
   engine = coldEngine
   A('T12 a cold engine starts with no in-memory demotions',
@@ -708,6 +724,28 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
     JSON.stringify(rebooted.selection))
   A('T12 it also resumes the conversation', rebooted.followed.length >= 1,
     'followed=' + rebooted.followed.length)
+}
+
+// 12b. END TO END: let the ENGINE write the record, then prove a fresh engine
+//      can replay it. The earlier stage seeds the log by hand, so it stays
+//      green even when the writer is a silent no-op — this is the assertion
+//      that distinguishes a working writer from a dead one.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const written = fakeAgent('e2e-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  // Call the ACTIVE engine directly: earlier stages leave older installations
+  // wired to the same event, and an event fan-out would let a superseded one
+  // consume the failure.
+  await engine.handleFailure('e2e-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T12b the engine itself wrote the durable demotion record',
+    written.session.__events.some(e => e.type === 'plugin:conversation-mode/demoted'
+      && e.data.provider === 'zai-coding-cn' && e.data.model === 'glm-5.3-flash'),
+    JSON.stringify(written.session.__events.map(e => e.type)))
 }
 
 // 13. LOG SAFETY: every event this engine writes must survive the host's
