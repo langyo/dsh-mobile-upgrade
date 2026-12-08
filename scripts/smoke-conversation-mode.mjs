@@ -592,6 +592,55 @@ A('T9 empty lane parks instead of looping', engine.inspect().waiting.some(w => w
 // 10. cleanup disposers are registered (no timer leak across a plugin reload)
 A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.length)
 
+// 11. CONFIG SHAPE: a volatile field resolves to a REF, not a value.
+//     Reading it raw made parseLane/parseBuckets see an object, so the lane was
+//     always empty and the whole policy was dead in production — while every
+//     stage above (feeding a plain object) stayed green. This is the blind spot
+//     that let the defect through, so it is pinned against the real schema.
+{
+  const { createRequire } = await import('node:module')
+  const dshRequire = createRequire('/mnt/work/dsh/package.json')
+  const schemasteryMod = await import(dshRequire.resolve('@deepseek-ai/schemastery'))
+  const z = schemasteryMod.default ?? schemasteryMod
+  // Same nesting the plugin config uses: plain fields beside a volatile one.
+  const schema = z.object({
+    plain: z.string().default('p'),
+    vol: z.string().default('v').volatile(),
+  })
+  const resolved = schema({})
+  A('T11 a volatile field resolves to a ref, not a plain value',
+    resolved.plain === 'p'
+      && typeof resolved.vol === 'object' && typeof resolved.vol?.get === 'function',
+    'plain=' + typeof resolved.plain + ' vol=' + typeof resolved.vol)
+  // The unwrapper lib/index.js now applies before handing config to the engine.
+  const unwrap = value => (value !== null && typeof value === 'object' && typeof value.get === 'function'
+    ? value.get() : value)
+  A('T11 unwrapping yields the plain value the engine needs',
+    unwrap(resolved.vol) === 'v', 'unwrapped=' + JSON.stringify(unwrap(resolved.vol)))
+  // The host half must hand the engine UNWRAPPED values. Reading `config`
+  // raw is exactly the regression that made the policy inert, and the module
+  // cannot be imported here (it needs the dsh dependency tree), so assert the
+  // wiring at the source level: the engine is installed with an unwrapping
+  // closure, not with the raw config object.
+  {
+    const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+    A('T11 the host half installs the engine with an unwrapping closure',
+      /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+        && /installConversationMode\(ctx, logger, modeConfig\)/.test(hostSource)
+        && !/installConversationMode\(ctx, logger, \(\) => config\)/.test(hostSource),
+      'wiring checked')
+  }
+  A('T11 an unwrapped lane string survives parseLane',
+    (() => {
+      const probe = installConversationMode(ctx, ctx.logger(), () => ({
+        conversationModeEnabled: unwrap(resolved.plain) === 'p',
+        conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017',
+        conversationModeBuckets: 'zai:fiveHour',
+      }))
+      return probe.inspect().lane.length === 2
+    })())
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
