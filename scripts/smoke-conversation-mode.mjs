@@ -1578,6 +1578,106 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   cold4.dispose()
 }
 
+// 45. Publishing is for FRESH sessions only. The host emits `source: 'resume'`
+//     too, and imposing an allowlist on a resumed session would restrict what
+//     an existing conversation may select.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  const resumed = privateAgent('resume-45', { provider: 'personal/choice', model: 'my-model' })
+  resumed.session.header = { origin: 'main' }
+  const beforeResume = appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'resume-45').length
+  emitEvent('agent/created', { agent: resumed, source: 'resume' })
+  A('T45 a resumed session gets no allowlist',
+    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'resume-45').length === beforeResume)
+  const startup = privateAgent('start-45', { provider: 'personal/choice', model: 'my-model' })
+  startup.session.header = { origin: 'main' }
+  emitEvent('agent/created', { agent: startup, source: 'startup' })
+  A('T45 a startup session does get one (the gate is not a blanket off)',
+    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'start-45').length === 1)
+}
+
+// 46. Switching the policy OFF ends any open episode durably. Otherwise a later
+//     cold start replays the stale route over whatever the user chose since,
+//     and injects a resume — the exact defect class this PR keeps fixing.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const sw = privateAgent('sw-46', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const swMap = new Map([['sw-46', sw]])
+  const swCtx = {
+    get: (n) => (n === 'agents' ? { get: id => swMap.get(id), list: () => [...swMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(swCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: swCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const swEngine = installConversationMode(swCtx, swCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await swEngine.handleFailure('sw-46', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T46a demoted', sw.selection.provider === 'celestia', JSON.stringify(sw.selection))
+  // The user turns the policy off, then picks something else.
+  CFG.conversationModeEnabled = false
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 2; round += 1) { await advance(16000); await settle() }
+  A('T46 switching off retires the open episode',
+    sw.session.__events.some(e => e.type === 'plugin:conversation-mode/retired'),
+    JSON.stringify(sw.session.__events.map(e => e.type)))
+  sw.model.select({ provider: 'user/provider', model: 'pick-46' })
+  await settle()
+  const followedBefore = sw.followed.length
+  // A later restart must not replay the closed episode.
+  const cold46 = installConversationMode(swCtx, swCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  CFG.conversationModeEnabled = true
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  A('T46 and a later restart does not override that choice',
+    sw.selection.provider === 'user/provider', JSON.stringify(sw.selection))
+  A('T46 it injects no resume either', sw.followed.length === followedBefore,
+    'followed ' + followedBefore + '->' + sw.followed.length)
+  cold46.dispose()
+  swEngine.dispose()
+}
+
+// 47. On a host with no durable writer the record cannot be retired, so the
+//     cold sweep must still adopt it only ONCE — otherwise every sweep
+//     re-imposes it over a later choice.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = ''
+  const once = privateAgent('once-47', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  once.session.__events.push({
+    type: 'plugin:conversation-mode/demoted',
+    data: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    ignorable: true,
+  })
+  const onceMap = new Map([['once-47', once]])
+  // No writer on this host: an episode can never be retired.
+  const onceCtx = {
+    get: (n) => (n === 'agents' ? { get: id => onceMap.get(id), list: () => [...onceMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(onceCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: onceCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const onceEngine = installConversationMode(onceCtx, onceCtx.logger(), () => CFG,
+    { appendPluginRecord: null })
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  once.model.select({ provider: 'other-provider', model: 'user-pick-47' })
+  await settle()
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  A('T47 with no writer the record is still adopted only once',
+    once.selection.provider === 'other-provider', JSON.stringify(once.selection))
+  onceEngine.dispose()
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
