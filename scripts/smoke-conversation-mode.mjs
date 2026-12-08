@@ -1161,6 +1161,41 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeStrategy = 'fallback'
 }
 
+// 29. THE RELEASE, not the deadline. The backoff is only real if a waiter is
+//     still waiting when the tick fires before its deadline — asserting the
+//     stored `until` measures intent, and a healthy plan short-circuiting the
+//     predicate left the behaviour unobserved (the shipped default bucket is
+//     healthy almost always, so this is the production path).
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeWakeBatch = 50
+  CFG.conversationModeWakeIntervalMs = 1000
+  setPlan('zai', 'fiveHour', { percent: 5, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const held = fakeAgent('held-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  for (let strike = 0; strike < 3; strike += 1) {
+    await engine.handleFailure('held-1', { code: 'RATE_LIMIT', message: '429' })
+    await settle()
+  }
+  const entry = engine.inspect().waiting.find(w => w.sessionId === 'held-1')
+  const deadline = entry === undefined ? 0 : entry.until
+  const resumesBefore = held.followed.length
+  A('T29a precondition: it is parked with a future deadline', deadline > NOW,
+    'deadline in ' + (deadline - NOW) + 'ms')
+  // One tick lands strictly before the deadline.
+  await advance(CFG.conversationModeWakeIntervalMs)
+  await settle()
+  A('T29 a HEALTHY plan does not release a rate-limited waiter early',
+    held.followed.length === resumesBefore,
+    'resumes=' + (held.followed.length - resumesBefore) + ' deadline in ' + (deadline - NOW) + 'ms')
+  // Past the deadline it must go.
+  await advance(Math.max(1000, deadline - NOW + 1000))
+  await settle()
+  A('T29 it does resume once its own deadline passes',
+    held.followed.length > resumesBefore, 'resumes=' + (held.followed.length - resumesBefore))
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
