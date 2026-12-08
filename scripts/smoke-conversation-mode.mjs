@@ -218,7 +218,7 @@ const fireTurnEnd = (sessionId, failure) => {
   return advance(0)
 }
 
-// 1. the engine subscribes to the host event and wires the subagent lane
+// 1. the engine subscribes to the session event and governs every session
 A('T1 subscribes to session/event', hasListener('session/event'))
 await advance(0)
 // The engine publishes NOTHING for subagent routing: `allowedModels` is a
@@ -492,8 +492,10 @@ A('T5j the sweep leaves a parked session to the wake loop (no double resume)',
   'followed=' + both.followed.length + '/' + beforeBoth
     + ' waiting=' + JSON.stringify(engineRef.inspect().waiting.map(w => w.sessionId)))
 
-// 5k. V9: an empty lane must write NO subagent policy event — the host throws
-//     on an empty allowedModels list, so a bad write would poison new sessions.
+// 5k. Defensive: with an EMPTY lane the engine still must write no subagent
+//     policy event. It writes none under any lane (T1T/T18/T45), so this is a
+//     belt-and-braces check on the empty-lane shape rather than the primary
+//     assertion.
 CFG.conversationModeWakeIntervalMs = 4000
 const writesBefore = appended.filter(a => a.type === 'subagent/model-selection-policy').length
 CFG.conversationModeLane = ''
