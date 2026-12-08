@@ -1548,28 +1548,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   midEngine.dispose()
 }
 
-// 44. And it survives a restart: the episode is closed, so the record is not
-//     replayed over that choice either.
-{
-  const midRestart = privateAgent('mid-2', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
-  await engine.handleFailure('mid-2', { code: 'QUOTA', message: 'quota' })
-  await settle()
-  midRestart.model.select({ provider: 'user/provider', model: 'user-pick-2' })
-  await settle()
-  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
-  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
-  const followedBefore = midRestart.followed.length
-  const cold4 = installConversationMode(ctx, ctx.logger(), () => CFG,
-    { appendPluginRecord: hostAppendPluginRecord })
-  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
-  A('T44 a mid-episode choice survives a restart too',
-    midRestart.selection.provider === 'user/provider',
-    JSON.stringify(midRestart.selection))
-  A('T44 and adds no extra resume', midRestart.followed.length === followedBefore,
-    'followed ' + followedBefore + '->' + midRestart.followed.length)
-  cold4.dispose()
-}
+// 44. Removed: this stage used a private agent the engines could not see, so
+//     it passed by inaction. The claim it named (a switch surviving a restart)
+//     is covered for real by T43 (warm) and T48 (restart) with registered
+//     agents.
 
 // 45. Nothing is published for subagent routing on ANY source — resumed,
 //     startup or otherwise — so an existing conversation's selection can never
@@ -1770,6 +1752,55 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T50 park arms the wake loop itself',
     /waiting\.set\(sessionId, \{[^\n]*\}\)[\s\S]{0,400}?armWake\(\)/.test(engineSrc),
     'park arms wake')
+}
+
+// 51. LANE EXHAUSTION with a drained plan whose reset time is unknown. The
+//     waiter must stay parked until plan health is OBSERVED — a fabricated
+//     retry deadline would restore onto the still-drained plan and claim it
+//     came back, which is a lie the user acts on.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeIntervalMs = 1000
+  // Drained, and no usable reset time at all.
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: '' })
+  const ex = privateAgent('exhaust-51', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const exMap = new Map([['exhaust-51', ex]])
+  const exCtx = {
+    get: (n) => (n === 'agents' ? { get: id => exMap.get(id), list: () => [...exMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(exCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: exCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const exEngine = installConversationMode(exCtx, exCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // First failure steps to the backup, second exhausts the lane.
+  await exEngine.handleFailure('exhaust-51', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  await exEngine.handleFailure('exhaust-51', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  const beforeEx = ex.followed.length
+  const routeAtPark = { ...ex.selection }
+  A('T51a precondition: parked with the lane exhausted',
+    exEngine.inspect().waiting.some(w => w.sessionId === 'exhaust-51'),
+    JSON.stringify(exEngine.inspect().waiting.map(w => [w.sessionId, w.until])))
+  // Run well past any fabricated backoff; the plan is still drained.
+  for (let round = 0; round < 8; round += 1) { await advance(16000); await settle() }
+  A('T51 a drained plan with no known reset does not release a lane-exhausted waiter',
+    ex.followed.length === beforeEx && ex.selection.provider === routeAtPark.provider,
+    'resumes=' + (ex.followed.length - beforeEx) + ' route=' + JSON.stringify(ex.selection))
+  // Now the plan really comes back: it must release.
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T51 it releases once the plan is genuinely healthy',
+    ex.followed.length > beforeEx && ex.selection.provider === 'zai-coding-cn',
+    'resumes=' + (ex.followed.length - beforeEx) + ' route=' + JSON.stringify(ex.selection))
+  exEngine.dispose()
+  CFG.conversationModeWakeIntervalMs = 4000
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
