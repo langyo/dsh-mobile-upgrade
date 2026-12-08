@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// The build this bundle is. Kept in step with package.json by
 	// scripts/check-manifest.js, and surfaced in the settings row plus the
 	// self-update banner below so a device can always say what it runs.
-	var BUILD = "0.8.15";
+	var BUILD = "0.9.0";
 
 	// Most of what this plugin renders lives inside native host slots; the
 	// documented exceptions are the connection chip and card, the self-update
@@ -113,6 +113,22 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 //      follow the active theme instead of the old fixed near-black fill,
 //      and the shared probe toast rides the host's toast tokens; all of
 //      it degrades to the previous literals on a host without the tokens.
+// 15. list sync: the sidebar's history list is loaded by exactly one host
+//      call per connection generation, and when that one call fails or
+//      hangs the sidebar stays empty forever — the host folds the failure
+//      into a phase that never leaves "pending", and nothing on the page
+//      ever retries. This feature is the missing recovery loop: the list
+//      store's pending phase is watched, refreshList is re-driven on a
+//      stepped backoff (reset by a transport recovery, the browser's
+//      online event, or the page becoming visible), and the list POST —
+//      which the host sends with no deadline at all — gets a fetch-layer
+//      cap that doubles per consecutive timeout so a legitimately slow
+//      host is never cut short twice at the same point. The failure
+//      surfaces in the connection chip and card as one row with a
+//      retry-now button; as an unwedgeable last resort (an attempt this
+//      page never saw, so its fetch cannot be aborted), an idle page
+//      reloads itself once per cooldown under the self-update feature's
+//      idle rules.
 //
 // Optional features are toggled with localStorage keys (value "0" = off):
 //   mfx-restart  (default on) — the ⟳ restart button
@@ -123,6 +139,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 //   mfx-header   (default on) — the narrow-header collector pill + sheet
 //   mfx-listthrottle (default on) — the session-list render throttle
 //   mfx-conn     (default on) — the connection card with manual refresh
+//   mfx-listsync (default on) — the session-list watchdog with auto-resync
 // Without a localStorage override, this plugin's own settings section decides
 // the per-feature toggles (they take effect on next load).
 var namespaceFlags = null;
@@ -137,7 +154,8 @@ var NAMESPACE_FLAG_KEYS = {
 	agents: "agentsEnabled",
 	header: "headerEnabled",
 	listthrottle: "listThrottleEnabled",
-	conn: "connectionCardEnabled"
+	conn: "connectionCardEnabled",
+	listsync: "listSyncEnabled"
 };
 function flag(name, dflt) {
 	try {
@@ -675,6 +693,289 @@ function mfxTr(hans, hant, en) {
 			};
 		}
 
+		// ---------- 7a. list sync: the session-list watchdog ----------
+		// The sidebar's history list is loaded by exactly one host call per
+		// connection generation (session-manager refreshList → a POST to
+		// /api/session/list). When that one call fails — a lossy tunnel cuts
+		// it, a reverse proxy answers 504, the response never arrives — the
+		// manager folds the failure and stays there: the list store's phase
+		// never leaves "pending", the sidebar renders empty, and nothing on
+		// the page ever retries until the transport happens to bounce. The
+		// same call can also HANG: the host sends it with no abort signal
+		// and no deadline, so a wedged attempt holds the manager's
+		// single-flight slot forever, and not even the host's own
+		// generation reconnects can start a new pull while it holds one.
+		// On a large corpus both shapes are routine, and the user-facing
+		// story is "the sidebar is empty and stays empty".
+		//
+		// This feature is the missing recovery loop, plus the visibility
+		// the failure never had:
+		//
+		//   - Detection: the session-list store's arrival phase ("pending" =
+		//     never successfully loaded) is watched for the life of the
+		//     page; pending past a short grace is a stuck list.
+		//   - Sync: refreshList is re-driven on a stepped backoff (5s → 2min
+		//     with jitter), reset by a transport recovery edge, the browser's
+		//     online event, or the page becoming visible. The host's
+		//     single-flight makes double-driving harmless; the pending phase
+		//     makes it necessary.
+		//   - The hang: a fetch layer gives /api/session/list the deadline
+		//     the host never gave it. The cap starts at two minutes and
+		//     doubles per consecutive timeout — a busy host legitimately
+		//     needs longer, and cutting a six-minute build-up at the same
+		//     two-minute point would loop forever — resetting on any OK
+		//     answer. Aborting settles the manager's attempt, so the next
+		//     retry can actually start instead of re-joining the hung one.
+		//   - Visibility: the failure surfaces in the connection chip and
+		//     card (7b) as one row with a retry-now button — the same place
+		//     every other transport symptom lives. With the card feature
+		//     off, the loop still runs; it just has no pixels.
+		//   - Last resort: if the list has stayed pending for a long window
+		//     WITHOUT this page ever seeing the request — an attempt that
+		//     started before this patch installed, whose fetch cannot be
+		//     aborted — an idle page reloads itself once per cooldown,
+		//     under exactly the self-update feature's idle rules. A page
+		//     whose requests ARE visible never auto-reloads: its hung
+		//     attempt can be cut and re-driven, so a reload would only
+		//     throw away an open conversation.
+		var listWatch = null;
+		if (flag("listsync", true)) {
+			var LS_T = function (zh, hant, en) { return mfxTr(zh, hant, en); };
+			var LS_WARN_MS = 15000;           // quiet grace before anything speaks
+			var LS_ABORT_BASE_MS = 120000;    // first deadline for one list POST
+			var LS_ABORT_MAX_MS = 960000;     // deadline growth ceiling
+			var LS_BACKOFFS = [5000, 15000, 30000, 60000, 120000];
+			var LS_STUCK_NOFETCH_MS = 480000; // pending this long with no seen request
+			var LS_RELOAD_COOLDOWN_MS = 1800000;
+			var LS_RELOAD_KEY = "mfx-listsync-reload";
+			var LS_IDLE_MS = 45000;
+
+			// State shared with the fetch layer below. It lives on window so
+			// a plugin re-apply (a rebundled client reloading into the same
+			// page, where the install guard below keeps the ONE existing
+			// patch) keeps talking to the state object that patch writes,
+			// not to a fresh one nothing updates.
+			var lsShared = window.__mfxListSyncState;
+			if (!lsShared) {
+				lsShared = window.__mfxListSyncState = {
+					everSeen: false, // a wrapped list request ran on this page
+					inflight: false, // one is running right now
+					nextCapMs: 0     // deadline for the next attempt (0 = base)
+				};
+			}
+			if (!window.__mfxListAbortPatched) {
+				window.__mfxListAbortPatched = true;
+				var lsOrigFetch = window.fetch.bind(window);
+				window.fetch = function (input, init) {
+					var url = typeof input === "string" ? input : (input && input.url) || "";
+					var method = String((init && init.method) || (input && input.method) || "GET");
+					if (url.indexOf("/api/session/list") === -1 || method.toUpperCase() !== "POST") {
+						return lsOrigFetch(input, init);
+					}
+					var outer = init && init.signal ? init.signal : null;
+					var inner = new AbortController();
+					var onOuter = function () { inner.abort(outer.reason); };
+					if (outer) {
+						if (outer.aborted) inner.abort(outer.reason);
+						else outer.addEventListener("abort", onOuter);
+					}
+					var lsInit = {};
+					for (var k in (init || {})) lsInit[k] = init[k];
+					lsInit.signal = inner.signal;
+					var cap = lsShared.nextCapMs > 0
+						? Math.min(LS_ABORT_MAX_MS, lsShared.nextCapMs) : LS_ABORT_BASE_MS;
+					lsShared.everSeen = true;
+					lsShared.inflight = true;
+					var timer = setTimeout(function () {
+						inner.abort(new Error("mfx-list-sync: list request cap " + Math.round(cap / 1000) + "s"));
+						lsShared.nextCapMs = Math.min(LS_ABORT_MAX_MS, cap * 2);
+					}, cap);
+					var finish = function () {
+						clearTimeout(timer);
+						lsShared.inflight = false;
+						if (outer) outer.removeEventListener("abort", onOuter);
+					};
+					return lsOrigFetch(input, lsInit).then(
+						function (res) {
+							finish();
+							if (res && res.ok) lsShared.nextCapMs = 0;
+							return res;
+						},
+						function (err) { finish(); throw err; }
+					);
+				};
+			}
+
+			var lsSvc = ctx.sessions || null;
+			var lsPhase = null;        // last seen list-store phase
+			var lsPendingSince = 0;    // when the current pending episode began
+			var lsAttempts = 0;        // recovery attempts this episode
+			var lsNextAttemptAt = 0;
+			var lsLastError = "";      // manager's folded failure code, if any
+			var lsLastInput = Date.now(); // last pointer/key activity (idle rules; boot counts as touch)
+
+			function lsManagerSnap() {
+				try {
+					var m = lsSvc && lsSvc.manager;
+					if (m && typeof m.getListSnapshot === "function") return m.getListSnapshot() || null;
+				} catch (e) {}
+				return null;
+			}
+			function lsNoteInput() { lsLastInput = Date.now(); }
+			document.addEventListener("pointerdown", lsNoteInput, true);
+			document.addEventListener("keydown", lsNoteInput, true);
+			function lsReadReloadStamp() {
+				try { return parseInt(sessionStorage.getItem(LS_RELOAD_KEY) || "0", 10) || 0; } catch (e) { return 0; }
+			}
+			function lsIdle() {
+				if (document.hidden) return false;
+				if (Date.now() - lsLastInput < LS_IDLE_MS) return false;
+				var el = document.activeElement;
+				if (el && (/^(INPUT|TEXTAREA)$/.test(el.tagName) || el.isContentEditable === true)) return false;
+				return true;
+			}
+
+			function lsTickOnce() {
+				var snap = null;
+				try {
+					snap = lsSvc && lsSvc.list && lsSvc.list.getSnapshot ? lsSvc.list.getSnapshot() : null;
+				} catch (e) {}
+				var phase = snap ? snap.phase : null;
+				var now = Date.now();
+				if (phase === "ready") {
+					if (lsPhase === "pending") {
+						try {
+							console.info("[dsh-mobile-upgrade] list sync: session list ready after "
+								+ Math.round((now - lsPendingSince) / 1000) + "s, "
+								+ (snap.ids ? snap.ids.length : "?") + " rows");
+						} catch (e) {}
+					}
+					lsPhase = "ready";
+					lsAttempts = 0;
+					lsNextAttemptAt = 0;
+					lsLastError = "";
+					return;
+				}
+				if (phase !== "pending") return; // no store yet: the host is still booting
+				if (lsPhase !== "pending") {
+					lsPhase = "pending";
+					lsPendingSince = now;
+					lsAttempts = 0;
+					lsLastError = "";
+					lsNextAttemptAt = now; // first attempt immediately
+				}
+				var mgr = lsManagerSnap();
+				lsLastError = mgr && mgr.error && mgr.error.code ? String(mgr.error.code) : "";
+				// "An attempt is running" means a wrapped list fetch is
+				// actually on the wire — NOT the manager's listState: the
+				// host leaves that at "loading" whenever a pull dies without
+				// a folded RemoteFailure (a proxy 504 cut, our own deadline
+				// abort), which is exactly the stuck shape this loop exists
+				// to re-drive. A "loading" manager with nothing on the wire
+				// is a dead attempt, and it must retry.
+				if (!lsShared.inflight && now >= lsNextAttemptAt) {
+					lsAttempts += 1;
+					var gap = LS_BACKOFFS[Math.min(lsAttempts - 1, LS_BACKOFFS.length - 1)];
+					lsNextAttemptAt = now + Math.round(gap * (0.75 + Math.random() * 0.5));
+					var p;
+					try { p = lsSvc.refreshList(); } catch (e) { p = null; }
+					// The manager folds its own failures; a throw here means
+					// the transport rejected outright — the backoff loop is
+					// the response, never an unhandled rejection.
+					Promise.resolve(p).catch(function (err) {
+						try {
+							console.info("[dsh-mobile-upgrade] list sync: attempt " + lsAttempts
+								+ " failed: " + ((err && err.message) || err));
+						} catch (e) {}
+					});
+				}
+				// Last-resort reload, only for a request this page never saw
+				// (nothing of it is abortable — the manager's slot is held by
+				// an attempt installed before this patch), only while idle,
+				// once per cooldown. No stamp at all means never reloaded:
+				// a page that opens straight into an unwedgeable hang waits
+				// for the stuck window, not for a full cooldown epoch.
+				var lastReload = lsReadReloadStamp();
+				if (!lsShared.everSeen && now - lsPendingSince >= LS_STUCK_NOFETCH_MS
+					&& lsIdle()
+					&& (lastReload === 0 || now - lastReload >= LS_RELOAD_COOLDOWN_MS)) {
+					try { sessionStorage.setItem(LS_RELOAD_KEY, String(now)); } catch (e) {}
+					try { console.warn("[dsh-mobile-upgrade] list sync: unwedgeable hung list request, reloading the idle page"); } catch (e) {}
+					location.reload();
+				}
+			}
+			setInterval(function () {
+				try { lsTickOnce(); } catch (e) {}
+			}, 1000);
+			// Recovery triggers: a fresh generation re-drives the host's own
+			// pull, so ours should not lag behind it; the browser coming
+			// online or the page becoming visible are the moments a tunnel
+			// path typically returns.
+			function lsForceRetry() { lsNextAttemptAt = 0; }
+			(function () {
+				var conn = null;
+				try { if (typeof ctx.get === "function") conn = ctx.get("connection"); } catch (e) {}
+				if (!conn && ctx.connection) conn = ctx.connection;
+				if (conn && conn.state && typeof conn.state.subscribe === "function") {
+					conn.state.subscribe(function () {
+						try {
+							if (conn.state.getSnapshot() === "connected") lsForceRetry();
+						} catch (e) {}
+					});
+				}
+			})();
+			window.addEventListener("online", lsForceRetry);
+			document.addEventListener("visibilitychange", function () {
+				if (!document.hidden) lsForceRetry();
+			});
+
+			listWatch = {
+				t: LS_T,
+				// Read by the connection card's render tick (7b): the whole
+				// stuck-list story in one object, or { active: false } while
+				// the list has loaded (or the grace has not elapsed). t rides
+				// along because the card reads the snapshot alone (the same
+				// pattern the net watch uses) — a snapshot without it would
+				// throw inside the card's render.
+				snapshot: function () {
+					if (lsPhase !== "pending") return { active: false, t: LS_T };
+					var ms = Date.now() - lsPendingSince;
+					if (ms < LS_WARN_MS) return { active: false, t: LS_T };
+					var mgr = lsManagerSnap();
+					return {
+						t: LS_T,
+						active: true,
+						waitedSec: Math.round(ms / 1000),
+						attempts: lsAttempts,
+						inflightNow: lsShared.inflight,
+						error: mgr && mgr.error && mgr.error.code ? String(mgr.error.code) : "",
+						reloadHint: !lsShared.everSeen && ms >= LS_STUCK_NOFETCH_MS
+					};
+				},
+				// The card's retry-now button: the next tick (or this one)
+				// starts a fresh attempt; the host's single-flight merges it
+				// with anything already running.
+				retryNow: function () {
+					lsForceRetry();
+					try { lsTickOnce(); } catch (e) {}
+				}
+			};
+			window.__mfxListSyncDebug = function () {
+				return {
+					phase: lsPhase,
+					pendingMs: lsPhase === "pending" ? Date.now() - lsPendingSince : 0,
+					attempts: lsAttempts,
+					nextAttemptIn: Math.max(0, lsNextAttemptAt - Date.now()),
+					lastError: lsLastError,
+					fetch: {
+						everSeen: lsShared.everSeen,
+						inflight: lsShared.inflight,
+						nextCapMs: lsShared.nextCapMs
+					}
+				};
+			};
+		}
+
 		// ---------- 7b. connection card: hover-kept status popup with manual refresh ----------
 		// The host's own control is CSS-module-classed and React-rendered,
 		// both of which fail exactly when this matters: a wedged host stops
@@ -820,6 +1121,21 @@ function mfxTr(hans, hant, en) {
 				"  animation: mfx-conn-pulse .9s ease-in-out infinite; }",
 				"#mfx-conn-card .mfx-probe-light[data-state=\"ok\"] { background: #54b26a; }",
 				"#mfx-conn-card .mfx-probe-light[data-state=\"dead\"] { background: #d65850; }",
+				// The session-list sync row (7a): one line between the body
+				// and the network section, hidden entirely while the list
+				// store reports a successful load (or while 7a is off).
+				"#mfx-conn-card .mfx-conn-sync { display: none; margin: 0 0 12px; }",
+				"#mfx-conn-card .mfx-conn-sync[data-on=\"1\"] { display: block; }",
+				"#mfx-conn-card .mfx-conn-syncrow { display: flex; align-items: center; gap: 8px;",
+				"  font-size: 12px; line-height: 18px; min-width: 0;",
+				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
+				"#mfx-conn-card .mfx-conn-synctext { flex: 1; min-width: 0;",
+				"  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+				"#mfx-conn-card .mfx-conn-syncbtn { flex: none; height: 26px; padding: 0 10px;",
+				"  border-radius: 8px; border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4));",
+				"  background: transparent; color: var(--dsw-alias-label-primary, #eee);",
+				"  font-family: inherit; font-size: 12px; line-height: 16px; cursor: pointer; }",
+				"#mfx-conn-card .mfx-conn-syncbtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,.08)); }",
 				"#mfx-conn-card .mfx-conn-netlist { max-height: 132px; overflow-y: auto;",
 				"  overscroll-behavior: contain; font-size: 11px; line-height: 17px;",
 				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
@@ -867,6 +1183,27 @@ function mfxTr(hans, hant, en) {
 			connHead.appendChild(connX);
 			var connBody = document.createElement("div");
 			connBody.className = "mfx-conn-body";
+			// The session-list sync row (7a): the stuck-list story with its
+			// own retry-now button. Hidden entirely while the list store
+			// reports a successful load (or while the list-sync feature is
+			// off — then listWatch is null and the row never turns on).
+			var connSync = document.createElement("div");
+			connSync.className = "mfx-conn-sync";
+			connSync.setAttribute("data-on", "0");
+			var connSyncRow = document.createElement("div");
+			connSyncRow.className = "mfx-conn-syncrow";
+			var connSyncText = document.createElement("span");
+			connSyncText.className = "mfx-conn-synctext";
+			var connSyncBtn = document.createElement("button");
+			connSyncBtn.type = "button";
+			connSyncBtn.className = "mfx-conn-syncbtn";
+			connSyncRow.appendChild(connSyncText);
+			connSyncRow.appendChild(connSyncBtn);
+			connSync.appendChild(connSyncRow);
+			connSyncBtn.addEventListener("click", function (e) {
+				e.stopPropagation();
+				try { if (listWatch && listWatch.retryNow) listWatch.retryNow(); } catch (err) {}
+			});
 			// The network section: the stuck/failed request list the old
 			// composer chip used to carry as a hover tooltip, plus the
 			// liveness probe. Hidden entirely while the watch reports
@@ -916,6 +1253,7 @@ function mfxTr(hans, hant, en) {
 			connActions.appendChild(connRefreshBtn);
 			connCard.appendChild(connHead);
 			connCard.appendChild(connBody);
+			connCard.appendChild(connSync);
 			connCard.appendChild(connNet);
 			connCard.appendChild(connActions);
 			overlayMount(connChip);
@@ -953,18 +1291,26 @@ function mfxTr(hans, hant, en) {
 				// from the fetch wrapper, and age out as they expire.
 				var net = null;
 				try { net = netWatch ? netWatch.snapshot() : null; } catch (e) { net = null; }
+				// The session-list watchdog (7a) is read the same way: live
+				// on every render tick, no wiring from the recovery loop.
+				var ls = null;
+				try { ls = listWatch ? listWatch.snapshot() : null; } catch (e) { ls = null; }
+				var listBad = !!(ls && ls.active);
 				// Net warnings only speak while the transport itself is up —
 				// during an outage the transport states own the chip and the
 				// card, and the failure rows are its symptoms, not news. A
 				// latched alarm keeps speaking even after its evidence rows
 				// age out (it clears only by a successful probe or recovery).
+				// A stuck session list speaks in the same window — it is the
+				// one failure the user can actually name — but stays a soft
+				// tone: the transport is up and retries are running.
 				var netWarn = eff === "connected" && (connAlarm || !!(net && net.warn));
 				var netAlarm = !!(netWarn && connAlarm);
 				var netProbing = !!(net && net.probing);
 				connChip.setAttribute("data-state", eff);
-				connChip.setAttribute("data-on", (eff !== "connected" || netWarn) ? "1" : "0");
+				connChip.setAttribute("data-on", (eff !== "connected" || netWarn || listBad) ? "1" : "0");
 				connChip.setAttribute("data-net",
-					netAlarm ? "err" : (netWarn ? "soft" : "0"));
+					netAlarm ? "err" : ((netWarn || listBad) ? "soft" : "0"));
 				connChip.setAttribute("aria-expanded", connCardOpen ? "true" : "false");
 				if (eff === "connected" && netWarn) {
 					// Transport healthy, requests not: name the state, never
@@ -974,6 +1320,8 @@ function mfxTr(hans, hant, en) {
 						: net && net.stuck.length > 0
 						? net.t("有请求卡住", "有請求卡住", "Requests stuck")
 						: net.t("有请求失败", "有請求失敗", "Requests failing");
+				} else if (eff === "connected" && listBad) {
+					connChipLabel.textContent = ls.t("会话列表未加载", "會話清單未載入", "Session list not loaded");
 				} else {
 					connChipLabel.textContent = eff === "disconnected"
 						? connT("连接已断开", "連線已斷開", "Disconnected")
@@ -1100,6 +1448,32 @@ function mfxTr(hans, hant, en) {
 							row.title = lines[ri].p;
 							connNetList.appendChild(row);
 						}
+					}
+				}
+				// The sync row: rebuilt every tick while it is visible (it is
+				// one text node — cheap), hidden the moment the list store
+				// reports a successful load. The retry count is the one
+				// number this card shows anywhere: it is the recovery loop's
+				// own progress, not an occurrence count of failures.
+				if (ls) {
+					connSync.setAttribute("data-on", listBad ? "1" : "0");
+					if (listBad) {
+						var txt = ls.t("会话列表未加载", "會話清單未載入", "Session list not loaded");
+						if (ls.attempts > 0) {
+							txt += " · " + ls.t("已重试 ", "已重試 ", "retried ") + ls.attempts
+								+ ls.t(" 次", " 次", "×");
+						}
+						if (ls.error) txt += " · " + ls.error;
+						txt += ls.inflightNow
+							? " · " + ls.t("正在加载…", "正在載入…", "loading…")
+							: " · " + ls.waitedSec + "s";
+						if (ls.reloadHint) {
+							txt += " · " + ls.t("长时间无进展——建议手动刷新页面",
+								"長時間無進展——建議手動重新整理頁面",
+								"no progress for a long while — a manual refresh is advised");
+						}
+						connSyncText.textContent = txt;
+						connSyncBtn.textContent = "⟳ " + ls.t("重试", "重試", "Retry");
 					}
 				}
 				connCard.setAttribute("data-open", connCardOpen ? "1" : "0");

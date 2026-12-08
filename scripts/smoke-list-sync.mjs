@@ -1,0 +1,330 @@
+#!/usr/bin/env node
+/**
+ * Deterministic behavioral smoke for the list-sync watchdog (client section 7a).
+ *
+ * The host is modeled faithfully against the installed dsh client sources:
+ * `refreshList` POSTs `/api/session/list` through `window.fetch`; on transport
+ * rejection or a non-OK answer the session manager rethrows (or folds) with its
+ * listState left at "loading" and the list store's phase at "pending" — exactly
+ * the stuck shape the watchdog exists to re-drive. The manager single-flights,
+ * so a retry while a pull hangs returns the same promise and creates no new
+ * fetch.
+ *
+ * Time is a manual clock: `Date.now()` is faked, every timer is recorded and
+ * pumped by `advance(ms)`, so minutes of backoff, the 120s request cap and the
+ * 8-minute reload window run in well under a second, with no flaky timings.
+ *
+ * Dependency-free (node builtins only), like the rest of `npm run check`.
+ */
+
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const src = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+
+let failures = 0
+function A(name, cond, extra) {
+  if (!cond) { failures++; console.error('FAIL: ' + name + (extra ? ' (' + extra + ')' : '')) }
+  else console.log('ok: ' + name)
+}
+
+// ---- manual clock -----------------------------------------------------------
+
+let NOW = 0
+const realDateNow = Date.now
+Date.now = () => NOW
+const timers = new Map()
+let timerSeq = 0
+globalThis.setInterval = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms, at: NOW + ms, interval: true }); return id }
+globalThis.setTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms, at: NOW + ms, interval: false }); return id }
+globalThis.clearTimeout = (id) => { timers.delete(id) }
+function advance(ms) {
+  const end = NOW + ms
+  for (;;) {
+    let at = Infinity
+    let id = null
+    for (const [key, t] of timers) {
+      if (t.at <= end && t.at < at) { at = t.at; id = key }
+    }
+    if (id === null) break
+    NOW = Math.max(NOW, timers.get(id).at)
+    const t = timers.get(id)
+    if (t.interval) t.at = NOW + t.ms
+    else timers.delete(id)
+    try { t.fn() } catch { /* features swallow their own */ }
+  }
+  NOW = end
+}
+
+// ---- browser stubs ----------------------------------------------------------
+
+const listeners = new Map()
+function addEL(target, type, fn) {
+  if (!listeners.has(target)) listeners.set(target, new Map())
+  const m = listeners.get(target)
+  if (!m.has(type)) m.set(type, [])
+  m.get(type).push(fn)
+}
+function fire(target, type, ev) {
+  const m = listeners.get(target)
+  if (m && m.has(type)) for (const fn of m.get(type).slice()) fn(ev || {})
+}
+class FakeAbortController {
+  constructor() {
+    this.signal = {
+      aborted: false, reason: undefined, ls: [],
+      addEventListener(t, fn) { this.ls.push(fn) },
+      removeEventListener(t, fn) { const i = this.ls.indexOf(fn); if (i >= 0) this.ls.splice(i, 1) },
+    }
+  }
+  abort(reason) {
+    if (this.signal.aborted) return
+    this.signal.aborted = true
+    this.signal.reason = reason
+    for (const fn of this.signal.ls.slice()) fn()
+  }
+}
+function makeEl() {
+  const t = { style: {}, dataset: {}, children: [], textContent: '', value: '' }
+  return new Proxy(t, {
+    get(o, p) {
+      if (p === 'firstChild') return o.children[0] || null
+      if (p === 'removeChild') return (c) => { const i = o.children.indexOf(c); if (i >= 0) o.children.splice(i, 1); return c }
+      if (p in o) return o[p]
+      return (...a) => { if (p === 'appendChild') { o.children.push(a[0]) } return undefined }
+    },
+    set(o, p, v) { o[p] = v; return true },
+  })
+}
+const windowStub = {
+  localStorage: { getItem: () => null },
+  addEventListener: (t, f) => addEL(windowStub, t, f),
+  removeEventListener: () => {},
+  __ModuleLoader__: {
+    load(mod) {
+      windowStub.__mfxModule = mod.factory((n) => {
+        if (n === 'react') return { createElement: () => null }
+        throw new Error('unexpected require ' + n)
+      })
+    },
+  },
+}
+windowStub.fetch = null
+globalThis.window = windowStub
+globalThis.document = new Proxy({
+  addEventListener: (t, f) => addEL(document, t, f),
+  removeEventListener: () => {},
+  hidden: false, activeElement: null,
+  querySelector: () => null, querySelectorAll: () => [], getElementById: () => null,
+  documentElement: makeEl(), body: makeEl(), head: { appendChild() {} },
+  createElement: () => makeEl(), createTextNode: (v) => ({ nodeValue: v }),
+}, { get(t, p) { if (p in t) return t[p]; return undefined } })
+globalThis.location = { reload: () => { windowStub.__reloads = (windowStub.__reloads || 0) + 1 } }
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
+globalThis.sessionStorage = {
+  store: {},
+  getItem(k) { return this.store[k] ?? null },
+  setItem(k, v) { this.store[k] = String(v) },
+}
+globalThis.AbortController = FakeAbortController
+
+const logs = []
+console.info = (...a) => logs.push(['info', a.join(' ')])
+console.warn = (...a) => logs.push(['warn', a.join(' ')])
+
+// ---- host faces (faithful model) --------------------------------------------
+
+let listPhase = 'pending'
+let listIds = []
+let mgrState = 'idle'
+let mgrError = null
+let refreshCalls = 0
+let inflightRefresh = null
+let listFetchShouldSucceed = false
+let settleAfterMs = null
+const rawSettled = []
+const listSubs = []
+const connSubs = []
+let connStateSnap = 'disconnected'
+
+const rawFetch = (input, init) => {
+  const url = typeof input === 'string' ? input : input.url
+  if (url.indexOf('/api/session/list') === -1) return Promise.resolve({ ok: true, json: async () => ({}) })
+  if (listFetchShouldSucceed) { rawSettled.push('ok'); return Promise.resolve({ ok: true, json: async () => ({}) }) }
+  return new Promise((res, rej) => {
+    init.signal.addEventListener('abort', () => {
+      rawSettled.push('aborted')
+      rej(new Error('aborted: ' + ((init.signal.reason && init.signal.reason.message) || '')))
+    })
+    if (settleAfterMs !== null) {
+      setTimeout(() => {
+        if (!init.signal.aborted) { rawSettled.push('504'); res({ ok: false, status: 504 }) }
+      }, settleAfterMs)
+    }
+  })
+}
+windowStub.fetch = rawFetch
+
+function notify() { for (const fn of listSubs) try { fn() } catch { /* stub */ } }
+
+const sessionsFace = {
+  list: {
+    getSnapshot: () => ({ ids: listIds, byId: {}, phase: listPhase, projectionsBySession: {} }),
+    subscribe: (fn) => { listSubs.push(fn); return () => {} },
+  },
+  manager: { getListSnapshot: () => ({ items: [], state: mgrState, phase: listPhase, error: mgrError }) },
+  refreshList: () => {
+    // faithful manager single-flight: a call while one is running returns the
+    // SAME pending promise — no new fetch, no new attempt
+    if (inflightRefresh) return inflightRefresh
+    refreshCalls++
+    mgrState = 'loading'
+    inflightRefresh = windowStub.fetch('/api/session/list', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    }).then(
+      (res) => {
+        inflightRefresh = null
+        if (res && res.ok && listFetchShouldSucceed) {
+          listPhase = 'ready'; listIds = ['a', 'b']; mgrState = 'idle'; mgrError = null; notify()
+          return undefined
+        }
+        // non-OK transport failure: a plain Error, the manager rethrow path —
+        // listState stays "loading", the inflight slot clears in its finally
+        throw new Error('transport failure for /api/session/list: HTTP 504')
+      },
+      (err) => { inflightRefresh = null; throw err }, // aborted fetch: same path
+    )
+    return inflightRefresh
+  },
+}
+const connectionFace = {
+  state: {
+    getSnapshot: () => connStateSnap,
+    subscribe: (fn) => { connSubs.push(fn); return () => {} },
+  },
+}
+const ctx = {
+  sessions: sessionsFace,
+  slots: { inject() {}, register: () => ({}) },
+  remote: { settings: { describe: async () => [] } },
+  get: (name) => (name === 'connection' ? connectionFace : undefined),
+}
+
+// ---- boot -------------------------------------------------------------------
+
+eval(src)
+const mod = windowStub.__mfxModule
+if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
+await mod.apply(ctx, {})
+const dbg = () => windowStub.__mfxListSyncDebug()
+const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() }
+
+// 1. pending with the transport down: the episode starts, first attempt immediate
+await flush(); advance(1100); await flush()
+A('T1 first attempt fires while pending (transport down)', refreshCalls === 1, 'calls=' + refreshCalls)
+A('T1 fetch layer saw the request', windowStub.__mfxListSyncState.everSeen === true)
+A('T1 fetch marked inflight', windowStub.__mfxListSyncState.inflight === true)
+A('T1 manager stuck at loading/pending (faithful model)', mgrState === 'loading' && listPhase === 'pending')
+
+// 2. hang past the 120s cap: abort, inflight clears, cap doubles to 240s
+advance(120000); await flush()
+A('T2 cap abort fired', rawSettled.includes('aborted'), rawSettled.join(','))
+A('T2 inflight cleared after abort', windowStub.__mfxListSyncState.inflight === false)
+A('T2 next cap doubled to 240000', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T2 manager still loading/pending (rethrow path)', mgrState === 'loading' && listPhase === 'pending')
+
+// 3. backoff then a second attempt, this time with the doubled cap
+const c3 = refreshCalls
+advance(6500); await flush()
+A('T3 second attempt after backoff', refreshCalls === c3 + 1, 'calls=' + refreshCalls)
+
+// 4. success on a later attempt (the flag takes effect on the next pull)
+listFetchShouldSucceed = true
+advance(240000); await flush() // the hanging attempt hits its doubled cap and aborts
+A('T4 hanging attempt aborted at its doubled cap', rawSettled.filter((x) => x === 'aborted').length === 2, rawSettled.join(','))
+A('T4 cap grew to 480000', windowStub.__mfxListSyncState.nextCapMs === 480000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+advance(20000); await flush() // backoff elapses, next attempt runs the successful fetch
+await flush()
+A('T4 ready after a later successful pull', listPhase === 'ready' && mgrState === 'idle', 'phase=' + listPhase)
+advance(1100); await flush() // the watchdog observes the ready phase on its next tick
+A('T4 attempts reset', dbg().attempts === 0 && dbg().phase === 'ready', 'dbg=' + JSON.stringify(dbg()))
+A('T4 cap reset to base after OK', windowStub.__mfxListSyncState.nextCapMs === 0)
+A('T4 attempts actually happened', refreshCalls > c3, 'calls=' + refreshCalls)
+
+// 5. quiet while ready
+const c5 = refreshCalls
+advance(60000); await flush()
+A('T5 no attempts while ready', refreshCalls === c5)
+
+// 6. connected edge + a fresh pending store (a generation bounce): immediate attempt
+listPhase = 'pending'; listIds = []; listFetchShouldSucceed = false; settleAfterMs = 60000
+notify()
+connStateSnap = 'connecting'
+for (const fn of connSubs) try { fn() } catch { /* stub */ }
+connStateSnap = 'connected'
+for (const fn of connSubs) try { fn() } catch { /* stub */ }
+await flush(); advance(1100); await flush()
+const c6 = refreshCalls
+A('T6 connected edge re-drives the pull', c6 === c5 + 1, 'calls=' + c6)
+
+// 7. a proxy 504 at 60s settles; the adaptive cap is untouched by a proxy cut
+advance(60000); await flush()
+A('T7 504 settled at 60s', rawSettled.includes('504'))
+A('T7 cap untouched by a proxy cut', windowStub.__mfxListSyncState.nextCapMs === 0, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+
+// 8. no auto-reload while requests are seen, however long the stuck window
+advance(900000); await flush()
+A('T8 no auto-reload while fetch requests are visible', !windowStub.__reloads)
+
+// 9. the unwedgeable case: a pull that predates the fetch patch holds the
+//    manager's single-flight forever (never went through window.fetch ->
+//    never seen -> nothing to abort); pending long, idle, no stamp -> reload
+listFetchShouldSucceed = false; settleAfterMs = null
+listPhase = 'pending'; listIds = []
+inflightRefresh = new Promise(() => {}) // never settles, no fetch, invisible to the patch
+mgrState = 'loading'
+windowStub.__mfxListSyncState.everSeen = false // nothing on this page's wire is abortable any more
+notify()
+windowStub.__reloads = 0
+advance(1100); await flush()
+advance(480000); await flush()
+A('T9 idle page auto-reloaded once for the unwedgeable hang', windowStub.__reloads === 1, 'reloads=' + windowStub.__reloads + ' dbg=' + JSON.stringify(dbg()))
+
+// 10. the stamp left by the reload blocks the next one for the cooldown window
+advance(120000); await flush()
+A('T10 cooldown prevents a second reload', windowStub.__reloads === 1, 'reloads=' + windowStub.__reloads)
+
+// 11. recent user input blocks the idle reload; aged input lets it resume
+sessionStorage.store['mfx-listsync-reload'] = String(NOW - 1900000) // stamp stale: cooldown elapsed
+fire(document, 'pointerdown', {})
+advance(10000); await flush() // input is 10s old: inside the idle window
+A('T11 recent input blocks the auto-reload', windowStub.__reloads === 1, 'reloads=' + windowStub.__reloads)
+advance(60000); await flush() // input ages past the idle window -> reload fires again
+A('T11 reload resumes once input aged out', windowStub.__reloads === 2, 'reloads=' + windowStub.__reloads)
+
+// 12. online + visibility triggers force the schedule to an immediate attempt
+sessionStorage.store['mfx-listsync-reload'] = String(NOW)
+inflightRefresh = null; mgrState = 'idle' // the reload rebuilt the page state
+listFetchShouldSucceed = false; settleAfterMs = null
+const c12 = refreshCalls
+fire(windowStub, 'online', {})
+await flush(); advance(1100); await flush()
+A('T12 online event forces an immediate attempt', refreshCalls === c12 + 1, 'calls=' + refreshCalls)
+document.hidden = false
+fire(document, 'visibilitychange', {})
+await flush()
+A('T12 visibility event forces the schedule to zero', dbg().nextAttemptIn === 0, 'nextIn=' + dbg().nextAttemptIn)
+advance(6500); await flush()
+
+// 13. debug face exposes the fetch-layer state
+const d13 = dbg()
+A('T13 debug face exposes fetch state', d13.fetch && typeof d13.fetch.everSeen === 'boolean')
+
+Date.now = realDateNow
+if (failures > 0) {
+  console.error('smoke-list-sync: ' + failures + ' failure(s)')
+  process.exit(1)
+}
+console.log('smoke-list-sync: ok (13 stages, ' + logs.length + ' plugin log lines)')
