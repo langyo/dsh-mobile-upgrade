@@ -174,10 +174,15 @@ A('T3 parked until the plan reset', engine.inspect().waiting[0]?.until === NOW +
   'until=' + engine.inspect().waiting[0]?.until)
 
 // 4. the plan comes back: the wake releases it onto the ORIGINAL route
+const wasParkedBeforeWake = engine.inspect().waiting.some(w => w.sessionId === 's1')
+const wasDemotedBeforeWake = engine.inspect().demoted.some(d => d.sessionId === 's1')
 setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
 await advance(4000)
+A('T4 precondition: it really was parked and demoted before the wake',
+  wasParkedBeforeWake === true && wasDemotedBeforeWake === true,
+  'parked=' + wasParkedBeforeWake + ' demoted=' + wasDemotedBeforeWake)
 A('T4 plan back → restored to the original route', main.selection.provider === 'zai-coding-cn'
-  && main.selection.model === 'glm-5.3-flash', JSON.stringify(main.selection))
+  && main.selection.model === 'glm-5.3-flash' && wasDemotedBeforeWake === true, JSON.stringify(main.selection))
 A('T4 resumed with a message', main.followed.length >= 2)
 A('T4 no longer parked or demoted', engine.inspect().waiting.length === 0 && engine.inspect().demoted.length === 0,
   JSON.stringify(engine.inspect()))
@@ -248,13 +253,58 @@ A('T5d a subagent session demotes on the same lane', child.selection.provider ==
   && child.selection.model === 'deepseek-v4.1-flash', JSON.stringify(child.selection))
 A('T5d the child recorded its own original route',
   engine.inspect().demoted.some(d => d.sessionId === 'child-1' && d.original.provider === 'zai-coding-cn'))
+const childWasDemoted = child.selection.model !== 'glm-5.3-flash'
 setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
 fireTurnEnd('child-1', { code: 'QUOTA', message: 'quota' })
 await settle()
 await advance(4000)
 A('T5d the child returns to its plan model once the plan is healthy',
-  child.selection.provider === 'zai-coding-cn' && child.selection.model === 'glm-5.3-flash',
-  JSON.stringify(child.selection))
+  child.selection.provider === 'zai-coding-cn' && child.selection.model === 'glm-5.3-flash'
+  && childWasDemoted === true,
+  JSON.stringify(child.selection) + ' demotedBefore=' + childWasDemoted)
+
+// 5e. a TWO-step fallback must keep the FIRST route as the original. Recording
+//     the intermediate lane member would silently send the conversation back to
+//     a metered model and keep burning pay-per-token quota.
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\nzhiguang/deepseek-v4.1-flash\ncelestia/mock-lane-3'
+setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+const deep = fakeAgent('deep1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('deep1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5e step one happened (positive precondition)', deep.selection.model !== 'glm-5.3-flash',
+  JSON.stringify(deep.selection))
+fireTurnEnd('deep1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5e step two happened (positive precondition)',
+  engine.inspect().demoted.find(d => d.sessionId === 'deep1') !== undefined,
+  JSON.stringify(engine.inspect().demoted))
+A('T5e two-step fallback keeps the FIRST route as the original',
+  engine.inspect().demoted.find(d => d.sessionId === 'deep1')?.original?.provider === 'zai-coding-cn'
+  && engine.inspect().demoted.find(d => d.sessionId === 'deep1')?.original?.model === 'glm-5.3-flash',
+  JSON.stringify(engine.inspect().demoted))
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash'
+
+// 5f. the paced wake is OLDEST FIRST. Park two conversations a second apart so
+//     their wait stamps differ; a newest-first comparator would starve the
+//     elder, which is the exact fairness failure the pacing exists to prevent.
+CFG.conversationModeStrategy = 'pause'
+setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+const oldWait = fakeAgent('old1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+const youngWait = fakeAgent('young1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('old1', { code: 'QUOTA', message: 'quota' })
+await settle()
+await advance(1000)   // distinct park times — the comparator is the point
+fireTurnEnd('young1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5f both parked before the wake (positive precondition)',
+  engine.inspect().waiting.length >= 2, JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)))
+setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+await advance(4000)
+A('T5f the oldest wait resumes first',
+  oldWait.followed.length === 1 && youngWait.followed.length === 0,
+  'old=' + oldWait.followed.length + ' young=' + youngWait.followed.length)
+CFG.conversationModeStrategy = 'fallback'
 
 // 6. rate limits (not quota) also park, and never demote
 CFG.conversationModeStrategy = 'fallback'
@@ -262,20 +312,34 @@ const rl = fakeAgent('r1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
 fireTurnEnd('r1', { code: 'RATE_LIMIT', message: '429 too many requests' })
 await settle()
 A('T6 rate limit parks instead of demoting', engine.inspect().waiting.some(w => w.sessionId === 'r1'))
-A('T6 route untouched on a plain rate limit', rl.selection.model === 'glm-5.3-flash', JSON.stringify(rl.selection))
+A('T6 route untouched on a plain rate limit',
+  rl.selection.model === 'glm-5.3-flash' && rl.selected.length === 0, JSON.stringify(rl.selection))
 
 // 7. an unrelated failure is ignored
 const before = engine.inspect().waiting.length
 fireTurnEnd('r1x', { code: 'INVALID_REQUEST', message: 'bad payload' })
 await settle()
-A('T7 unrelated failures are ignored', engine.inspect().waiting.length === before)
+const handledInBetween = fakeAgent('ctl1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('ctl1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T7 unrelated failures are ignored while a quota failure in the same batch is not',
+  !engine.inspect().waiting.some(w => w.sessionId === 'r1x')
+  && (engine.inspect().waiting.some(w => w.sessionId === 'ctl1') || handledInBetween.selected.length > 0),
+  'r1x parked=' + engine.inspect().waiting.some(w => w.sessionId === 'r1x')
+    + ' ctl1 handled=' + engine.inspect().waiting.some(w => w.sessionId === 'ctl1'))
 
 // 8. the master switch turns the whole policy off
+const enabledControl = fakeAgent('on1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('on1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T8 control: the same input DOES demote while enabled',
+  enabledControl.selection.model !== 'glm-5.3-flash', JSON.stringify(enabledControl.selection))
 CFG.conversationModeEnabled = false
 const off = fakeAgent('off1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 fireTurnEnd('off1', { code: 'QUOTA', message: 'quota' })
 await settle()
 A('T8 disabled → no demotion, no parking', off.selection.model === 'glm-5.3-flash'
+  && off.selected.length === 0
   && !engine.inspect().waiting.some(w => w.sessionId === 'off1'))
 CFG.conversationModeEnabled = true
 
