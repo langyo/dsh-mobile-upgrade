@@ -221,24 +221,17 @@ const fireTurnEnd = (sessionId, failure) => {
 // 1. the engine subscribes to the host event and wires the subagent lane
 A('T1 subscribes to session/event', hasListener('session/event'))
 await advance(0)
-// The lane is published as an ORDERED allowlist: the delegation tool takes the
-// default child route from the FIRST entry, so lane order becomes dispatch
-// priority. A policy already on the session is never overwritten (the
-// projection is first-wins).
-A('T1T the engine hooks agent/created to publish the lane', hasListener('agent/created'))
+// The engine publishes NOTHING for subagent routing: `allowedModels` is a
+// membership allowlist that the delegation tool consults only for an explicit
+// selection, and nothing in the host turns list order into a default route.
+// Publishing would also risk displacing the operator's own first-wins list.
+A('T1T the engine does not hook agent/created', !hasListener('agent/created'))
 {
   const boot = privateAgent('boot-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
   boot.session.header = { origin: 'main' }
   emitEvent('agent/created', { agent: boot, source: 'startup' })
-  const writes = appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'boot-1')
-  A('T1T the lane is published in priority order, head first',
-    writes.length === 1
-      && writes[0].data.allowedModels[0].provider === 'zai-coding-cn'
-      && writes[0].data.allowedModels[1].provider === 'celestia',
-    JSON.stringify(writes.map(w => w.data.allowedModels)))
-  emitEvent('agent/created', { agent: boot, source: 'startup' })
-  A('T1T an existing policy is never overwritten',
-    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'boot-1').length === 1)
+  A('T1T no subagent routing policy is published',
+    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'boot-1').length === 0)
 }
 
 // 2. quota failure demotes along the lane and records the original route
@@ -912,9 +905,10 @@ A('T17 a localised exhaustion message is treated as plan exhaustion',
   CFG.conversationModeEnabled = true
 }
 
-// 18. SUBAGENT ROUTING. The lane is published as the ordered allowlist, which
-//     is what makes a delegated child start on the head of the lane; and a
-//     subagent session's own failures are governed exactly like a main one.
+// 18. SUBAGENT PARITY is about GOVERNANCE, not routing. A subagent session's
+//     failures are handled exactly like a main session's — same lane, same
+//     park, same restore. Routing stays with the operator, because the host's
+//     allowlist is a membership test that no ordering could influence.
 CFG.conversationModeEnabled = true
 CFG.conversationModeStrategy = 'fallback'
 CFG.conversationModeBuckets = 'zai:fiveHour'
@@ -923,11 +917,8 @@ CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-
   const childAgent = fakeAgent('sub-cm-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
   childAgent.session.header = { origin: 'subagent', parentSession: 'parent-1' }
   emitEvent('agent/created', { agent: childAgent, source: 'startup' })
-  const w = appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'sub-cm-1')
-  A('T18 a subagent gets the lane as an ordered allowlist',
-    w.length === 1 && w[0].data.allowedModels.length === 2
-      && w[0].data.allowedModels[0].provider === 'zai-coding-cn',
-    JSON.stringify(w.map(x => x.data.allowedModels)))
+  A('T18 the engine publishes no subagent routing policy',
+    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'sub-cm-1').length === 0)
   setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
   await engine.handleFailure('sub-cm-1', { code: 'QUOTA', message: 'quota' })
   await settle()
@@ -1578,23 +1569,20 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   cold4.dispose()
 }
 
-// 45. Publishing is for FRESH sessions only. The host emits `source: 'resume'`
-//     too, and imposing an allowlist on a resumed session would restrict what
-//     an existing conversation may select.
+// 45. Nothing is published for subagent routing on ANY source — resumed,
+//     startup or otherwise — so an existing conversation's selection can never
+//     be restricted by this plugin.
 {
   CFG.conversationModeEnabled = true
   CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
-  const resumed = privateAgent('resume-45', { provider: 'personal/choice', model: 'my-model' })
-  resumed.session.header = { origin: 'main' }
-  const beforeResume = appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'resume-45').length
-  emitEvent('agent/created', { agent: resumed, source: 'resume' })
-  A('T45 a resumed session gets no allowlist',
-    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'resume-45').length === beforeResume)
-  const startup = privateAgent('start-45', { provider: 'personal/choice', model: 'my-model' })
-  startup.session.header = { origin: 'main' }
-  emitEvent('agent/created', { agent: startup, source: 'startup' })
-  A('T45 a startup session does get one (the gate is not a blanket off)',
-    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'start-45').length === 1)
+  for (const src of ['startup', 'resume', 'clear', 'compact']) {
+    const a = privateAgent('src-45-' + src, { provider: 'personal/choice', model: 'my-model' })
+    a.session.header = { origin: 'main' }
+    emitEvent('agent/created', { agent: a, source: src })
+  }
+  A('T45 no source produces a subagent routing policy',
+    appended.filter(a => a.type === 'subagent/model-selection-policy').length === 0,
+    'writes=' + appended.filter(a => a.type === 'subagent/model-selection-policy').length)
 }
 
 // 46. Switching the policy OFF ends any open episode durably. Otherwise a later
