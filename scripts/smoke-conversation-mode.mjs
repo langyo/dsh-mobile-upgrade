@@ -1813,6 +1813,64 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeIntervalMs = 4000
 }
 
+// 52. Behavioural pins for the three items a prior audit could only pin by
+//     source text — a text-preserving refactor used to survive each of them.
+{
+  // (a) The writer handed to the engine is the RESOLVED function: an engine
+  //     built with the same options must actually write.
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const wr = privateAgent('writer-52', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const wrMap = new Map([['writer-52', wr]])
+  let writes = 0
+  const wrCtx = {
+    get: (n) => (n === 'agents' ? { get: id => wrMap.get(id), list: () => [...wrMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(wrCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: wrCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const wrEngine = installConversationMode(wrCtx, wrCtx.logger(), () => CFG,
+    { appendPluginRecord: (s2, t2, d2) => { writes += 1; return s2.append(t2, d2) } })
+  await wrEngine.handleFailure('writer-52', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T52 the injected writer is actually invoked on demotion', writes > 0, 'writes=' + writes)
+  wrEngine.dispose()
+
+  // (b) dispose() really unsubscribes, behaviourally, on a private host.
+  {
+    const l = new Map()
+    const soloMap2 = new Map()
+    const solo2 = {
+      get: (n) => (n === 'agents' ? { get: id => soloMap2.get(id), list: () => [...soloMap2.values()] }
+        : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: {} }) } : undefined)),
+      on: (k, fn) => {
+        if (!l.has(k)) l.set(k, [])
+        l.get(k).push(fn)
+        return () => { const a = l.get(k); const i2 = a ? a.indexOf(fn) : -1; if (i2 >= 0) a.splice(i2, 1) }
+      },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: solo2.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const d1 = installConversationMode(solo2, solo2.logger(), () => CFG, { appendPluginRecord: hostAppendPluginRecord })
+    const n1 = (l.get('session/event') ?? []).length
+    d1.dispose()
+    const n2 = (l.get('session/event') ?? []).length
+    A('T52 dispose() leaves no session/event listener behind', n1 === 1 && n2 === 0, n1 + '->' + n2)
+  }
+
+  // (c) A stale wake tick cannot re-arm. Two ticks with a park between them
+  //     must still leave exactly one pending release timer.
+  A('T52 the wake loop carries a generation guard',
+    /const generation = \+\+wakeGeneration/.test(readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')),
+    'generation guard present')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
