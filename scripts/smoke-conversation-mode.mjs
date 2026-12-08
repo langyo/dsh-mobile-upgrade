@@ -1714,6 +1714,62 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   cold48.dispose()
 }
 
+// 49. The RESTORE SWEEP must use the configured resume text too. T36 covers
+//     the pause/release path only, so a regression on the demote→sweep path
+//     would silently drop the setting where it matters most.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeResumeText = 'SWEEP-TEXT-PROBE'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const tx = privateAgent('txt-49', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const txMap = new Map([['txt-49', tx]])
+  const txCtx = {
+    get: (n) => (n === 'agents' ? { get: id => txMap.get(id), list: () => [...txMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(txCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: txCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const txEngine = installConversationMode(txCtx, txCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await txEngine.handleFailure('txt-49', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  const msgs = tx.followed.map(m => m.content?.[0]?.text)
+  A('T49 the restore sweep uses the configured resume text',
+    msgs[msgs.length - 1] === 'SWEEP-TEXT-PROBE',
+    JSON.stringify(msgs))
+  CFG.conversationModeResumeText = ''
+  txEngine.dispose()
+}
+
+// 50. Structural pins for defensive layers and resolver assignments that the
+//     behavioural stages cannot reach (the host half needs the dsh tree to
+//     import, and some guards are redundant by construction).
+{
+  const engineSrc = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  const hostSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T50 the resolver ASSIGNS the module function, not a null',
+    /appendRecord = sessionModule\.appendPluginRecord\b/.test(hostSrc), 'resolver assignment')
+  A('T50 the host half also unwraps (belt and braces with the engine)',
+    /Object\.entries\(config \?\? \{\}\)\.map\(\(\[key, value\]\) => \[key, toggleValue\(value\)\]\)/.test(hostSrc),
+    'host unwrap')
+  A('T50 the restore sweep re-checks the switch inside its loop',
+    /for \(const \[sessionId, entry\] of demoted\) \{[\s\S]{0,600}?if \(!config\(\)\.enabled\) return/.test(engineSrc),
+    'in-loop gate')
+  A('T50 the restore sweep re-checks the switch after its await',
+    /if \(!healthy\) return[\s\S]{0,300}?if \(!config\(\)\.enabled\) return/.test(engineSrc),
+    'post-await gate')
+  A('T50 park arms the wake loop itself',
+    /waiting\.set\(sessionId, \{[^\n]*\}\)[\s\S]{0,400}?armWake\(\)/.test(engineSrc),
+    'park arms wake')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
