@@ -1196,6 +1196,67 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     held.followed.length > resumesBefore, 'resumes=' + (held.followed.length - resumesBefore))
 }
 
+// 30. A user who CHANGES model after a sweep must not be dragged back to the
+//     old one: the original route is what was live at the moment of the
+//     failure, never a value cached by an idle sweep.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const sw = fakeAgent('switch-1', { provider: 'first/choice', model: 'm-one' })
+  // Sweeps run while the session is healthy — they must not cache the route.
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  // The user deliberately switches.
+  sw.model.select({ provider: 'second/choice', model: 'm-two' })
+  await settle()
+  await engine.handleFailure('switch-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  const rec = engine.inspect().demoted.find(d => d.sessionId === 'switch-1')
+  A('T30 the recorded original is the route live at failure time, not a cached one',
+    rec?.original?.provider === 'second/choice', JSON.stringify(rec?.original))
+}
+
+// 31. A restart must not inject a resume into a session whose route is already
+//     correct: the durable record survives, but nothing was actually demoted in
+//     this process.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const already = fakeAgent('already-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  // Earlier engine instances also watch this host; the delta from here is what
+  // this stage is about.
+  const followedAtStart = already.followed.length
+  already.session.__events.push({
+    type: 'plugin:conversation-mode/demoted',
+    data: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    ignorable: true,
+  })
+  // A DEDICATED host face, so no earlier engine instance can act on it.
+  const soloAgents = new Map([['already-1', already]])
+  const soloCtx = {
+    get: (n) => (n === 'agents'
+      ? { get: id => soloAgents.get(id), list: () => [...soloAgents.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(soloCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: soloCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const fresh2 = installConversationMode(soloCtx, soloCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  A('T31 a restart does not inject a resume into an already-correct session',
+    already.followed.length === followedAtStart,
+    'followed ' + followedAtStart + '->' + already.followed.length)
+  A('T31 it also stops tracking it as demoted',
+    !fresh2.inspect().demoted.some(d => d.sessionId === 'already-1'))
+  fresh2.dispose()
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
