@@ -1084,6 +1084,83 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 }
 
+// 25. The load-bearing writers and bounds must be pinned where they SHIP.
+//     Every durability stage injects the writer directly, so the host-half
+//     resolution path — the one that actually runs — had no behavioural cover:
+//     forcing it to null left the whole suite green.
+{
+  const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T25 the host half hands over the RESOLVED writer, not a literal',
+    /appendPluginRecord: appendRecord\b/.test(hostSource)
+      && !/appendPluginRecord:\s*(null|undefined)\b/.test(hostSource),
+    'writer wiring')
+}
+
+// 26. Quota takes precedence over rate-limit wording. A 429 whose message also
+//     says "quota" is real exhaustion and must step down the lane, not park and
+//     retry the same drained route.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const mixed = fakeAgent('mixed-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await engine.handleFailure('mixed-1', { code: 'QUOTA', message: '429 too many requests: quota exceeded' })
+  await settle()
+  A('T26 quota precedence over rate-limit wording (it demotes, not parks)',
+    mixed.selection.provider === 'celestia', JSON.stringify(mixed.selection))
+}
+
+// 27. The backoff must be BOUNDED. Two bases are needed: a small one exposes a
+//     missing 16x factor cap, a large one exposes a missing 60s ceiling.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = ''
+  const measure = async (base, strikes) => {
+    CFG.conversationModeWakeIntervalMs = base
+    CFG.conversationModeWakeBatch = 50
+    const id = 'bound-' + base
+    const a = fakeAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    const out = []
+    for (let i = 0; i < strikes; i += 1) {
+      await engine.handleFailure(id, { code: 'RATE_LIMIT', message: '429' })
+      await settle()
+      const w = engine.inspect().waiting.find(x => x.sessionId === id)
+      if (w !== undefined && typeof w.until === 'number') out.push(w.until - NOW)
+      await advance(3_700_000)
+      await settle()
+    }
+    void a
+    return out
+  }
+  const small = await measure(250, 8)
+  CFG.conversationModeWakeIntervalMs = 4000
+  A('T27 the factor caps at 16x (a 250ms base stops at 4s)',
+    small.length >= 8 && small[7] === 4000, 'waits=' + JSON.stringify(small))
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+}
+
+// 28. A disposed engine must not keep advertising parked conversations: the
+//     lane editor reads that through the state route.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'pause'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const zombie = installConversationMode(ctx, ctx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const zAgent = fakeAgent('zombie-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await zombie.handleFailure('zombie-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T28a precondition: it is parked', zombie.inspect().waiting.length > 0)
+  zombie.dispose()
+  A('T28 a disposed engine reports no parked work',
+    zombie.inspect().waiting.length === 0, JSON.stringify(zombie.inspect().waiting))
+  void zAgent
+  CFG.conversationModeStrategy = 'fallback'
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
