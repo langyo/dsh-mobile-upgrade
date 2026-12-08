@@ -86,12 +86,16 @@ class FakeAbortController {
     for (const fn of this.signal.ls.slice()) fn()
   }
 }
+const created = []
 function makeEl() {
-  const t = { style: {}, dataset: {}, children: [], textContent: '', value: '' }
+  const t = { style: {}, dataset: {}, children: [], textContent: '', value: '', attrs: {} }
   return new Proxy(t, {
     get(o, p) {
       if (p === 'firstChild') return o.children[0] || null
       if (p === 'removeChild') return (c) => { const i = o.children.indexOf(c); if (i >= 0) o.children.splice(i, 1); return c }
+      if (p === 'setAttribute') return (k, v) => { o.attrs[k] = String(v) }
+      if (p === 'getAttribute') return (k) => (k in o.attrs ? o.attrs[k] : null)
+      if (p === 'removeAttribute') return (k) => { delete o.attrs[k] }
       if (p in o) return o[p]
       return (...a) => { if (p === 'appendChild') { o.children.push(a[0]) } return undefined }
     },
@@ -119,7 +123,7 @@ globalThis.document = new Proxy({
   hidden: false, activeElement: null,
   querySelector: () => null, querySelectorAll: () => [], getElementById: () => null,
   documentElement: makeEl(), body: makeEl(), head: { appendChild() {} },
-  createElement: () => makeEl(), createTextNode: (v) => ({ nodeValue: v }),
+  createElement: () => { const el = makeEl(); created.push(el); return el }, createTextNode: (v) => ({ nodeValue: v }),
 }, { get(t, p) { if (p in t) return t[p]; return undefined } })
 globalThis.location = { reload: () => { windowStub.__reloads = (windowStub.__reloads || 0) + 1 } }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
@@ -219,6 +223,9 @@ const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
 const dbg = () => windowStub.__mfxListSyncDebug()
+// The 7b connection card renders on a 500ms tick against the same fake clock
+// and writes the stuck-list story into this row's data-on attribute.
+const connRow = () => created.find((e) => e.className === 'mfx-conn-sync')
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() }
 
 // 1. pending with the transport down: the episode starts, first attempt immediate
@@ -227,6 +234,8 @@ A('T1 first attempt fires while pending (transport down)', refreshCalls === 1, '
 A('T1 fetch layer saw the request', windowStub.__mfxListSyncState.everSeen === true)
 A('T1 fetch marked inflight', windowStub.__mfxListSyncState.inflight === true)
 A('T1 manager stuck at loading/pending (faithful model)', mgrState === 'loading' && listPhase === 'pending')
+A('T1b sync row dark inside the warn grace (7b reads snapshot live)',
+  connRow().getAttribute('data-on') === '0', 'data-on=' + connRow().getAttribute('data-on'))
 
 // 2. hang past the 120s cap: abort, inflight clears, cap doubles to 240s
 advance(120000); await flush()
@@ -234,6 +243,8 @@ A('T2 cap abort fired', rawSettled.includes('aborted'), rawSettled.join(','))
 A('T2 inflight cleared after abort', windowStub.__mfxListSyncState.inflight === false)
 A('T2 next cap doubled to 240000', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
 A('T2 manager still loading/pending (rethrow path)', mgrState === 'loading' && listPhase === 'pending')
+A('T2b sync row lit while stuck past the grace',
+  connRow().getAttribute('data-on') === '1', 'data-on=' + connRow().getAttribute('data-on'))
 
 // 3. backoff then a second attempt, this time with the doubled cap
 const c3 = refreshCalls
@@ -257,6 +268,8 @@ A('T4 attempts actually happened', refreshCalls > c3, 'calls=' + refreshCalls)
 const c5 = refreshCalls
 advance(60000); await flush()
 A('T5 no attempts while ready', refreshCalls === c5)
+A('T5b sync row dark again once the list is ready',
+  connRow().getAttribute('data-on') === '0', 'data-on=' + connRow().getAttribute('data-on'))
 
 // 6. connected edge + a fresh pending store (a generation bounce): immediate attempt
 listPhase = 'pending'; listIds = []; listFetchShouldSucceed = false; settleAfterMs = 60000
@@ -268,6 +281,12 @@ for (const fn of connSubs) try { fn() } catch { /* stub */ }
 await flush(); advance(1100); await flush()
 const c6 = refreshCalls
 A('T6 connected edge re-drives the pull', c6 === c5 + 1, 'calls=' + c6)
+const preForce = dbg().nextAttemptIn
+connStateSnap = 'connecting'
+for (const fn of connSubs) try { fn() } catch { /* stub */ }
+A('T6b non-connected edge does not force the schedule',
+  preForce > 0 && dbg().nextAttemptIn === preForce,
+  'pre=' + preForce + ' post=' + dbg().nextAttemptIn)
 
 // 7. a proxy 504 at 60s settles; the adaptive cap is untouched by a proxy cut
 advance(60000); await flush()
@@ -277,6 +296,20 @@ A('T7 cap untouched by a proxy cut', windowStub.__mfxListSyncState.nextCapMs ===
 // 8. no auto-reload while requests are seen, however long the stuck window
 advance(900000); await flush()
 A('T8 no auto-reload while fetch requests are visible', !windowStub.__reloads)
+
+// 8b. the backoff must STEP UP: by the fifth attempt of the episode the gap
+//     to the next attempt is the 120s tier (jitter 0.75-1.25), not the base 5s.
+//     Attempts fail fast here (instant 504) so the loop never leaves one
+//     hanging on the wire when the stage ends.
+const a0 = dbg().attempts
+let guard = 0
+settleAfterMs = 0
+while (dbg().attempts < a0 + 5 && guard < 4000) { advance(1000); await flush(); guard++ }
+A('T8b fifth attempt schedules the top backoff tier',
+  dbg().attempts >= a0 + 5 && dbg().nextAttemptIn >= 60000,
+  'attempts=' + dbg().attempts + ' nextIn=' + dbg().nextAttemptIn + ' guard=' + guard)
+settleAfterMs = 60000
+await flush()
 
 // 9. the unwedgeable case: a pull that predates the fetch patch holds the
 //    manager's single-flight forever (never went through window.fetch ->
@@ -327,4 +360,4 @@ if (failures > 0) {
   console.error('smoke-list-sync: ' + failures + ' failure(s)')
   process.exit(1)
 }
-console.log('smoke-list-sync: ok (13 stages, ' + logs.length + ' plugin log lines)')
+console.log('smoke-list-sync: ok (13 stages + sync-row/grace/edge/backoff checks, ' + logs.length + ' plugin log lines)')
