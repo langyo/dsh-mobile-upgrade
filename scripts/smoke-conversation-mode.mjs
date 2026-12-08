@@ -844,7 +844,12 @@ await settle()
 const resetBefore = resetWait.followed.length
 await advance(68_000)   // past the advertised reset, meter still at 100%
 await settle()
-A('T14 it resumes at the advertised reset even though the meter still reads drained',
+A('T14 a stamp that passes while the meter still reads drained does NOT release',
+  resetWait.followed.length === resetBefore,
+  'resumes=' + (resetWait.followed.length - resetBefore))
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
+await advance(4000); await settle()
+A('T14 it releases once the meter actually reads healthy',
   resetWait.followed.length > resetBefore,
   'resumes=' + (resetWait.followed.length - resetBefore))
 
@@ -860,6 +865,11 @@ await advance(12 * 60 * 60 * 1000 + 700_000)
 await settle()
 A('T15 a waiter whose plan never reports a reset is released at the wait ceiling',
   ceiling.followed.length > ceilBefore, 'resumes=' + (ceiling.followed.length - ceilBefore))
+{
+  const msgs = ceiling.followed.map(m => m.content?.[0]?.text ?? '')
+  A('T15 and the ceiling release does not claim the plan came back',
+    !msgs.some(t => /plan is back/i.test(t)), JSON.stringify(msgs))
+}
 
 // 17. Quota breadth: classification must not depend on the exact code string.
 //     ACC... and a localised message are both plan exhaustion.
