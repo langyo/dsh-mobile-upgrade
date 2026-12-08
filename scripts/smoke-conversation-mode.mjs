@@ -703,8 +703,12 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   // A session whose log already carries the durable demotion record, sitting
   // on the metered model — exactly the shape after a restart.
   const rebooted = fakeAgent('reboot-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
-  hostAppendPluginRecord(rebooted.session, 'plugin:conversation-mode/demoted', {
-    provider: 'zai-coding-cn', model: 'glm-5.3-flash',
+  // Seed the LOG directly, not the accumulator T13 filters: otherwise the
+  // test satisfies its own "the engine wrote a record" assertion.
+  rebooted.session.__events.push({
+    type: 'plugin:conversation-mode/demoted',
+    data: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    ignorable: true,
   })
   // The demotion record must ACTUALLY exist on the session log (a writer that
   // silently no-ops — e.g. calling a method the host does not have — would
@@ -724,6 +728,31 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
     JSON.stringify(rebooted.selection))
   A('T12 it also resumes the conversation', rebooted.followed.length >= 1,
     'followed=' + rebooted.followed.length)
+}
+
+// 12a. The ENGINE itself must write the durable record on the very first
+//      demotion. The T12 fixture seeds its own log, so without this a writer
+//      that silently no-ops (e.g. calling a method the host does not have)
+//      would leave every durability assertion green.
+A('T12a the engine wrote the demotion record for the first demoted session',
+  appended.some(a => a.id === 's1' && a.type === 'plugin:conversation-mode/demoted'
+    && a.ignorable === true && a.data?.provider === 'zai-coding-cn'),
+  'records=' + JSON.stringify(appended.filter(a => a.type.includes('conversation-mode')).map(a => a.id)))
+
+// 18b. An OFF-LANE route must fall back to the HEAD of the lane, not the tail.
+//      No other stage demotes a route outside the lane, so the fallback branch
+//      was unexercised.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const offLane = fakeAgent('offlane-1', { provider: 'some-other', model: 'unknown-model' })
+  await engine.handleFailure('offlane-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T18b an off-lane route falls back to the HEAD of the lane',
+    offLane.selected[0]?.provider === 'zai-coding-cn' && offLane.selected[0]?.model === 'glm-5.3-flash',
+    'first=' + JSON.stringify(offLane.selected[0]))
 }
 
 // 12b. END TO END: let the ENGINE write the record, then prove a fresh engine
@@ -890,6 +919,37 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T19 consecutive rate limits back off instead of retrying at a fixed rate',
     delays.length >= 2 && delays[delays.length - 1] > delays[0],
     'delays=' + JSON.stringify(delays))
+}
+
+// 19b. The backoff must RESET on a healthy turn, or a conversation that
+//      recovered keeps paying yesterday's storm penalty forever.
+{
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeWakeIntervalMs = 1000
+  CFG.conversationModeWakeBatch = 5
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const rec = fakeAgent('recover-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const waits = []
+  for (let i = 0; i < 3; i += 1) {
+    await engine.handleFailure('recover-1', { code: 'RATE_LIMIT', message: '429' })
+    await settle()
+    const parked = engine.inspect().waiting.find(w => w.sessionId === 'recover-1')
+    if (parked !== undefined && typeof parked.until === 'number') waits.push(parked.until - NOW)
+    await advance(120000)
+    await settle()
+  }
+  A('T19b strikes grow the wait', waits.length >= 2 && waits[waits.length - 1] > waits[0],
+    'waits=' + JSON.stringify(waits))
+  // A healthy turn resets the streak.
+  emitEvent('session/event', { id: 'recover-1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await settle()
+  await engine.handleFailure('recover-1', { code: 'RATE_LIMIT', message: '429' })
+  await settle()
+  const after = engine.inspect().waiting.find(w => w.sessionId === 'recover-1')
+  A('T19b a healthy turn resets the backoff to the base interval',
+    after !== undefined && typeof after.until === 'number' && after.until - NOW === 1000,
+    'wait=' + (after === undefined ? 'none' : after.until - NOW))
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
