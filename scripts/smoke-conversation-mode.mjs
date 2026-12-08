@@ -906,24 +906,41 @@ A('T17 a localised exhaustion message is treated as plan exhaustion',
   CFG.conversationModeEnabled = true
 }
 
-// 18. SUBAGENT DISPATCH PRIORITY. `allowedModels` is only an allowlist; a child
-//     with no explicit route inherits its parent. Dispatch must actually START
-//     the child on the head of the lane, or "dispatch follows the same
-//     priority" is a false claim.
+// 18. SUBAGENT PARITY. The lane reaches delegation as the durable
+//     `subagent/model-selection-policy` (the allowlist the delegation tool
+//     checks), NOT as a forced selection: `agent/created` cannot tell an
+//     explicit caller route from an inherited one, so steering there would
+//     override a route the user asked for on purpose.
 CFG.conversationModeEnabled = true
 CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 {
+  const before = appended.filter(a => a.type === 'subagent/model-selection-policy').length
   const childAgent = fakeAgent('sub-cm-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
   childAgent.session.header = { origin: 'subagent', parentSession: 'parent-1' }
-  emitEvent('agent/created', { agent: childAgent })
-  A('T18 a delegated child starts on the head of the lane, not the parent route',
-    childAgent.selection.provider === 'zai-coding-cn' && childAgent.selection.model === 'glm-5.3-flash',
-    JSON.stringify(childAgent.selection))
-  const mainAgent = fakeAgent('main-cm-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
-  mainAgent.session.header = { origin: 'main' }
-  emitEvent('agent/created', { agent: mainAgent })
-  A('T18 a main session is NOT re-routed by the dispatch rule',
-    mainAgent.selection.provider === 'celestia', JSON.stringify(mainAgent.selection))
+  emitEvent('agent/created', { agent: childAgent, source: 'startup' })
+  const policy = appended.filter(a => a.type === 'subagent/model-selection-policy')
+  A('T18 the lane reaches delegation as the durable policy allowlist',
+    policy.length === before + 1 && policy[policy.length - 1].data.allowedModels.length === 2,
+    'writes=' + JSON.stringify(policy.map(w => w.data.allowedModels.length)))
+  A('T18 the policy preserves the lane order, head first',
+    policy[policy.length - 1].data.allowedModels[0].provider === 'zai-coding-cn',
+    JSON.stringify(policy[policy.length - 1].data.allowedModels))
+}
+
+// 18b. An OFF-LANE route must fall back to the HEAD of the lane, not the tail.
+//      No other stage demotes a route outside the lane, so the fallback branch
+//      was unexercised.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const offLane = fakeAgent('offlane-1', { provider: 'some-other', model: 'unknown-model' })
+  await engine.handleFailure('offlane-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T18b an off-lane route falls back to the HEAD of the lane',
+    offLane.selected[0]?.provider === 'zai-coding-cn' && offLane.selected[0]?.model === 'glm-5.3-flash',
+    'first=' + JSON.stringify(offLane.selected[0]))
 }
 
 // 19. RATE-LIMIT BACKOFF. A sustained 429 storm must slow down, not retry at a
@@ -981,6 +998,90 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T19b a healthy turn resets the backoff to the base interval',
     after !== undefined && typeof after.until === 'number' && after.until - NOW === 1000,
     'wait=' + (after === undefined ? 'none' : after.until - NOW))
+}
+
+// 20. A RESUMED session must not be handed a lane policy. `agent/created`
+//     fires for 'resume' too, and pinning the lane onto a resumed main session
+//     would restrict what it may select ever after.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  const before = appended.filter(a => a.type === 'subagent/model-selection-policy').length
+  const resumed = fakeAgent('resumed-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  resumed.session.header = { origin: 'main' }
+  emitEvent('agent/created', { agent: resumed, source: 'resume' })
+  A('T20 a resumed session is not given a lane policy',
+    appended.filter(a => a.type === 'subagent/model-selection-policy').length === before)
+  const fresh = fakeAgent('fresh-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  fresh.session.header = { origin: 'main' }
+  emitEvent('agent/created', { agent: fresh, source: 'startup' })
+  A('T20 a fresh start still gets the policy (the guard is not a blanket off)',
+    appended.filter(a => a.type === 'subagent/model-selection-policy').length === before + 1)
+}
+
+// 21. A rate-limited waiter honours its OWN deadline even while the plan reads
+//     healthy — otherwise the backoff is advertised and never served.
+{
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeWakeBatch = 5
+  CFG.conversationModeWakeIntervalMs = 4000
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const paced = fakeAgent('paced-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await engine.handleFailure('paced-1', { code: 'RATE_LIMIT', message: '429' })
+  await engine.handleFailure('paced-1', { code: 'RATE_LIMIT', message: '429' })
+  await settle()
+  const parkEntry = engine.inspect().waiting.find(w => w.sessionId === 'paced-1')
+  const advertised = parkEntry === undefined ? 0 : parkEntry.until - NOW
+  const before21 = paced.followed.length
+  await advance(4000)
+  await settle()
+  A('T21 a healthy plan does not release a rate-limited waiter before its backoff',
+    advertised > 4000 && paced.followed.length === before21,
+    'advertised=' + advertised + ' released=' + (paced.followed.length - before21))
+}
+
+// 22. Disposing an engine retires it: a later failure must not be acted on.
+{
+  CFG.conversationModeEnabled = true
+  const round2 = installConversationMode(ctx, ctx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  round2.dispose()
+  const ghost = fakeAgent('ghost-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await round2.handleFailure('ghost-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T22 a disposed engine no longer acts',
+    ghost.selection.model === 'glm-5.3-flash' && ghost.selected.length === 0,
+    JSON.stringify(ghost.selection))
+}
+
+// 23. An entity carrying `parentSession` but not `origin: 'subagent'` is a
+//     historical fork of a MAIN session (dsh-session/src/types.ts); it must not
+//     be classified as a subagent.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  const fork = fakeAgent('fork-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  fork.session.header = { origin: 'main', parentSession: 'some-main' }
+  emitEvent('agent/created', { agent: fork, source: 'startup' })
+  A('T23 a fork of a main session is not treated as a subagent',
+    fork.selection.provider === 'celestia' && fork.selected.length === 0,
+    JSON.stringify(fork.selection))
+}
+
+// 24. An off-lane failure must not step ONTO the route that just failed.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeLane = 'some-other/model-a\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const bounced = fakeAgent('bounce-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await engine.handleFailure('bounce-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T24 a failure does not select the route that just failed',
+    !(bounced.selected[0]?.provider === 'zai-coding-cn' && bounced.selected[0]?.model === 'glm-5.3-flash'),
+    'first=' + JSON.stringify(bounced.selected[0]))
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
