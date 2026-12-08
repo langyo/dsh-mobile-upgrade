@@ -1,0 +1,299 @@
+#!/usr/bin/env node
+/**
+ * Deterministic behavioral smoke for the conversation-mode engine (host half).
+ *
+ * The engine is exercised against a faithful fake of the host faces it actually
+ * touches, each verified against the installed dsh sources:
+ *
+ *   - `ctx.on('session/event', (session, event))` — `dsh-session/src/index.ts:79`
+ *   - `turn/end` carries `{ turn, reason: { kind: 'error', error: LlmFailure } }`
+ *   - `ctx.get('agents').get(id)` → Agent with `.model.current()`, `.model.select()`,
+ *     `.followup(msg)` — `dsh-agent/src/index.ts:580`, `runtime-types.ts:190-252`
+ *   - `ctx.get('costMeter').getLocalState()` → `{ codingPlans: { [provider]: { windows: { [w]: { percent, resetsAt, unlimited, text } } } } }`
+ *     — `dsh-cost-meter/lib/typert.host.js:562-585`
+ *   - `ctx.get('subagentModelSelection').update({ enabled, allowedModels })`
+ *
+ * Time is a manual clock (fake `Date.now`, recorded timers), so the gradual wake
+ * and the plan-reset windows run instantly and deterministically.
+ *
+ * Dependency-free (node builtins only), like the rest of `npm run check`.
+ */
+
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+let failures = 0
+function A(name, cond, extra) {
+  if (!cond) { failures++; console.error('FAIL: ' + name + (extra ? ' (' + extra + ')' : '')) }
+  else console.log('ok: ' + name)
+}
+
+// ---- manual clock -----------------------------------------------------------
+
+let NOW = 1_000_000_000_000
+const realDateNow = Date.now
+Date.now = () => NOW
+const timers = new Map()
+let timerSeq = 0
+globalThis.setInterval = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms, at: NOW + ms, interval: true }); return id }
+globalThis.setTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms, at: NOW + ms, interval: false }); return id }
+globalThis.clearInterval = (id) => { timers.delete(id) }
+globalThis.clearTimeout = (id) => { timers.delete(id) }
+async function drain() {
+  for (let i = 0; i < 12; i += 1) await new Promise(resolve => realSetImmediate(resolve))
+}
+/** Pump the engine's async policy work until its state settles. */
+async function settle() {
+  let previous = ''
+  for (let i = 0; i < 40; i += 1) {
+    await drain()
+    const snapshot = JSON.stringify({ waiting: engineRef.inspect().waiting.length,
+      demoted: engineRef.inspect().demoted.length,
+      routes: [...agentsById].map(([id, a]) => id + ':' + a.selection.provider + '/' + a.selection.model) })
+    if (snapshot === previous) return
+    previous = snapshot
+  }
+}
+const realSetImmediate = setImmediate
+
+async function advance(ms) {
+  const end = NOW + ms
+  for (let guard = 0; guard < 20000; guard += 1) {
+    let at = Infinity
+    let id = null
+    for (const [key, t] of timers) if (t.at <= end && t.at < at) { at = t.at; id = key }
+    if (id === null) break
+    NOW = Math.max(NOW, timers.get(id).at)
+    const t = timers.get(id)
+    if (t.interval) t.at = NOW + t.ms
+    else timers.delete(id)
+    try { t.fn() } catch { /* engine logs its own */ }
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  NOW = end
+  await Promise.resolve()
+}
+
+// ---- host face fakes --------------------------------------------------------
+
+const listeners = new Map()
+function on(ctx, key, fn) { listeners.set(key, fn) }
+
+let planWindows = {}
+function setPlan(provider, window, value) {
+  planWindows[provider] = planWindows[provider] ?? { windows: {} }
+  planWindows[provider].windows[window] = value
+}
+
+const agentsById = new Map()
+function fakeAgent(sessionId, route) {
+  const agent = {
+    selection: { ...route },
+    selected: [],
+    followed: [],
+    model: {
+      current: () => ({ ...agent.selection }),
+      select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) },
+    },
+    followup(message) { agent.followed.push(message) },
+  }
+  agentsById.set(sessionId, agent)
+  return agent
+}
+
+let subagentUpdate = null
+const ctx = {
+  get(name) {
+    if (name === 'agents') return { get: id => agentsById.get(id) }
+    if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+    if (name === 'subagentModelSelection') {
+      return { update: async (value) => { subagentUpdate = value } }
+    }
+    return undefined
+  },
+  on(key, fn) { on(ctx, key, fn); return () => listeners.delete(key) },
+  effect(fn, _label) {
+    const dispose = fn()
+    if (typeof dispose === 'function') disposers.push(dispose)
+  },
+  inject(_deps, fn) { fn({ get: ctx.get }) },
+  logger() { return { info() {}, warn() {}, error() {} } },
+}
+const disposers = []
+
+// ---- boot the engine --------------------------------------------------------
+
+const { installConversationMode } = await import(join(root, 'lib', 'conversation-mode.js'))
+
+const CFG = {
+  conversationModeEnabled: true,
+  conversationModeStrategy: 'fallback',
+  conversationModeLane: 'zai-coding-cn/glm-5.3-flash\nguangzhijing/deepseek-v4.1-flash',
+  conversationModeBuckets: 'zai-coding-cn:five',
+  conversationModeWakeBatch: 1,
+  conversationModeWakeIntervalMs: 4000,
+  conversationModeResumeText: '',
+}
+const engine = installConversationMode(ctx, ctx.logger(), () => CFG)
+const engineRef = engine
+
+const fireTurnEnd = (sessionId, failure) => {
+  const handler = listeners.get('session/event')
+  if (handler === undefined) throw new Error('engine did not subscribe to session/event')
+  handler({ id: sessionId }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: failure } } })
+}
+
+// 1. the engine subscribes to the host event and wires the subagent lane
+A('T1 subscribes to session/event', listeners.has('session/event'))
+await advance(0)
+A('T1T subagent lane handed to the host face', subagentUpdate?.allowedModels?.length === 2,
+  'update=' + JSON.stringify(subagentUpdate))
+
+// 2. quota failure demotes along the lane and records the original route
+const main = fakeAgent('s1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('s1', { code: 'QUOTA', message: '已达到 5 小时的使用上限' })
+await settle()
+A('T2 demoted to the next lane member', main.selection.provider === 'guangzhijing'
+  && main.selection.model === 'deepseek-v4.1-flash', JSON.stringify(main.selection))
+A('T2 sent a continue message', main.followed.length === 1)
+A('T2 original route recorded', engine.inspect().demoted[0]?.original?.provider === 'zai-coding-cn'
+  && engine.inspect().demoted[0]?.original?.model === 'glm-5.3-flash',
+  JSON.stringify(engine.inspect().demoted))
+
+// 3. a second quota failure on the demoted route parks (lane exhausted)
+setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+fireTurnEnd('s1', { code: 'QUOTA', message: 'quota exceeded' })
+await settle()
+A('T3 lane exhausted → parked', engine.inspect().waiting.some(w => w.sessionId === 's1'),
+  JSON.stringify(engine.inspect().waiting))
+A('T3 parked until the plan reset', engine.inspect().waiting[0]?.until === NOW + 3600_000,
+  'until=' + engine.inspect().waiting[0]?.until)
+
+// 4. the plan comes back: the wake releases it onto the ORIGINAL route
+setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+await advance(4000)
+A('T4 plan back → restored to the original route', main.selection.provider === 'zai-coding-cn'
+  && main.selection.model === 'glm-5.3-flash', JSON.stringify(main.selection))
+A('T4 resumed with a message', main.followed.length >= 2)
+A('T4 no longer parked or demoted', engine.inspect().waiting.length === 0 && engine.inspect().demoted.length === 0,
+  JSON.stringify(engine.inspect()))
+
+// 5. gradual wake: three parked sessions release one per interval
+CFG.conversationModeStrategy = 'pause'
+planWindows = {}
+for (const id of ['p1', 'p2', 'p3']) fakeAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 60_000).toISOString() })
+for (const id of ['p1', 'p2', 'p3']) { fireTurnEnd(id, { code: 'QUOTA', message: 'quota' }); await settle() }
+A('T5 all three parked', engine.inspect().waiting.length === 3, JSON.stringify(engine.inspect().waiting))
+setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
+await advance(4000)
+const afterOne = agentsById.get('p1').followed.length + agentsById.get('p2').followed.length
+  + agentsById.get('p3').followed.length
+A('T5 gradual wake releases one batch, not the burst', afterOne === 1, 'released=' + afterOne)
+await advance(4000)
+const afterTwo = agentsById.get('p1').followed.length + agentsById.get('p2').followed.length
+  + agentsById.get('p3').followed.length
+A('T5 second interval releases the next one', afterTwo === 2, 'released=' + afterTwo)
+await advance(4000)
+A('T5 final interval drains the queue', engine.inspect().waiting.length === 0,
+  JSON.stringify(engine.inspect().waiting))
+
+// 5b. EARLY recharge: the plan comes back long before its advertised reset.
+//     The engine must re-read live plan state, not just wait for the stamp —
+//     "the quota was topped up, resume now" is the user-visible promise.
+CFG.conversationModeStrategy = 'pause'
+const early = fakeAgent('ear1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+fireTurnEnd('ear1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5b parked with a reset two hours away', engine.inspect().waiting.some(w => w.sessionId === 'ear1'))
+setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+await advance(4000)
+A('T5b a top-up releases it immediately, not at the stamped reset',
+  early.followed.length >= 1 && !engine.inspect().waiting.some(w => w.sessionId === 'ear1'),
+  'followed=' + early.followed.length + ' waiting=' + JSON.stringify(engine.inspect().waiting))
+CFG.conversationModeStrategy = 'fallback'
+
+// 5c. the inverse: a plan that is STILL drained must keep its conversations
+//     parked even as the wake loop runs. "Re-read the plan" has to mean
+//     "release when healthy", not "release always".
+CFG.conversationModeStrategy = 'pause'
+const held = fakeAgent('hold1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+fireTurnEnd('hold1', { code: 'QUOTA', message: 'quota' })
+await settle()
+await advance(20000)
+A('T5c a still-drained plan keeps the conversation parked',
+  engine.inspect().waiting.some(w => w.sessionId === 'hold1') && held.followed.length === 0,
+  'followed=' + held.followed.length + ' waiting=' + JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)))
+setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+await advance(4000)
+A('T5c it releases as soon as the plan is healthy again',
+  held.followed.length >= 1 && !engine.inspect().waiting.some(w => w.sessionId === 'hold1'))
+CFG.conversationModeStrategy = 'fallback'
+
+// 5d. subagents are full participants: a child session id demotes on the same
+//     lane and returns on the same terms as a main session. The user's ask was
+//     explicit — the policy applies to subagents too.
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash'
+const child = fakeAgent('child-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('child-1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5d a subagent session demotes on the same lane', child.selection.provider === 'celestia'
+  && child.selection.model === 'deepseek-v4.1-flash', JSON.stringify(child.selection))
+A('T5d the child recorded its own original route',
+  engine.inspect().demoted.some(d => d.sessionId === 'child-1' && d.original.provider === 'zai-coding-cn'))
+setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
+fireTurnEnd('child-1', { code: 'QUOTA', message: 'quota' })
+await settle()
+await advance(4000)
+A('T5d the child returns to its plan model once the plan is healthy',
+  child.selection.provider === 'zai-coding-cn' && child.selection.model === 'glm-5.3-flash',
+  JSON.stringify(child.selection))
+
+// 6. rate limits (not quota) also park, and never demote
+CFG.conversationModeStrategy = 'fallback'
+const rl = fakeAgent('r1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('r1', { code: 'RATE_LIMIT', message: '429 too many requests' })
+await settle()
+A('T6 rate limit parks instead of demoting', engine.inspect().waiting.some(w => w.sessionId === 'r1'))
+A('T6 route untouched on a plain rate limit', rl.selection.model === 'glm-5.3-flash', JSON.stringify(rl.selection))
+
+// 7. an unrelated failure is ignored
+const before = engine.inspect().waiting.length
+fireTurnEnd('r1x', { code: 'INVALID_REQUEST', message: 'bad payload' })
+await settle()
+A('T7 unrelated failures are ignored', engine.inspect().waiting.length === before)
+
+// 8. the master switch turns the whole policy off
+CFG.conversationModeEnabled = false
+const off = fakeAgent('off1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('off1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T8 disabled → no demotion, no parking', off.selection.model === 'glm-5.3-flash'
+  && !engine.inspect().waiting.some(w => w.sessionId === 'off1'))
+CFG.conversationModeEnabled = true
+
+// 9. an empty lane with a quota failure parks rather than spinning
+CFG.conversationModeLane = ''
+const emptyLane = fakeAgent('e1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('e1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T9 empty lane parks instead of looping', engine.inspect().waiting.some(w => w.sessionId === 'e1'))
+
+// 10. cleanup disposers are registered (no timer leak across a plugin reload)
+A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.length)
+
+for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
+Date.now = realDateNow
+
+if (failures > 0) {
+  console.error('smoke-conversation-mode: ' + failures + ' failure(s)')
+  process.exit(1)
+}
+console.log('smoke-conversation-mode: ok')
