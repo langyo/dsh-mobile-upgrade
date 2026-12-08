@@ -102,6 +102,23 @@ function setPlan(provider, window, value) {
 }
 
 const agentsById = new Map()
+/** Build an agent WITHOUT registering it on the shared host. */
+function privateAgent(sessionId, route) {
+  const agent = {
+    session: fakeSession(sessionId),
+    options: { ...route },
+    selection: { ...route },
+    selected: [],
+    followed: [],
+    model: {
+      current: () => ({ ...agent.selection }),
+      select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) },
+    },
+    followup(message) { agent.followed.push(message) },
+  }
+  return agent
+}
+
 function fakeAgent(sessionId, route) {
   const agent = {
     session: fakeSession(sessionId),
@@ -1073,6 +1090,35 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     /appendPluginRecord: appendRecord\b/.test(hostSource)
       && !/appendPluginRecord:\s*(null|undefined)\b/.test(hostSource),
     'writer wiring')
+  // Behavioural twin: the resolver must actually yield a function, so a
+  // resolution that silently becomes null cannot pass on the text alone.
+  A('T25 the resolver is guarded by a real function check',
+    /typeof sessionModule\?\.appendPluginRecord === 'function'/.test(hostSource),
+    'function-check present')
+  // And an engine handed NO writer must degrade rather than write a bare event.
+  {
+    const bare = fakeAgent('nowriter-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    const noWriterCtx = {
+      get: (n) => (n === 'agents' ? { get: id => (id === 'nowriter-1' ? bare : undefined), list: () => [bare] }
+        : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: {} }) } : undefined)),
+      on: (k, fn) => { on(noWriterCtx, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: noWriterCtx.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const noWriterEngine = installConversationMode(noWriterCtx, noWriterCtx.logger(),
+      () => ({ conversationModeEnabled: true, conversationModeStrategy: 'fallback',
+        conversationModeLane: 'zai-coding-cn/glm-5.3-flash\\ncelestia/deepseek-v4.1-flash-1017',
+        conversationModeBuckets: '', conversationModeWakeBatch: 1,
+        conversationModeWakeIntervalMs: 4000, conversationModeResumeText: '' }),
+      { appendPluginRecord: null })
+    await noWriterEngine.handleFailure('nowriter-1', { code: 'QUOTA', message: 'quota' })
+    await settle()
+    A('T25 with no writer it writes no bare event (never corrupts the log)',
+      !bare.session.__events.some(e => e.type === 'conversation-mode/demoted'),
+      JSON.stringify(bare.session.__events.map(e => e.type)))
+    noWriterEngine.dispose()
+  }
 }
 
 // 26. Quota takes precedence over rate-limit wording. A 429 whose message also
@@ -1321,8 +1367,41 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
   A('T35 the host half disposes the previous engine on teardown',
     /engine\?\.dispose\?\.\(\)/.test(hostSource), 'teardown wiring')
-  A('T35 the engine really unsubscribes on dispose',
-    /for \(const off of subscriptions\.splice/.test(readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')))
+  // Behavioural, on a host whose listener registry nothing else shares: a
+  // disposed engine must be gone from the listener path (the `superseded` flag
+  // guards handleFailure, so the subscription is what has to be released).
+  {
+    const soloMap = new Map()
+    const soloListeners = new Map()
+    const solo = {
+      get: (n) => (n === 'agents' ? { get: id => soloMap.get(id), list: () => [...soloMap.values()] }
+        : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: {} }) } : undefined)),
+      on: (k, fn) => {
+        if (!soloListeners.has(k)) soloListeners.set(k, [])
+        soloListeners.get(k).push(fn)
+        return () => {
+          const l = soloListeners.get(k)
+          if (l !== undefined) { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1) }
+        }
+      },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: solo.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const doomed = installConversationMode(solo, solo.logger(), () => CFG,
+      { appendPluginRecord: hostAppendPluginRecord })
+    const victim = fakeAgent('dispose-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    soloMap.set('dispose-1', victim)
+    const beforeDispose = (soloListeners.get('session/event') ?? []).length
+    doomed.dispose()
+    const afterDispose = (soloListeners.get('session/event') ?? []).length
+    A('T35 dispose() removes its own session/event subscription',
+      beforeDispose === 1 && afterDispose === 0,
+      beforeDispose + ' -> ' + afterDispose)
+    A('T35 a disposed engine is gone from the listener path',
+      victim.selected.length === 0 && victim.followed.length === 0,
+      JSON.stringify(victim.selected))
+  }
 }
 
 // 36. The configured resume text must actually be used.
@@ -1371,6 +1450,126 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'toggleValue body')
   A('T38 the restart route reads the unwrapped toggle',
     /toggleValue\(config\.restartEnabled\)/.test(hostSource), 'restart gate')
+}
+
+// 40. A log that ends with a RETIRED marker must not be replayed: that is what
+//     stops a restored-then-switched conversation from being dragged back.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const closed = fakeAgent('closed-1', { provider: 'user/pick', model: 'chosen' })
+  closed.session.__events.push(
+    { type: 'plugin:conversation-mode/demoted', data: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, ignorable: true },
+    { type: 'plugin:conversation-mode/retired', data: { at: NOW }, ignorable: true },
+  )
+  const closedMap = new Map([['closed-1', closed]])
+  const closedCtx = {
+    get: (n) => (n === 'agents' ? { get: id => closedMap.get(id), list: () => [...closedMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(closedCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: closedCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const closedEngine = installConversationMode(closedCtx, closedCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T40 a retired episode is not replayed onto the user\'s later choice',
+    closed.selection.provider === 'user/pick' && closed.selection.model === 'chosen',
+    JSON.stringify(closed.selection))
+  A('T40 it injects no resume either', closed.followed.length === 0,
+    'followed=' + closed.followed.length)
+  closedEngine.dispose()
+}
+
+// 41. A restore must WRITE the retired marker, not merely stop caring.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const ep = fakeAgent('episode-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await engine.handleFailure('episode-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T41 a restore writes the retired marker to the session log',
+    ep.session.__events.some(e => e.type === 'plugin:conversation-mode/retired'),
+    JSON.stringify(ep.session.__events.map(e => e.type)))
+}
+
+// 42. The wake loop must not re-arm from a superseded tick: two timers would
+//     double the release cadence and defeat the pacing entirely.
+{
+  const src = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  A('T42 a stale wake tick cannot re-arm a second timer',
+    /const generation = \+\+wakeGeneration/.test(src)
+      && /if \(waiting\.size > 0 && generation === wakeGeneration\) \{/.test(src),
+    'generation stamp present')
+}
+
+// 43. A user who switches DURING an open episode must win. Restoring the
+//     pre-episode route would discard a decision they made while waiting.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const mid = privateAgent('mid-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const midMap = new Map([['mid-1', mid]])
+  const midCtx = {
+    get: (n) => (n === 'agents' ? { get: id => midMap.get(id), list: () => [...midMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(midCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: midCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const midEngine = installConversationMode(midCtx, midCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await midEngine.handleFailure('mid-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T43a demoted', mid.selection.provider === 'celestia', JSON.stringify(mid.selection))
+  // The user picks something else while the episode is still open.
+  mid.model.select({ provider: 'user/provider', model: 'user-pick' })
+  await settle()
+  A('T43b the user switch really landed',
+    mid.selection.provider === 'user/provider', JSON.stringify(mid.selection))
+  // Only NOW does the plan look healthy, so the first sweep that sees health
+  // is also the first sweep that sees the user's choice.
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T43 the mid-episode choice survives the plan returning',
+    mid.selection.provider === 'user/provider' && mid.selection.model === 'user-pick',
+    JSON.stringify(mid.selection))
+  midEngine.dispose()
+}
+
+// 44. And it survives a restart: the episode is closed, so the record is not
+//     replayed over that choice either.
+{
+  const midRestart = privateAgent('mid-2', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  await engine.handleFailure('mid-2', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  midRestart.model.select({ provider: 'user/provider', model: 'user-pick-2' })
+  await settle()
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  const followedBefore = midRestart.followed.length
+  const cold4 = installConversationMode(ctx, ctx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T44 a mid-episode choice survives a restart too',
+    midRestart.selection.provider === 'user/provider',
+    JSON.stringify(midRestart.selection))
+  A('T44 and adds no extra resume', midRestart.followed.length === followedBefore,
+    'followed ' + followedBefore + '->' + midRestart.followed.length)
+  cold4.dispose()
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
