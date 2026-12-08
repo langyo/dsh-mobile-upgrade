@@ -204,20 +204,16 @@ const fireTurnEnd = (sessionId, failure) => {
 // 1. the engine subscribes to the host event and wires the subagent lane
 A('T1 subscribes to session/event', hasListener('session/event'))
 await advance(0)
-// The host fires this once per session before its first model request; the
-// engine must record the lane as a durable policy event, because the service
-// itself exposes no writer (no update()).
-A('T1T engine subscribes to agent/created', hasListener('agent/created'))
+// The engine deliberately does NOT hook `agent/created`: subagent routing is
+// owned by the host's own settings writer on this deployment (first-wins), and
+// `allowedModels` is an unordered allowlist that cannot express a priority
+// order anyway. What the engine does for subagents is govern their failures
+// like any other session (pinned by stage 18).
+A('T1T the engine does not hook agent/created', !hasListener('agent/created'))
 const bootstrapAgent = fakeAgent('boot-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 emitEvent('agent/created', { agent: bootstrapAgent })
-const policyWrites = appended.filter(a => a.type === 'subagent/model-selection-policy')
-A('T1T subagent lane written as the durable policy event (not a nonexistent update())',
-  policyWrites.length === 1 && policyWrites[0].data.allowedModels.length === 2,
-  'writes=' + JSON.stringify(policyWrites.map(w => w.data.allowedModels)))
-A('T1T it is not written twice for the same session', (() => {
-  emitEvent('agent/created', { agent: bootstrapAgent })
-  return appended.filter(a => a.type === 'subagent/model-selection-policy').length === 1
-})())
+A('T1T it publishes no subagent routing policy of its own',
+  appended.filter(a => a.type === 'subagent/model-selection-policy').length === 0)
 
 // 2. quota failure demotes along the lane and records the original route
 const main = fakeAgent('s1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
@@ -770,22 +766,6 @@ A('T12a the engine wrote the demotion record for the first demoted session',
     && a.ignorable === true && a.data?.provider === 'zai-coding-cn'),
   'records=' + JSON.stringify(appended.filter(a => a.type.includes('conversation-mode')).map(a => a.id)))
 
-// 18b. An OFF-LANE route must fall back to the HEAD of the lane, not the tail.
-//      No other stage demotes a route outside the lane, so the fallback branch
-//      was unexercised.
-{
-  CFG.conversationModeEnabled = true
-  CFG.conversationModeStrategy = 'fallback'
-  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
-  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
-  const offLane = fakeAgent('offlane-1', { provider: 'some-other', model: 'unknown-model' })
-  await engine.handleFailure('offlane-1', { code: 'QUOTA', message: 'quota' })
-  await settle()
-  A('T18b an off-lane route falls back to the HEAD of the lane',
-    offLane.selected[0]?.provider === 'zai-coding-cn' && offLane.selected[0]?.model === 'glm-5.3-flash',
-    'first=' + JSON.stringify(offLane.selected[0]))
-}
-
 // 12b. END TO END: let the ENGINE write the record, then prove a fresh engine
 //      can replay it. The earlier stage seeds the log by hand, so it stays
 //      green even when the writer is a silent no-op — this is the assertion
@@ -906,25 +886,30 @@ A('T17 a localised exhaustion message is treated as plan exhaustion',
   CFG.conversationModeEnabled = true
 }
 
-// 18. SUBAGENT PARITY. The lane reaches delegation as the durable
-//     `subagent/model-selection-policy` (the allowlist the delegation tool
-//     checks), NOT as a forced selection: `agent/created` cannot tell an
-//     explicit caller route from an inherited one, so steering there would
-//     override a route the user asked for on purpose.
+// 18. SUBAGENT ROUTING STAYS WITH THE HOST. The engine publishes no
+//     `subagent/model-selection-policy`: the host's own settings writer owns
+//     that record on this deployment (the projection is first-wins), and
+//     `allowedModels` is an unordered allowlist that could not express a
+//     priority order anyway. What the engine does for a subagent is govern its
+//     failures exactly as it does a main session.
 CFG.conversationModeEnabled = true
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeBuckets = 'zai:fiveHour'
 CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 {
   const before = appended.filter(a => a.type === 'subagent/model-selection-policy').length
-  const childAgent = fakeAgent('sub-cm-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  // Start the child on the lane HEAD so a quota failure has somewhere to go.
+  const childAgent = fakeAgent('sub-cm-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
   childAgent.session.header = { origin: 'subagent', parentSession: 'parent-1' }
   emitEvent('agent/created', { agent: childAgent, source: 'startup' })
-  const policy = appended.filter(a => a.type === 'subagent/model-selection-policy')
-  A('T18 the lane reaches delegation as the durable policy allowlist',
-    policy.length === before + 1 && policy[policy.length - 1].data.allowedModels.length === 2,
-    'writes=' + JSON.stringify(policy.map(w => w.data.allowedModels.length)))
-  A('T18 the policy preserves the lane order, head first',
-    policy[policy.length - 1].data.allowedModels[0].provider === 'zai-coding-cn',
-    JSON.stringify(policy[policy.length - 1].data.allowedModels))
+  A('T18 the engine publishes no subagent routing policy of its own',
+    appended.filter(a => a.type === 'subagent/model-selection-policy').length === before,
+    'writes=' + before + '->' + appended.filter(a => a.type === 'subagent/model-selection-policy').length)
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  await engine.handleFailure('sub-cm-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T18 a subagent session is governed by the same lane as a main session',
+    childAgent.selection.provider === 'celestia', JSON.stringify(childAgent.selection))
 }
 
 // 18b. An OFF-LANE route must fall back to the HEAD of the lane, not the tail.
@@ -1000,23 +985,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'wait=' + (after === undefined ? 'none' : after.until - NOW))
 }
 
-// 20. A RESUMED session must not be handed a lane policy. `agent/created`
-//     fires for 'resume' too, and pinning the lane onto a resumed main session
-//     would restrict what it may select ever after.
+// 20. A fork of a MAIN session carries `parentSession` but is not a subagent;
+//     the host's own docs say so, and the engine must not treat it as one.
 {
   CFG.conversationModeEnabled = true
   CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
-  const before = appended.filter(a => a.type === 'subagent/model-selection-policy').length
-  const resumed = fakeAgent('resumed-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
-  resumed.session.header = { origin: 'main' }
-  emitEvent('agent/created', { agent: resumed, source: 'resume' })
-  A('T20 a resumed session is not given a lane policy',
-    appended.filter(a => a.type === 'subagent/model-selection-policy').length === before)
-  const fresh = fakeAgent('fresh-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
-  fresh.session.header = { origin: 'main' }
-  emitEvent('agent/created', { agent: fresh, source: 'startup' })
-  A('T20 a fresh start still gets the policy (the guard is not a blanket off)',
-    appended.filter(a => a.type === 'subagent/model-selection-policy').length === before + 1)
+  const fork = fakeAgent('fork-20', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  fork.session.header = { origin: 'main', parentSession: 'some-main' }
+  emitEvent('agent/created', { agent: fork, source: 'startup' })
+  A('T20 a fork of a main session is not re-routed by anything at creation',
+    fork.selection.provider === 'celestia' && fork.selected.length === 0,
+    JSON.stringify(fork.selection))
 }
 
 // 21. A rate-limited waiter honours its OWN deadline even while the plan reads
