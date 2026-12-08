@@ -11,7 +11,6 @@
  *     `.followup(msg)` — `dsh-agent/src/index.ts:580`, `runtime-types.ts:190-252`
  *   - `ctx.get('costMeter').getLocalState()` → `{ codingPlans: { [provider]: { windows: { [w]: { percent, resetsAt, unlimited, text } } } } }`
  *     — `dsh-cost-meter/lib/typert.host.js:562-585`
- *   - `ctx.get('subagentModelSelection').update({ enabled, allowedModels })`
  *
  * Time is a manual clock (fake `Date.now`, recorded timers), so the gradual wake
  * and the plan-reset windows run instantly and deterministically.
@@ -153,8 +152,9 @@ const ctx = {
   get(name) {
     if (name === 'agents') return { get: id => agentsById.get(id), list: () => [...agentsById.values()] }
     if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
-    // The real service is read-only: no update(). The engine must write the
-    // durable subagent/model-selection-policy event instead.
+    // The real service is read-only (no update()), and the engine publishes
+    // nothing for routing — it only needs the face to exist so an accidental
+    // dependency shows up as a failure rather than a silent undefined.
     if (name === 'subagentModelSelection') return { current: () => ({ enabled: true, allowedModels: [] }) }
     return undefined
   },
