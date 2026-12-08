@@ -680,6 +680,37 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
         && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
       'wiring checked')
   }
+  // BEHAVIOURAL: hand the engine a config built out of RAW VOLATILE REFS —
+  // exactly what the host supplies — and prove it still parses a lane. A
+  // host-half refactor that dropped the unwrap would leave the source-shape
+  // assertion above green while the policy went inert in production; this
+  // stage fails instead.
+  {
+    const { createRequire: cr } = await import('node:module')
+    const req2 = cr('/mnt/work/dsh/package.json')
+    const sm = await import(req2.resolve('@deepseek-ai/schemastery'))
+    const zz = sm.default ?? sm
+    const realSchema = zz.object({
+      conversationModeEnabled: zz.boolean().default(true).volatile(),
+      conversationModeStrategy: zz.string().default('fallback').volatile(),
+      conversationModeLane: zz.string().default('zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017').volatile(),
+      conversationModeBuckets: zz.string().default('zai:fiveHour').volatile(),
+      conversationModeWakeBatch: zz.number().default(1).volatile(),
+      conversationModeWakeIntervalMs: zz.number().default(4000).volatile(),
+      conversationModeResumeText: zz.string().default('').volatile(),
+    })
+    const refConfig = realSchema({})
+    A('T11 the probe config really is raw refs (the production shape)',
+      typeof refConfig.conversationModeLane === 'object'
+        && typeof refConfig.conversationModeLane.get === 'function')
+    const refEngine = installConversationMode(ctx, ctx.logger(), () => refConfig,
+      { appendPluginRecord: hostAppendPluginRecord })
+    A('T11 the engine parses a real two-route lane from raw volatile refs',
+      refEngine.inspect().lane.length === 2, 'lane=' + JSON.stringify(refEngine.inspect().lane))
+    A('T11 the engine reads the strategy out of a ref',
+      refEngine.inspect().mode === 'fallback')
+    refEngine.dispose?.()
+  }
   A('T11 an unwrapped lane string survives parseLane',
     (() => {
       const probe = installConversationMode(ctx, ctx.logger(), () => ({
