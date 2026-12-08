@@ -115,6 +115,12 @@ function fakeSession(id) {
     get seq() { return events.length },
     eventAt(seq) { return events[seq] },
     append(type, data) { const e = { type, data }; events.push(e); appended.push({ id, type, data }); return e },
+    appendPluginRecord(type, data) {
+      const e = { type, data, ignorable: true }
+      events.push(e)
+      appended.push({ id, type, data, ignorable: true })
+      return events.length - 1
+    },
   }
 }
 const ctx = {
@@ -653,7 +659,7 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   // A session whose log already carries the durable demotion record, sitting
   // on the metered model — exactly the shape after a restart.
   const rebooted = fakeAgent('reboot-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
-  rebooted.session.append('conversation-mode/demoted', {
+  rebooted.session.appendPluginRecord('plugin:conversation-mode/demoted', {
     provider: 'zai-coding-cn', model: 'glm-5.3-flash',
   })
   // A fresh engine: new in-memory state, same host.
@@ -666,6 +672,25 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
     JSON.stringify(rebooted.selection))
   A('T12 it also resumes the conversation', rebooted.followed.length >= 1,
     'followed=' + rebooted.followed.length)
+}
+
+// 13. LOG SAFETY: every event this engine writes must survive the host's
+//     fail-closed vocabulary gate. An unknown type WITHOUT `ignorable: true`
+//     makes the host refuse the entire session log on the next read
+//     (dsh-session-persistence/src/storage-contract.ts, validateStoredEvents),
+//     which turns a demotion into data loss.
+{
+  const written = appended.filter(a => a.type.startsWith('plugin:') || a.type.includes('conversation-mode'))
+  A('T13 the engine wrote at least one durable record', written.length > 0,
+    'types=' + JSON.stringify([...new Set(written.map(w => w.type))]))
+  A('T13 every durable record is namespaced under plugin:',
+    written.every(w => w.type.startsWith('plugin:')),
+    JSON.stringify([...new Set(written.map(w => w.type))]))
+  A('T13 every durable record is marked ignorable (the log stays readable)',
+    written.every(w => w.ignorable === true),
+    JSON.stringify(written.map(w => ({ t: w.type, i: w.ignorable }))))
+  A('T13 nothing is written under the old bare, un-ignorable type',
+    !written.some(w => w.type === 'conversation-mode/demoted'))
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
