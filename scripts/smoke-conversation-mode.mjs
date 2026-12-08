@@ -112,14 +112,14 @@ function fakeSession(id) {
   const events = []
   return {
     id,
-    get lastLiveSeq() { return events.length },
-    eventAt: seq => events[seq],
+    get seq() { return events.length },
+    eventAt(seq) { return events[seq] },
     append(type, data) { const e = { type, data }; events.push(e); appended.push({ id, type, data }); return e },
   }
 }
 const ctx = {
   get(name) {
-    if (name === 'agents') return { get: id => agentsById.get(id) }
+    if (name === 'agents') return { get: id => agentsById.get(id), list: () => [...agentsById.values()] }
     if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
     // The real service is read-only: no update(). The engine must write the
     // durable subagent/model-selection-policy event instead.
@@ -639,6 +639,33 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
       }))
       return probe.inspect().lane.length === 2
     })())
+}
+
+// 12. RESTART DURABILITY: after a host restart the in-memory map is empty,
+//     but the session log still records the demotion. A cold engine must
+//     replay that record and put the conversation back — otherwise the
+//     "stop burning pay-per-token quota" promise dies with every restart.
+{
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+  // A session whose log already carries the durable demotion record, sitting
+  // on the metered model — exactly the shape after a restart.
+  const rebooted = fakeAgent('reboot-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  rebooted.session.append('conversation-mode/demoted', {
+    provider: 'zai-coding-cn', model: 'glm-5.3-flash',
+  })
+  // A fresh engine: new in-memory state, same host.
+  const coldEngine = installConversationMode(ctx, ctx.logger(), () => CFG)
+  A('T12 a cold engine starts with no in-memory demotions',
+    coldEngine.inspect().demoted.length === 0)
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T12 the cold engine replays the durable record and restores the route',
+    rebooted.selection.provider === 'zai-coding-cn' && rebooted.selection.model === 'glm-5.3-flash',
+    JSON.stringify(rebooted.selection))
+  A('T12 it also resumes the conversation', rebooted.followed.length >= 1,
+    'followed=' + rebooted.followed.length)
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
