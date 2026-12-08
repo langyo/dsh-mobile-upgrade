@@ -115,9 +115,9 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 //      it degrades to the previous literals on a host without the tokens.
 // 15. list sync: the sidebar's history list is loaded by exactly one host
 //      call per connection generation, and when that one call fails or
-//      hangs the sidebar stays empty forever — the host folds the failure
-//      into a phase that never leaves "pending", and nothing on the page
-//      ever retries. This feature is the missing recovery loop: the list
+//      hangs the sidebar stays empty with nothing left to retry it — the
+//      host folds the failure into a phase that never leaves "pending",
+//      and its only re-pull is the next transport bounce. This feature is the missing recovery loop: the list
 //      store's pending phase is watched, refreshList is re-driven on a
 //      stepped backoff (reset by a transport recovery, the browser's
 //      online event, or the page becoming visible), and the list POST —
@@ -703,10 +703,11 @@ function mfxTr(hans, hant, en) {
 		// the page ever retries until the transport happens to bounce. The
 		// same call can also HANG: the host sends it with no abort signal
 		// and no deadline, so a wedged attempt holds the manager's
-		// single-flight slot forever, and not even the host's own
-		// generation reconnects can start a new pull while it holds one.
-		// On a large corpus both shapes are routine, and the user-facing
-		// story is "the sidebar is empty and stays empty".
+		// single-flight slot until the next transport bounce (the host's
+		// handleConnected clears it there) — and a broken tunnel is
+		// precisely what stops bouncing. On a large corpus these shapes
+		// are routine, and the user-facing story is "the sidebar is empty
+		// and stays empty".
 		//
 		// This feature is the missing recovery loop, plus the visibility
 		// the failure never had:
@@ -719,9 +720,12 @@ function mfxTr(hans, hant, en) {
 		//     online event, or the page becoming visible. The host's
 		//     single-flight makes double-driving harmless; the pending phase
 		//     makes it necessary.
-		//   - The hang: a fetch layer gives /api/session/list the deadline
-		//     the host never gave it. The cap starts at two minutes and
-		//     doubles per consecutive timeout — a busy host legitimately
+		//   - The hang: a fetch layer gives the list POST the deadline the
+		//     host never gave it, over BOTH the header and the body phase
+		//     (the host's response.json() runs with none of its own, so a
+		//     stalled 4 MB body would hold the slot long past "finished
+		//     headers"). The cap starts at two minutes and doubles per
+		//     consecutive timeout — a busy host legitimately
 		//     needs longer, and cutting a six-minute build-up at the same
 		//     two-minute point would loop forever — resetting on any OK
 		//     answer. Aborting settles the manager's attempt, so the next
@@ -759,17 +763,28 @@ function mfxTr(hans, hant, en) {
 			if (!lsShared) {
 				lsShared = window.__mfxListSyncState = {
 					everSeen: false, // a wrapped list request ran on this page
-					inflight: false, // one is running right now
+					inflight: 0,     // concurrent wrapped list requests on the wire
 					nextCapMs: 0     // deadline for the next attempt (0 = base)
 				};
 			}
 			if (!window.__mfxListAbortPatched) {
 				window.__mfxListAbortPatched = true;
 				var lsOrigFetch = window.fetch.bind(window);
+				// Route shape: the page posts the DOCUMENT-RELATIVE route —
+				// the connection layer builds "/api/session/list" and then
+				// slices the leading slash off (rpc: `${channel}/${endpoint}`.slice(1)),
+				// so the wire string is "api/session/list". Match that shape
+				// with a boundary check (also tolerating a leading slash and
+				// rejecting siblings like api/session/listfoo).
+				var LS_ROUTE = "api/session/list";
 				window.fetch = function (input, init) {
 					var url = typeof input === "string" ? input : (input && input.url) || "";
 					var method = String((init && init.method) || (input && input.method) || "GET");
-					if (url.indexOf("/api/session/list") === -1 || method.toUpperCase() !== "POST") {
+					var path = String(url).split("?")[0];
+					var at = path.indexOf(LS_ROUTE);
+					var after = at === -1 ? "" : path.charAt(at + LS_ROUTE.length);
+					if (at === -1 || method.toUpperCase() !== "POST"
+						|| !(after === "" || after === "/" || after === "?")) {
 						return lsOrigFetch(input, init);
 					}
 					var outer = init && init.signal ? init.signal : null;
@@ -785,21 +800,59 @@ function mfxTr(hans, hant, en) {
 					var cap = lsShared.nextCapMs > 0
 						? Math.min(LS_ABORT_MAX_MS, lsShared.nextCapMs) : LS_ABORT_BASE_MS;
 					lsShared.everSeen = true;
-					lsShared.inflight = true;
+					lsShared.inflight += 1;
+					// Header-phase deadline: no headers within the cap is a
+					// timeout, and the next attempt's cap doubles for it.
 					var timer = setTimeout(function () {
 						inner.abort(new Error("mfx-list-sync: list request cap " + Math.round(cap / 1000) + "s"));
 						lsShared.nextCapMs = Math.min(LS_ABORT_MAX_MS, cap * 2);
 					}, cap);
+					// Body-phase deadline: on a 4 MB response over a lossy
+					// tunnel, headers can arrive and the BODY still stall —
+					// and the host's `await response.json()` runs with no
+					// deadline and no signal, so that shape would hold the
+					// manager's slot forever while looking finished to the
+					// wire. Armed when headers arrive, retired when the read
+					// SETTLES (clearing at call-start would make the window
+					// zero-width, since the host starts the read at once and
+					// the stall happens inside it); aborting the controller
+					// rejects the stalled read, which folds exactly like any
+					// other transport failure and releases the slot.
+					var bodyTimer = null;
 					var finish = function () {
 						clearTimeout(timer);
-						lsShared.inflight = false;
+						lsShared.inflight = Math.max(0, lsShared.inflight - 1);
 						if (outer) outer.removeEventListener("abort", onOuter);
 					};
 					return lsOrigFetch(input, lsInit).then(
 						function (res) {
 							finish();
-							if (res && res.ok) lsShared.nextCapMs = 0;
-							return res;
+							if (!res || !res.ok) return res;
+							lsShared.nextCapMs = 0;
+							bodyTimer = setTimeout(function () {
+								inner.abort(new Error("mfx-list-sync: list response body stalled past " + Math.round(cap / 1000) + "s"));
+								lsShared.nextCapMs = Math.min(LS_ABORT_MAX_MS, cap * 2);
+							}, cap);
+							// Read-through view of the response: every member
+							// passes to the real one; json/text return a
+							// guarded read whose settle retires the deadline.
+							return new Proxy(res, {
+								get: function (target, prop) {
+									if (prop === "json" || prop === "text") {
+										var orig = target[prop];
+										return function () {
+											var read = Promise.resolve(orig.apply(target, arguments));
+											var done = function () {
+												if (bodyTimer) { clearTimeout(bodyTimer); bodyTimer = null; }
+											};
+											read.then(done, done);
+											return read;
+										};
+									}
+									var v = target[prop];
+									return typeof v === "function" ? v.bind(target) : v;
+								},
+							});
 						},
 						function (err) { finish(); throw err; }
 					);
@@ -821,9 +874,36 @@ function mfxTr(hans, hant, en) {
 				} catch (e) {}
 				return null;
 			}
+			// The re-drive entry point, resolved once from the faces this host
+			// actually exposes: the public contract method is `refresh()`
+			// (ISessions; the service hands it to the manager's refreshList),
+			// and older/other builds may only carry the manager's method.
+			// Neither face means this host cannot be re-driven at all — said
+			// once in the console, never pretended with counting attempts.
+			var lsDrive = null;
+			var lsDriveWarned = false;
+			(function () {
+				try {
+					if (lsSvc && typeof lsSvc.refresh === "function") {
+						lsDrive = function () { return lsSvc.refresh(); };
+						return;
+					}
+					var m = lsSvc && lsSvc.manager;
+					if (m && typeof m.refreshList === "function") {
+						lsDrive = function () { return m.refreshList(); };
+					}
+				} catch (e) {}
+			})();
 			function lsNoteInput() { lsLastInput = Date.now(); }
+			// Any user input counts as activity for the idle rules — wheel,
+			// scroll and pointermove too: a desktop user reading and scrolling
+			// with no click or key for a minute is not idle, and an autonomous
+			// reload must never land mid-scroll.
 			document.addEventListener("pointerdown", lsNoteInput, true);
 			document.addEventListener("keydown", lsNoteInput, true);
+			document.addEventListener("wheel", lsNoteInput, { capture: true, passive: true });
+			document.addEventListener("scroll", lsNoteInput, { capture: true, passive: true });
+			document.addEventListener("pointermove", lsNoteInput, { capture: true, passive: true });
 			function lsReadReloadStamp() {
 				try { return parseInt(sessionStorage.getItem(LS_RELOAD_KEY) || "0", 10) || 0; } catch (e) { return 0; }
 			}
@@ -867,21 +947,28 @@ function mfxTr(hans, hant, en) {
 				var mgr = lsManagerSnap();
 				lsLastError = mgr && mgr.error && mgr.error.code ? String(mgr.error.code) : "";
 				// "An attempt is running" means a wrapped list fetch is
-				// actually on the wire — NOT the manager's listState: the
-				// host leaves that at "loading" whenever a pull dies without
-				// a folded RemoteFailure (a proxy 504 cut, our own deadline
-				// abort), which is exactly the stuck shape this loop exists
-				// to re-drive. A "loading" manager with nothing on the wire
-				// is a dead attempt, and it must retry.
-				if (!lsShared.inflight && now >= lsNextAttemptAt) {
+				// actually on the wire — deliberately NOT the manager's
+				// listState: that is host-internal shape (loading in flight,
+				// error after a folded failure, and left at loading only by
+				// assembly-fault rethrows), and it has changed across host
+				// versions. The wire is the one signal that travels. A
+				// manager stuck at loading with nothing on the wire is a
+				// dead attempt, and it must retry.
+				if (lsDrive === null) {
+					if (!lsDriveWarned) {
+						lsDriveWarned = true;
+						try { console.warn("[dsh-mobile-upgrade] list sync: no refresh face on ctx.sessions (expected refresh()) — the watchdog cannot re-drive the list"); } catch (e) {}
+					}
+				} else if (lsShared.inflight === 0 && now >= lsNextAttemptAt) {
 					lsAttempts += 1;
 					var gap = LS_BACKOFFS[Math.min(lsAttempts - 1, LS_BACKOFFS.length - 1)];
 					lsNextAttemptAt = now + Math.round(gap * (0.75 + Math.random() * 0.5));
 					var p;
-					try { p = lsSvc.refreshList(); } catch (e) { p = null; }
-					// The manager folds its own failures; a throw here means
-					// the transport rejected outright — the backoff loop is
-					// the response, never an unhandled rejection.
+					try { p = lsDrive(); } catch (e) { p = null; }
+					// The manager folds transport failures into results; a
+					// throw here is atypical (assembly fault, or an older
+					// host's rethrow shape) — the backoff loop is the
+					// response, never an unhandled rejection.
 					Promise.resolve(p).catch(function (err) {
 						try {
 							console.info("[dsh-mobile-upgrade] list sync: attempt " + lsAttempts
@@ -947,7 +1034,7 @@ function mfxTr(hans, hant, en) {
 						active: true,
 						waitedSec: Math.round(ms / 1000),
 						attempts: lsAttempts,
-						inflightNow: lsShared.inflight,
+						inflightNow: lsShared.inflight > 0,
 						error: mgr && mgr.error && mgr.error.code ? String(mgr.error.code) : "",
 						reloadHint: !lsShared.everSeen && ms >= LS_STUCK_NOFETCH_MS
 					};
@@ -969,7 +1056,7 @@ function mfxTr(hans, hant, en) {
 					lastError: lsLastError,
 					fetch: {
 						everSeen: lsShared.everSeen,
-						inflight: lsShared.inflight,
+						inflightCount: lsShared.inflight,
 						nextCapMs: lsShared.nextCapMs
 					}
 				};

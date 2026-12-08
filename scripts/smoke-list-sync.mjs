@@ -158,7 +158,7 @@ let connStateSnap = 'disconnected'
 
 const rawFetch = (input, init) => {
   const url = typeof input === 'string' ? input : input.url
-  if (url.indexOf('/api/session/list') === -1) return Promise.resolve({ ok: true, json: async () => ({}) })
+  if (url.indexOf('api/session/list') === -1) return Promise.resolve({ ok: true, json: async () => ({}) })
   if (listFetchShouldSucceed && bodyStallMode) {
     rawSettled.push('headers-ok')
     return Promise.resolve({
@@ -201,13 +201,13 @@ const sessionsFace = {
     subscribe: (fn) => { listSubs.push(fn); return () => {} },
   },
   manager: { getListSnapshot: () => ({ items: [], state: mgrState, phase: listPhase, error: mgrError }) },
-  refreshList: () => {
+  refresh: () => {
     // faithful manager single-flight: a call while one is running returns the
     // SAME pending promise — no new fetch, no new attempt
     if (inflightRefresh) return inflightRefresh
     refreshCalls++
     mgrState = 'loading'
-    inflightRefresh = windowStub.fetch('/api/session/list', {
+    inflightRefresh = windowStub.fetch('api/session/list', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     }).then(
       (fres) => {
@@ -260,7 +260,7 @@ const flush = async () => { await Promise.resolve(); await Promise.resolve(); aw
 await flush(); advance(1100); await flush()
 A('T1 first attempt fires while pending (transport down)', refreshCalls === 1, 'calls=' + refreshCalls)
 A('T1 fetch layer saw the request', windowStub.__mfxListSyncState.everSeen === true)
-A('T1 fetch marked inflight', windowStub.__mfxListSyncState.inflight === true)
+A('T1 fetch marked inflight', windowStub.__mfxListSyncState.inflight === 1)
 A('T1 manager stuck at loading/pending (faithful model)', mgrState === 'loading' && listPhase === 'pending')
 A('T1b sync row dark inside the warn grace (7b reads snapshot live)',
   connRow().getAttribute('data-on') === '0', 'data-on=' + connRow().getAttribute('data-on'))
@@ -268,7 +268,7 @@ A('T1b sync row dark inside the warn grace (7b reads snapshot live)',
 // 2. hang past the 120s cap: abort, inflight clears, cap doubles to 240s
 advance(120000); await flush()
 A('T2 cap abort fired', rawSettled.includes('aborted'), rawSettled.join(','))
-A('T2 inflight cleared after abort', windowStub.__mfxListSyncState.inflight === false)
+A('T2 inflight cleared after abort', windowStub.__mfxListSyncState.inflight === 0)
 A('T2 next cap doubled to 240000', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
 A('T2 failure folded to gateway/internal; phase still pending', mgrState === 'error' && mgrError.code === 'gateway/internal' && listPhase === 'pending')
 A('T2b sync row lit while stuck past the grace',
