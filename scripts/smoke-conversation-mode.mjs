@@ -138,7 +138,7 @@ const ctx = {
     if (typeof dispose === 'function') disposers.push(dispose)
   },
   inject(_deps, fn) { fn({ get: ctx.get }) },
-  logger() { return { info() {}, warn() {}, error() {} } },
+  logger() { return { info() {}, warn(...a) { if (String(a[0]).includes('[release]')) console.error(a.join(' ')) }, error() {} } },
 }
 const disposers = []
 
@@ -414,6 +414,14 @@ CFG.conversationModeEnabled = true
 CFG.conversationModeWakeBatch = 1
 CFG.conversationModeWakeIntervalMs = 600000
 CFG.conversationModeBuckets = 'zai:fiveHour'
+// Drain every demotion earlier stages left behind, so the sweep's single wake
+// slot reaches THIS stage's session. Measured: without this, a leftover
+// demotion consumes the slot, the double-resume guard is never reached, and
+// deleting it leaves the whole suite green.
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+for (let round = 0; round < 6; round += 1) { await advance(16000); await settle() }
+A('T5j precondition: no earlier demotion is left to eat the sweep budget',
+  engine.inspect().demoted.length === 0, 'demoted=' + JSON.stringify(engine.inspect().demoted.map(d => d.sessionId)))
 setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
 const both = fakeAgent('both1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 fireTurnEnd('both1', { code: 'QUOTA', message: 'quota' })   // step 1: demote to celestia
@@ -692,6 +700,79 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   A('T13 nothing is written under the old bare, un-ignorable type',
     !written.some(w => w.type === 'conversation-mode/demoted'))
 }
+
+// 14. Resume at the ADVERTISED reset even if the meter still reads drained.
+//     Without this clause a meter stuck at 100% wedges every paused
+//     conversation forever, so the deadline has its own release path.
+CFG.conversationModeStrategy = 'pause'
+CFG.conversationModeEnabled = true
+CFG.conversationModeBuckets = 'zai:fiveHour'
+CFG.conversationModeWakeIntervalMs = 4000
+CFG.conversationModeWakeBatch = 5
+for (let round = 0; round < 6; round += 1) { await advance(16000); await settle() }
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 60_000).toISOString() })
+const resetWait = fakeAgent('reset1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('reset1', { code: 'QUOTA', message: 'quota' })
+await settle()
+const resetBefore = resetWait.followed.length
+await advance(68_000)   // past the advertised reset, meter still at 100%
+await settle()
+A('T14 it resumes at the advertised reset even though the meter still reads drained',
+  resetWait.followed.length > resetBefore,
+  'resumes=' + (resetWait.followed.length - resetBefore))
+
+// 15. The WAIT CEILING: a plan that never reports a reset must not wedge a
+//     conversation for all time.
+CFG.conversationModeWakeIntervalMs = 600000
+setPlan('zai', 'fiveHour', { percent: 100 })
+const ceiling = fakeAgent('ceil1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('ceil1', { code: 'QUOTA', message: 'quota' })
+await settle()
+const ceilBefore = ceiling.followed.length
+await advance(12 * 60 * 60 * 1000 + 700_000)
+await settle()
+A('T15 a waiter whose plan never reports a reset is released at the wait ceiling',
+  ceiling.followed.length > ceilBefore, 'resumes=' + (ceiling.followed.length - ceilBefore))
+
+// 17. Quota breadth: classification must not depend on the exact code string.
+//     ACC... and a localised message are both plan exhaustion.
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+const accountQuota = fakeAgent('acct1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('acct1', { code: 'ACCOUNT_QUOTA', message: 'billing blocked' })
+await settle()
+A('T17 ACCOUNT_QUOTA is treated as plan exhaustion',
+  accountQuota.selection.model !== 'glm-5.3-flash', JSON.stringify(accountQuota.selection))
+const localised = fakeAgent('cn1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('cn1', { code: '', message: '套餐额度已用尽' })
+await settle()
+A('T17 a localised exhaustion message is treated as plan exhaustion',
+  localised.selection.model !== 'glm-5.3-flash', JSON.stringify(localised.selection))
+
+// 16. The master switch gates the FAILURE path. (The sweep's own switch gate
+//     is asserted structurally below rather than behaviourally: the sweep runs
+//     from a shared timer, so a stage-local behavioural assertion here would
+//     race every other stage's timers — that is a test-isolation limit, not a
+//     statement about the engine.)
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeEnabled = false
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+const offAgent = fakeAgent('off-16', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+await fireTurnEnd('off-16', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T16 with the policy off a quota failure changes nothing',
+  offAgent.selection.model === 'glm-5.3-flash' && offAgent.selected.length === 0,
+  JSON.stringify(offAgent.selection))
+{
+  const src = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  A('T16 the restore sweep and the wake loop both honour the switch',
+    /async function restoreSweep\(\) \{\s*\n\s*const current = config\(\)\s*\n\s*if \(!current\.enabled\) return/.test(src)
+      && /if \(!current\.enabled\) return\s*\n\s*const now = Date\.now\(\)/.test(src)
+      && /if \(!config\(\)\.enabled\) return false/.test(src),
+    'switch gates checked at the sweep, the wake loop and the mutation point')
+}
+CFG.conversationModeEnabled = true
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
