@@ -1257,6 +1257,143 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   fresh2.dispose()
 }
 
+// 32. A SECOND episode must re-read the live route. Restoring clears the
+//     episode, so a user who deliberately switches after a restore is not
+//     dragged back to the previous cycle's model on the next failure.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const cyc = fakeAgent('cycle-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  // Episode 1: quota fails, it steps down.
+  await engine.handleFailure('cycle-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T32a cycle 1 demoted', cyc.selection.model !== 'glm-5.3-flash', JSON.stringify(cyc.selection))
+  // Plan returns: restore.
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T32b cycle 1 restored to the plan model',
+    cyc.selection.provider === 'zai-coding-cn' && cyc.selection.model === 'glm-5.3-flash',
+    JSON.stringify(cyc.selection))
+  // The user deliberately picks something else.
+  cyc.model.select({ provider: 'personal/choice', model: 'my-model' })
+  await settle()
+  // Episode 2: it fails again.
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  await engine.handleFailure('cycle-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  const rec = engine.inspect().demoted.find(d => d.sessionId === 'cycle-1')
+  A('T32 a second episode records the route live NOW, not the previous episode\'s',
+    rec?.original?.provider === 'personal/choice', JSON.stringify(rec?.original))
+}
+
+// 33. A replayed demotion is adopted ONCE per process. Re-seeding every sweep
+//     would resurrect a stale log record and revert a later deliberate switch.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const once = fakeAgent('once-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  once.session.__events.push({
+    type: 'plugin:conversation-mode/demoted',
+    data: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    ignorable: true,
+  })
+  const onceEngine = installConversationMode(ctx, ctx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let round = 0; round < 2; round += 1) { await advance(16000); await settle() }
+  once.model.select({ provider: 'other-provider', model: 'user-pick' })
+  const followedBefore = once.followed.length
+  await advance(16000); await settle()
+  A('T33 a replayed demotion is adopted once, not on every sweep',
+    once.selection.provider === 'other-provider' && once.followed.length === followedBefore,
+    JSON.stringify(once.selection) + ' followed ' + followedBefore + '->' + once.followed.length)
+  onceEngine.dispose()
+}
+
+// 34. A disposed session must be dropped from the engine's bookkeeping, or a
+//     same-id resume inherits stale state and a later restore jumps onto a
+//     model the user abandoned.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'pause'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const gone = fakeAgent('gone-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const goneEngine = installConversationMode(ctx, ctx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const soloGone = new Map([['gone-1', gone]])
+  void soloGone
+  await goneEngine.handleFailure('gone-1', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T34a precondition: it is tracked', goneEngine.inspect().waiting.length > 0)
+  emitEvent('session/disposed', { id: 'gone-1' })
+  A('T34 a disposed session is dropped from the engine bookkeeping',
+    goneEngine.inspect().waiting.length === 0, JSON.stringify(goneEngine.inspect().waiting))
+  goneEngine.dispose()
+}
+
+// 35. The host half must dispose the previous engine on teardown: a volatile
+//     settings edit re-installs while the old listeners still answer.
+{
+  const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T35 the host half disposes the previous engine on teardown',
+    /engine\?\.dispose\?\.\(\)/.test(hostSource), 'teardown wiring')
+  A('T35 the engine really unsubscribes on dispose',
+    /for \(const off of subscriptions\.splice/.test(readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')))
+}
+
+// 36. The configured resume text must actually be used.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'pause'
+  CFG.conversationModeBuckets = ''
+  CFG.conversationModeResumeText = 'RESUME-TEXT-PROBE'
+  const txt = fakeAgent('txt-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await engine.handleFailure('txt-1', { code: 'QUOTA', message: 'quota' })
+  await advance(8000); await settle()
+  const last = txt.followed[txt.followed.length - 1]
+  A('T36 the configured resume text is what gets sent',
+    last?.content?.[0]?.text === 'RESUME-TEXT-PROBE',
+    JSON.stringify(last?.content?.[0]?.text))
+  CFG.conversationModeResumeText = ''
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+}
+
+// 37. The 60 s ceiling is a bound in its own right — a large base is the only
+//     way to reach it without the 16x factor cap masking it.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = ''
+  CFG.conversationModeWakeIntervalMs = 600000
+  CFG.conversationModeWakeBatch = 50
+  const big = fakeAgent('big-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await engine.handleFailure('big-1', { code: 'RATE_LIMIT', message: '429' })
+  await settle()
+  const w = engine.inspect().waiting.find(x => x.sessionId === 'big-1')
+  A('T37 the wait is capped at 60s even from a 10-minute base',
+    w !== undefined && w.until - NOW === 60000, 'wait=' + (w === undefined ? 'none' : w.until - NOW))
+  CFG.conversationModeWakeIntervalMs = 4000
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+}
+
+// 38. The host half's unwrapper is load-bearing for the LEGACY toggles too:
+//     `restartEnabled: false` must actually read as false once the field
+//     resolves to a ref.
+{
+  const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T38 the host half unwraps refs through toggleValue',
+    /typeof value === 'object' && typeof value\.get === 'function' \? value\.get\(\) : value/.test(hostSource),
+    'toggleValue body')
+  A('T38 the restart route reads the unwrapped toggle',
+    /toggleValue\(config\.restartEnabled\)/.test(hostSource), 'restart gate')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
