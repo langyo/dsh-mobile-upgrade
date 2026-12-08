@@ -92,6 +92,7 @@ function setPlan(provider, window, value) {
 const agentsById = new Map()
 function fakeAgent(sessionId, route) {
   const agent = {
+    session: fakeSession(sessionId),
     selection: { ...route },
     selected: [],
     followed: [],
@@ -106,13 +107,23 @@ function fakeAgent(sessionId, route) {
 }
 
 let subagentUpdate = null
+const appended = []
+function fakeSession(id) {
+  const events = []
+  return {
+    id,
+    get lastLiveSeq() { return events.length },
+    eventAt: seq => events[seq],
+    append(type, data) { const e = { type, data }; events.push(e); appended.push({ id, type, data }); return e },
+  }
+}
 const ctx = {
   get(name) {
     if (name === 'agents') return { get: id => agentsById.get(id) }
     if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
-    if (name === 'subagentModelSelection') {
-      return { update: async (value) => { subagentUpdate = value } }
-    }
+    // The real service is read-only: no update(). The engine must write the
+    // durable subagent/model-selection-policy event instead.
+    if (name === 'subagentModelSelection') return { current: () => ({ enabled: true, allowedModels: [] }) }
     return undefined
   },
   on(key, fn) { on(ctx, key, fn); return () => listeners.delete(key) },
@@ -133,7 +144,7 @@ const CFG = {
   conversationModeEnabled: true,
   conversationModeStrategy: 'fallback',
   conversationModeLane: 'zai-coding-cn/glm-5.3-flash\nguangzhijing/deepseek-v4.1-flash',
-  conversationModeBuckets: 'zai-coding-cn:five',
+  conversationModeBuckets: 'zai:fiveHour',
   conversationModeWakeBatch: 1,
   conversationModeWakeIntervalMs: 4000,
   conversationModeResumeText: '',
@@ -150,8 +161,20 @@ const fireTurnEnd = (sessionId, failure) => {
 // 1. the engine subscribes to the host event and wires the subagent lane
 A('T1 subscribes to session/event', listeners.has('session/event'))
 await advance(0)
-A('T1T subagent lane handed to the host face', subagentUpdate?.allowedModels?.length === 2,
-  'update=' + JSON.stringify(subagentUpdate))
+// The host fires this once per session before its first model request; the
+// engine must record the lane as a durable policy event, because the service
+// itself exposes no writer (no update()).
+A('T1T engine subscribes to agent/created', listeners.has('agent/created'))
+const bootstrapAgent = fakeAgent('boot-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+listeners.get('agent/created')?.({ agent: bootstrapAgent })
+const policyWrites = appended.filter(a => a.type === 'subagent/model-selection-policy')
+A('T1T subagent lane written as the durable policy event (not a nonexistent update())',
+  policyWrites.length === 1 && policyWrites[0].data.allowedModels.length === 2,
+  'writes=' + JSON.stringify(policyWrites.map(w => w.data.allowedModels)))
+A('T1T it is not written twice for the same session', (() => {
+  listeners.get('agent/created')?.({ agent: bootstrapAgent })
+  return appended.filter(a => a.type === 'subagent/model-selection-policy').length === 1
+})())
 
 // 2. quota failure demotes along the lane and records the original route
 const main = fakeAgent('s1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
@@ -165,7 +188,7 @@ A('T2 original route recorded', engine.inspect().demoted[0]?.original?.provider 
   JSON.stringify(engine.inspect().demoted))
 
 // 3. a second quota failure on the demoted route parks (lane exhausted)
-setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
 fireTurnEnd('s1', { code: 'QUOTA', message: 'quota exceeded' })
 await settle()
 A('T3 lane exhausted → parked', engine.inspect().waiting.some(w => w.sessionId === 's1'),
@@ -176,7 +199,7 @@ A('T3 parked until the plan reset', engine.inspect().waiting[0]?.until === NOW +
 // 4. the plan comes back: the wake releases it onto the ORIGINAL route
 const wasParkedBeforeWake = engine.inspect().waiting.some(w => w.sessionId === 's1')
 const wasDemotedBeforeWake = engine.inspect().demoted.some(d => d.sessionId === 's1')
-setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
 await advance(4000)
 A('T4 precondition: it really was parked and demoted before the wake',
   wasParkedBeforeWake === true && wasDemotedBeforeWake === true,
@@ -191,10 +214,10 @@ A('T4 no longer parked or demoted', engine.inspect().waiting.length === 0 && eng
 CFG.conversationModeStrategy = 'pause'
 planWindows = {}
 for (const id of ['p1', 'p2', 'p3']) fakeAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 60_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 60_000).toISOString() })
 for (const id of ['p1', 'p2', 'p3']) { fireTurnEnd(id, { code: 'QUOTA', message: 'quota' }); await settle() }
 A('T5 all three parked', engine.inspect().waiting.length === 3, JSON.stringify(engine.inspect().waiting))
-setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
 await advance(4000)
 const afterOne = agentsById.get('p1').followed.length + agentsById.get('p2').followed.length
   + agentsById.get('p3').followed.length
@@ -212,11 +235,11 @@ A('T5 final interval drains the queue', engine.inspect().waiting.length === 0,
 //     "the quota was topped up, resume now" is the user-visible promise.
 CFG.conversationModeStrategy = 'pause'
 const early = fakeAgent('ear1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
 fireTurnEnd('ear1', { code: 'QUOTA', message: 'quota' })
 await settle()
 A('T5b parked with a reset two hours away', engine.inspect().waiting.some(w => w.sessionId === 'ear1'))
-setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
 await advance(4000)
 A('T5b a top-up releases it immediately, not at the stamped reset',
   early.followed.length >= 1 && !engine.inspect().waiting.some(w => w.sessionId === 'ear1'),
@@ -228,14 +251,14 @@ CFG.conversationModeStrategy = 'fallback'
 //     "release when healthy", not "release always".
 CFG.conversationModeStrategy = 'pause'
 const held = fakeAgent('hold1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
 fireTurnEnd('hold1', { code: 'QUOTA', message: 'quota' })
 await settle()
 await advance(20000)
 A('T5c a still-drained plan keeps the conversation parked',
   engine.inspect().waiting.some(w => w.sessionId === 'hold1') && held.followed.length === 0,
   'followed=' + held.followed.length + ' waiting=' + JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)))
-setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
 await advance(4000)
 A('T5c it releases as soon as the plan is healthy again',
   held.followed.length >= 1 && !engine.inspect().waiting.some(w => w.sessionId === 'hold1'))
@@ -245,16 +268,16 @@ CFG.conversationModeStrategy = 'fallback'
 //     lane and returns on the same terms as a main session. The user's ask was
 //     explicit — the policy applies to subagents too.
 CFG.conversationModeStrategy = 'fallback'
-CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash'
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 const child = fakeAgent('child-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 fireTurnEnd('child-1', { code: 'QUOTA', message: 'quota' })
 await settle()
 A('T5d a subagent session demotes on the same lane', child.selection.provider === 'celestia'
-  && child.selection.model === 'deepseek-v4.1-flash', JSON.stringify(child.selection))
+  && child.selection.model === 'deepseek-v4.1-flash-1017', JSON.stringify(child.selection))
 A('T5d the child recorded its own original route',
   engine.inspect().demoted.some(d => d.sessionId === 'child-1' && d.original.provider === 'zai-coding-cn'))
 const childWasDemoted = child.selection.model !== 'glm-5.3-flash'
-setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 60_000).toISOString() })
 fireTurnEnd('child-1', { code: 'QUOTA', message: 'quota' })
 await settle()
 await advance(4000)
@@ -268,7 +291,7 @@ A('T5d the child returns to its plan model once the plan is healthy',
 //     a metered model and keep burning pay-per-token quota.
 CFG.conversationModeStrategy = 'fallback'
 CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\nzhiguang/deepseek-v4.1-flash\ncelestia/mock-lane-3'
-setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
 const deep = fakeAgent('deep1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 fireTurnEnd('deep1', { code: 'QUOTA', message: 'quota' })
 await settle()
@@ -283,13 +306,13 @@ A('T5e two-step fallback keeps the FIRST route as the original',
   engine.inspect().demoted.find(d => d.sessionId === 'deep1')?.original?.provider === 'zai-coding-cn'
   && engine.inspect().demoted.find(d => d.sessionId === 'deep1')?.original?.model === 'glm-5.3-flash',
   JSON.stringify(engine.inspect().demoted))
-CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash'
+CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 
 // 5f. the paced wake is OLDEST FIRST. Park two conversations a second apart so
 //     their wait stamps differ; a newest-first comparator would starve the
 //     elder, which is the exact fairness failure the pacing exists to prevent.
 CFG.conversationModeStrategy = 'pause'
-setPlan('zai-coding-cn', 'five', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
 const oldWait = fakeAgent('old1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 const youngWait = fakeAgent('young1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 fireTurnEnd('old1', { code: 'QUOTA', message: 'quota' })
@@ -299,11 +322,80 @@ fireTurnEnd('young1', { code: 'QUOTA', message: 'quota' })
 await settle()
 A('T5f both parked before the wake (positive precondition)',
   engine.inspect().waiting.length >= 2, JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)))
-setPlan('zai-coding-cn', 'five', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
 await advance(4000)
 A('T5f the oldest wait resumes first',
   oldWait.followed.length === 1 && youngWait.followed.length === 0,
   'old=' + oldWait.followed.length + ' young=' + youngWait.followed.length)
+CFG.conversationModeStrategy = 'fallback'
+
+// 5g. THE headline scenario: a demoted conversation that KEEPS WORKING (never
+//     parks) must still come back once the plan is healthy. Without the
+//     restore sweep this is the exact case that burns pay-per-token quota
+//     forever while the plan sits idle.
+CFG.conversationModeStrategy = 'fallback'
+CFG.conversationModeEnabled = true
+CFG.conversationModeWakeBatch = 1
+CFG.conversationModeBuckets = 'zai:fiveHour'
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+const worker = fakeAgent('work1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('work1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5g precondition: it was demoted', worker.selection.model !== 'glm-5.3-flash', JSON.stringify(worker.selection))
+A('T5g precondition: it is NOT parked (it kept working)',
+  !engine.inspect().waiting.some(w => w.sessionId === 'work1'))
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+// Let the sweep drain every demotion earlier stages left behind, so the
+// single wake slot belongs to this stage's session.
+for (let round = 0; round < 6; round += 1) {
+  await advance(16000)
+  await settle()
+}
+await settle()
+await settle()
+for (let i = 0; i < 40; i += 1) await new Promise(r => realSetImmediate(r))
+console.error('[diag T5g] inspect=', JSON.stringify(engine.inspect().demoted),
+  'waiting=', JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)),
+  'plan=', JSON.stringify(planWindows))
+A('T5g a working (unparked) demoted conversation returns to its plan model',
+  worker.selection.provider === 'zai-coding-cn' && worker.selection.model === 'glm-5.3-flash',
+  JSON.stringify(worker.selection))
+A('T5g it was told about the switch', worker.followed.length >= 2, 'followed=' + worker.followed.length)
+
+// 5h. the inverse: while the plan is drained the sweep must NOT restore, or
+//     the conversation would bounce onto a dead plan in a loop.
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 7200_000).toISOString() })
+const stuck = fakeAgent('stuck1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('stuck1', { code: 'QUOTA', message: 'quota' })
+await settle()
+const stuckAfter = { ...stuck.selection }
+await advance(32000)
+await settle()
+A('T5h a drained plan does not restore the demoted route',
+  stuck.selection.provider === stuckAfter.provider && stuck.selection.model === stuckAfter.model,
+  JSON.stringify(stuck.selection))
+setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 7200_000).toISOString() })
+
+// 5i. a drained plan with NO reset time must NOT release on every tick.
+//     An `undefined` deadline used to match every wake, turning "pause until
+//     the quota returns" into a 4-second retry storm that burns quota on a
+//     dead plan (measured: 150 resumes in 10 minutes before the fix).
+CFG.conversationModeStrategy = 'pause'
+CFG.conversationModeEnabled = true
+CFG.conversationModeBuckets = 'zai:fiveHour'
+setPlan('zai', 'fiveHour', { percent: 100, resetsAt: '' })
+const stormy = fakeAgent('storm1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+fireTurnEnd('storm1', { code: 'QUOTA', message: 'quota' })
+await settle()
+A('T5i precondition: it parked despite the missing reset time',
+  engine.inspect().waiting.some(w => w.sessionId === 'storm1'),
+  JSON.stringify(engine.inspect().waiting.map(w => w.sessionId)))
+const beforeStorm = stormy.followed.length
+await advance(60000)  // fifteen wake ticks
+await settle()
+A('T5i a drained plan with no known reset does not release (no retry storm)',
+  stormy.followed.length === beforeStorm,
+  'resumes=' + (stormy.followed.length - beforeStorm) + ' over 60s')
 CFG.conversationModeStrategy = 'fallback'
 
 // 6. rate limits (not quota) also park, and never demote
