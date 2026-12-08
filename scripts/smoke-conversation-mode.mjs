@@ -190,7 +190,7 @@ const { installConversationMode } = await import(join(root, 'lib', 'conversation
 const CFG = {
   conversationModeEnabled: true,
   conversationModeStrategy: 'fallback',
-  conversationModeLane: 'zai-coding-cn/glm-5.3-flash\nguangzhijing/deepseek-v4.1-flash',
+  conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017',
   conversationModeBuckets: 'zai:fiveHour',
   conversationModeWakeBatch: 1,
   conversationModeWakeIntervalMs: 4000,
@@ -221,23 +221,32 @@ const fireTurnEnd = (sessionId, failure) => {
 // 1. the engine subscribes to the host event and wires the subagent lane
 A('T1 subscribes to session/event', hasListener('session/event'))
 await advance(0)
-// The engine deliberately does NOT hook `agent/created`: subagent routing is
-// owned by the host's own settings writer on this deployment (first-wins), and
-// `allowedModels` is an unordered allowlist that cannot express a priority
-// order anyway. What the engine does for subagents is govern their failures
-// like any other session (pinned by stage 18).
-A('T1T the engine does not hook agent/created', !hasListener('agent/created'))
-const bootstrapAgent = fakeAgent('boot-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-emitEvent('agent/created', { agent: bootstrapAgent })
-A('T1T it publishes no subagent routing policy of its own',
-  appended.filter(a => a.type === 'subagent/model-selection-policy').length === 0)
+// The lane is published as an ORDERED allowlist: the delegation tool takes the
+// default child route from the FIRST entry, so lane order becomes dispatch
+// priority. A policy already on the session is never overwritten (the
+// projection is first-wins).
+A('T1T the engine hooks agent/created to publish the lane', hasListener('agent/created'))
+{
+  const boot = privateAgent('boot-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  boot.session.header = { origin: 'main' }
+  emitEvent('agent/created', { agent: boot, source: 'startup' })
+  const writes = appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'boot-1')
+  A('T1T the lane is published in priority order, head first',
+    writes.length === 1
+      && writes[0].data.allowedModels[0].provider === 'zai-coding-cn'
+      && writes[0].data.allowedModels[1].provider === 'celestia',
+    JSON.stringify(writes.map(w => w.data.allowedModels)))
+  emitEvent('agent/created', { agent: boot, source: 'startup' })
+  A('T1T an existing policy is never overwritten',
+    appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'boot-1').length === 1)
+}
 
 // 2. quota failure demotes along the lane and records the original route
 const main = fakeAgent('s1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
 fireTurnEnd('s1', { code: 'QUOTA', message: '已达到 5 小时的使用上限' })
 await settle()
-A('T2 demoted to the next lane member', main.selection.provider === 'guangzhijing'
-  && main.selection.model === 'deepseek-v4.1-flash', JSON.stringify(main.selection))
+A('T2 demoted to the next lane member', main.selection.provider === 'celestia'
+  && main.selection.model === 'deepseek-v4.1-flash-1017', JSON.stringify(main.selection))
 A('T2 sent a continue message', main.followed.length === 1)
 A('T2 original route recorded', engineRef.inspect().demoted[0]?.original?.provider === 'zai-coding-cn'
   && engineRef.inspect().demoted[0]?.original?.model === 'glm-5.3-flash',
@@ -903,29 +912,26 @@ A('T17 a localised exhaustion message is treated as plan exhaustion',
   CFG.conversationModeEnabled = true
 }
 
-// 18. SUBAGENT ROUTING STAYS WITH THE HOST. The engine publishes no
-//     `subagent/model-selection-policy`: the host's own settings writer owns
-//     that record on this deployment (the projection is first-wins), and
-//     `allowedModels` is an unordered allowlist that could not express a
-//     priority order anyway. What the engine does for a subagent is govern its
-//     failures exactly as it does a main session.
+// 18. SUBAGENT ROUTING. The lane is published as the ordered allowlist, which
+//     is what makes a delegated child start on the head of the lane; and a
+//     subagent session's own failures are governed exactly like a main one.
 CFG.conversationModeEnabled = true
 CFG.conversationModeStrategy = 'fallback'
 CFG.conversationModeBuckets = 'zai:fiveHour'
 CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
 {
-  const before = appended.filter(a => a.type === 'subagent/model-selection-policy').length
-  // Start the child on the lane HEAD so a quota failure has somewhere to go.
   const childAgent = fakeAgent('sub-cm-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
   childAgent.session.header = { origin: 'subagent', parentSession: 'parent-1' }
   emitEvent('agent/created', { agent: childAgent, source: 'startup' })
-  A('T18 the engine publishes no subagent routing policy of its own',
-    appended.filter(a => a.type === 'subagent/model-selection-policy').length === before,
-    'writes=' + before + '->' + appended.filter(a => a.type === 'subagent/model-selection-policy').length)
+  const w = appended.filter(a => a.type === 'subagent/model-selection-policy' && a.id === 'sub-cm-1')
+  A('T18 a subagent gets the lane as an ordered allowlist',
+    w.length === 1 && w[0].data.allowedModels.length === 2
+      && w[0].data.allowedModels[0].provider === 'zai-coding-cn',
+    JSON.stringify(w.map(x => x.data.allowedModels)))
   setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
   await engine.handleFailure('sub-cm-1', { code: 'QUOTA', message: 'quota' })
   await settle()
-  A('T18 a subagent session is governed by the same lane as a main session',
+  A('T18 a subagent session is demoted on the same lane as a main session',
     childAgent.selection.provider === 'celestia', JSON.stringify(childAgent.selection))
 }
 
