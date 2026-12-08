@@ -3,12 +3,14 @@
  * Deterministic behavioral smoke for the list-sync watchdog (client section 7a).
  *
  * The host is modeled faithfully against the installed dsh client sources:
- * `refreshList` POSTs `/api/session/list` through `window.fetch`; on transport
- * rejection or a non-OK answer the session manager rethrows (or folds) with its
- * listState left at "loading" and the list store's phase at "pending" — exactly
- * the stuck shape the watchdog exists to re-drive. The manager single-flights,
- * so a retry while a pull hangs returns the same promise and creates no new
- * fetch.
+ * `refreshList` POSTs `/api/session/list` through `window.fetch`, reads the
+ * body with `response.json()`, and on ANY transport failure — a proxy 504,
+ * an aborted fetch, a stalled body — the gateway's `carrierFailure` folds it
+ * into an `{ ok: false, error: gateway/internal }` RESULT (the manager takes
+ * its result branch: `listState = 'error'`, slot cleared in `finally`, phase
+ * stays "pending"; only assembly faults take the rethrow branch). The manager
+ * single-flights, so a retry while a pull is unsettled returns the same
+ * promise and creates no new fetch.
  *
  * Time is a manual clock: `Date.now()` is faked, every timer is recorded and
  * pumped by `advance(ms)`, so minutes of backoff, the 120s request cap and the
@@ -147,6 +149,7 @@ let mgrError = null
 let refreshCalls = 0
 let inflightRefresh = null
 let listFetchShouldSucceed = false
+let bodyStallMode = false
 let settleAfterMs = null
 const rawSettled = []
 const listSubs = []
@@ -156,6 +159,15 @@ let connStateSnap = 'disconnected'
 const rawFetch = (input, init) => {
   const url = typeof input === 'string' ? input : input.url
   if (url.indexOf('/api/session/list') === -1) return Promise.resolve({ ok: true, json: async () => ({}) })
+  if (listFetchShouldSucceed && bodyStallMode) {
+    rawSettled.push('headers-ok')
+    return Promise.resolve({
+      ok: true,
+      json: () => new Promise((res2, rej2) => {
+        init.signal.addEventListener('abort', () => rej2(new Error('aborted: body stall')))
+      }),
+    })
+  }
   if (listFetchShouldSucceed) { rawSettled.push('ok'); return Promise.resolve({ ok: true, json: async () => ({}) }) }
   return new Promise((res, rej) => {
     init.signal.addEventListener('abort', () => {
@@ -164,7 +176,7 @@ const rawFetch = (input, init) => {
     })
     if (settleAfterMs !== null) {
       setTimeout(() => {
-        if (!init.signal.aborted) { rawSettled.push('504'); res({ ok: false, status: 504 }) }
+        if (!init.signal.aborted) { rawSettled.push('504'); res({ ok: false, status: 504, json: async () => ({}) }) }
       }, settleAfterMs)
     }
   })
@@ -172,6 +184,16 @@ const rawFetch = (input, init) => {
 windowStub.fetch = rawFetch
 
 function notify() { for (const fn of listSubs) try { fn() } catch { /* stub */ } }
+
+// The folded transport failure: the gateway's carrierFailure turns ANY
+// transport-level rejection (proxy cut, abort, stalled body) into an
+// { ok: false, error: gateway/internal } result; the manager's result
+// branch records listState='error' and its finally clears the slot.
+function foldFailure() {
+  inflightRefresh = null
+  mgrState = 'error'
+  mgrError = { code: 'gateway/internal' }
+}
 
 const sessionsFace = {
   list: {
@@ -188,17 +210,23 @@ const sessionsFace = {
     inflightRefresh = windowStub.fetch('/api/session/list', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     }).then(
-      (res) => {
-        inflightRefresh = null
-        if (res && res.ok && listFetchShouldSucceed) {
-          listPhase = 'ready'; listIds = ['a', 'b']; mgrState = 'idle'; mgrError = null; notify()
-          return undefined
-        }
-        // non-OK transport failure: a plain Error, the manager rethrow path —
-        // listState stays "loading", the inflight slot clears in its finally
-        throw new Error('transport failure for /api/session/list: HTTP 504')
+      (fres) => {
+        // the host now reads the body (rpc: await response.json()) — this is
+        // where a stalled 4 MB response hangs with no deadline of its own
+        return fres.json().then(
+          () => {
+            if (fres && fres.ok && listFetchShouldSucceed) {
+              inflightRefresh = null
+              listPhase = 'ready'; listIds = ['a', 'b']; mgrState = 'idle'; mgrError = null; notify()
+              return undefined
+            }
+            foldFailure()
+            return undefined
+          },
+          () => { foldFailure(); return undefined },
+        )
       },
-      (err) => { inflightRefresh = null; throw err }, // aborted fetch: same path
+      () => { foldFailure(); return undefined },
     )
     return inflightRefresh
   },
@@ -242,7 +270,7 @@ advance(120000); await flush()
 A('T2 cap abort fired', rawSettled.includes('aborted'), rawSettled.join(','))
 A('T2 inflight cleared after abort', windowStub.__mfxListSyncState.inflight === false)
 A('T2 next cap doubled to 240000', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
-A('T2 manager still loading/pending (rethrow path)', mgrState === 'loading' && listPhase === 'pending')
+A('T2 failure folded to gateway/internal; phase still pending', mgrState === 'error' && mgrError.code === 'gateway/internal' && listPhase === 'pending')
 A('T2b sync row lit while stuck past the grace',
   connRow().getAttribute('data-on') === '1', 'data-on=' + connRow().getAttribute('data-on'))
 
@@ -271,8 +299,11 @@ A('T5 no attempts while ready', refreshCalls === c5)
 A('T5b sync row dark again once the list is ready',
   connRow().getAttribute('data-on') === '0', 'data-on=' + connRow().getAttribute('data-on'))
 
-// 6. connected edge + a fresh pending store (a generation bounce): immediate attempt
+// 6. connected edge + a fresh pending store (a generation bounce): immediate attempt.
+//    The adaptive cap is seeded nonzero (as after any recent timeout) so stage 7
+//    can tell "the proxy cut left the cap untouched" from "it was wrongly reset".
 listPhase = 'pending'; listIds = []; listFetchShouldSucceed = false; settleAfterMs = 60000
+windowStub.__mfxListSyncState.nextCapMs = 240000
 notify()
 connStateSnap = 'connecting'
 for (const fn of connSubs) try { fn() } catch { /* stub */ }
@@ -291,7 +322,25 @@ A('T6b non-connected edge does not force the schedule',
 // 7. a proxy 504 at 60s settles; the adaptive cap is untouched by a proxy cut
 advance(60000); await flush()
 A('T7 504 settled at 60s', rawSettled.includes('504'))
-A('T7 cap untouched by a proxy cut', windowStub.__mfxListSyncState.nextCapMs === 0, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T7 cap untouched by a proxy cut (stays seeded 240000)', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+
+// 7b. body-stall: headers arrive OK but the body read hangs — the deadline
+//     must cover the body phase too: abort at the cap, fold, slot released,
+//     cap doubles. The cap is reset to base first so this stage exercises
+//     the 120s tier deterministically.
+listFetchShouldSucceed = true; bodyStallMode = true; settleAfterMs = null
+listPhase = 'pending'; listIds = []
+windowStub.__mfxListSyncState.nextCapMs = 0
+notify()
+await flush(); advance(1100); await flush()
+A('T7b stalled attempt holds the slot past its headers', mgrState === 'loading' && listPhase === 'pending', 'mgr=' + mgrState)
+advance(122000); await flush() // body deadline fires, aborts the stalled read
+A('T7b body deadline cut the stall and folded it', mgrState === 'error' && listPhase === 'pending', 'mgr=' + mgrState)
+A('T7b body timeout doubled the next cap', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T7b slot released after the body abort', inflightRefresh === null)
+bodyStallMode = false
+advance(20000); await flush() // a fresh attempt starts; it fails as a plain 504
+listFetchShouldSucceed = false; settleAfterMs = 60000
 
 // 8. no auto-reload while requests are seen, however long the stuck window
 advance(900000); await flush()
@@ -360,4 +409,4 @@ if (failures > 0) {
   console.error('smoke-list-sync: ' + failures + ' failure(s)')
   process.exit(1)
 }
-console.log('smoke-list-sync: ok (13 stages + sync-row/grace/edge/backoff checks, ' + logs.length + ' plugin log lines)')
+console.log('smoke-list-sync: ok (' + logs.length + ' plugin log lines)')
