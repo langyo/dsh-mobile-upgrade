@@ -1616,6 +1616,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T46 switching off retires the open episode',
     sw.session.__events.some(e => e.type === 'plugin:conversation-mode/retired'),
     JSON.stringify(sw.session.__events.map(e => e.type)))
+  A('T46 and retires it ONCE, not once per tick',
+    sw.session.__events.filter(e => e.type === 'plugin:conversation-mode/retired').length === 1,
+    'retired records=' + sw.session.__events.filter(e => e.type === 'plugin:conversation-mode/retired').length)
   sw.model.select({ provider: 'user/provider', model: 'pick-46' })
   await settle()
   const followedBefore = sw.followed.length
@@ -1664,6 +1667,51 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T47 with no writer the record is still adopted only once',
     once.selection.provider === 'other-provider', JSON.stringify(once.selection))
   onceEngine.dispose()
+}
+
+// 48. THE CROSS-PRODUCT the suite missed: switch DURING the episode, THEN
+//     restart. `demotedTo` must be durable, or the cold engine cannot tell
+//     "still on our route" from "the user moved it" and overrides their pick.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const xp = privateAgent('xprod-48', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const xpMap = new Map([['xprod-48', xp]])
+  const xpCtx = {
+    get: (n) => (n === 'agents' ? { get: id => xpMap.get(id), list: () => [...xpMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(xpCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: xpCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const xpEngine = installConversationMode(xpCtx, xpCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await xpEngine.handleFailure('xprod-48', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  // The record must carry BOTH routes.
+  const rec = xp.session.__events.find(e => e.type === 'plugin:conversation-mode/demoted')
+  A('T48 the durable record carries the route we demoted TO',
+    rec?.data?.demotedTo?.provider === 'celestia', JSON.stringify(rec?.data?.demotedTo))
+  // User switches while the episode is open…
+  xp.model.select({ provider: 'user/provider', model: 'pick-48' })
+  await settle()
+  // …then a restart (a fresh engine, same log).
+  xpEngine.dispose()
+  const cold48 = installConversationMode(xpCtx, xpCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const before48 = xp.followed.length
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  A('T48 a mid-episode switch survives BOTH the restart and the plan returning',
+    xp.selection.provider === 'user/provider' && xp.selection.model === 'pick-48',
+    JSON.stringify(xp.selection))
+  A('T48 and adds no resume', xp.followed.length === before48,
+    'followed ' + before48 + '->' + xp.followed.length)
+  cold48.dispose()
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
