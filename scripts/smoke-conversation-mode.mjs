@@ -3997,6 +3997,53 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T95b: the PAUSE half of the boot-revival policy — a drained plan in pause
+// mode must PARK the boot-active conversation (never a plain resume). A prior
+// round's probe showed two mutants resurrecting the plain resume under pause
+// passed every assertion; this pins it.
+{
+  const strategyBackup = CFG.conversationModeStrategy
+  CFG.conversationModeStrategy = 'pause'
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapP3 = new Map()
+  const p3 = privateAgent('pause-95', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  p3.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const events = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of events) p3.session.__events.push(event)
+  p3.status = 'idle'
+  p3.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapP3.set('pause-95', p3)
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const ctxP3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP3.get(id), list: () => [...aMapP3.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineP3 = installConversationMode(ctxP3, ctxP3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineP3.wakeAllAbnormal()
+  A('T95b pause mode parks the boot-active conversation (no resume onto the metered model)',
+    engineP3.inspect().waiting.length === 1
+      && engineP3.inspect().waiting[0]?.sessionId === 'pause-95'
+      && (p3.followed?.length ?? 0) === 0
+      && p3.selection?.model === 'glm-5.3-flash',
+    JSON.stringify({ waiting: engineP3.inspect().waiting, sel: p3.selection, n: p3.followed?.length ?? 0 }))
+  engineP3.dispose()
+  CFG.conversationModeStrategy = strategyBackup
+  CFG.conversationModeReviveWindowMin = 720
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
