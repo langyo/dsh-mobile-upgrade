@@ -628,6 +628,14 @@ function sectionListenersDrained(client) {
   A('kit degradation is observable in the console',
     /host UI kit " \+ \(complete \? "resolved" : "UNAVAILABLE/.test(client),
     'degradation logged')
+  // The per-component shape suffix is the observable half of the runtime
+  // contract: it is what surfaced the forwardRef-vs-function bug this page
+  // fixed (measured live: Button=object complete=false). A prefix-only pin
+  // let the suffix be deleted with every assertion green (measured by an
+  // independent mutation round).
+  A('the kit log line carries the per-component shape',
+    /" \+ \(complete \? "resolved" : "UNAVAILABLE[^"]*"[\s\S]{0,200}?typeof kit\.Switch \+ " Button=" \+ typeof kit\.Button/.test(client),
+    'shape suffix pinned')
   // Restart recovery is a state worth showing, not a silent gap: the page
   // reads the engine's recovery block while the walk is in flight.
   A('the page shows restart-recovery progress while the walk is in flight',
