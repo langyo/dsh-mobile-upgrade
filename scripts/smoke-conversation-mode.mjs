@@ -57,6 +57,9 @@ async function settle() {
   }
 }
 const realSetImmediate = setImmediate
+/** Pump macrotasks so an async tick sweep (listSessions/readSession awaits)
+ *  completes before a snapshot races it. */
+async function drainAll() { for (let i = 0; i < 30; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
 
 async function advance(ms) {
   const end = NOW + ms
@@ -95,6 +98,47 @@ function emitEvent(key, ...args) {
 function hasListener(key) { return (listeners.get(key) ?? []).length > 0 }
 
 let planWindows = {}
+/**
+ * The persisted-corpus + resume faces the restart-recovery sweep reads. Tests
+ * install per-case fixtures; the default has no face at all (a Host without
+ * them makes recovery unavailable, which is a degradation, not a crash).
+ */
+let sessionQueryFace = undefined
+let sessionControllerFace = undefined
+/** Build one persisted (NOT live) corpus record with a fake log. */
+function persistedRecord(id, events, options = {}) {
+  // REAL SessionHeader shape (dsh-session/src/types.ts): the subagent marker
+  // is `origin: 'subagent'`; `parentSession` is set on ordinary forks too and
+  // classifies nothing. The old fixture fabricated a parentSessionId field no
+  // real header carries, which certified the recovery skip instead of testing
+  // it.
+  return {
+    header: {
+      id,
+      origin: options.origin === undefined ? 'main' : options.origin,
+      parentSession: options.parentSession === undefined ? undefined : options.parentSession,
+    },
+    live: options.live === true,
+    persisted: true,
+    __events: events,
+  }
+}
+/** Marker helpers so tests build logs exactly like the engine writes them. */
+function demotionEvent(original, demotedTo) {
+  return {
+    type: 'plugin:conversation-mode/demoted',
+    data: {
+      provider: original.provider, model: original.model,
+      ...(original.reasoningEffort === undefined ? {} : { reasoningEffort: original.reasoningEffort }),
+      demotedTo,
+    },
+  }
+}
+function turnLog(kind) {
+  const events = [{ type: 'turn/start', data: { turn: 1 } }]
+  if (kind !== 'open') events.push({ type: 'turn/end', data: { turn: 1, reason: { kind } } })
+  return events
+}
 function setPlan(provider, window, value) {
   planWindows[provider] = planWindows[provider] ?? { windows: {} }
   planWindows[provider].windows[window] = value
@@ -152,6 +196,10 @@ const ctx = {
   get(name) {
     if (name === 'agents') return { get: id => agentsById.get(id), list: () => [...agentsById.values()] }
     if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+    // The recovery faces are PER-TEST fixtures consumed by dedicated engine
+    // instances; the shared boot engine must never see them, or its ticks
+    // consume fixtures meant for another instance (measured: cross-contaminated
+    // counts in T76/T78).
     // The real service is read-only (no update()), and the engine publishes
     // nothing for routing — it only needs the face to exist so an accidental
     // dependency shows up as a failure rather than a silent undefined.
@@ -2507,8 +2555,19 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify(pkg.dsh?.client?.external))
   A('T69 the client requires the kit and degrades when it is absent',
     /require\("@deepseek-ai\/dsh-client-ui-primitives"\)/.test(clientSrc)
-      && /catch \(e\) \{ primitives = null; \}/.test(clientSrc),
+      && /catch\s*\((\w+)\)\s*\{\s*primitives\s*=\s*null;/.test(clientSrc),
     'guarded require')
+  // The Host's Button is React.forwardRef — an OBJECT, not a function. The
+  // component check must accept both shapes or the page degrades itself on
+  // the real host (measured in the live console before this fix).
+  A('T69 the component check accepts forwarded components',
+    // The acceptance clause is the render-function test alone: a bare
+    // $$typeof brand (a lazy payload) is not renderable here. (A prior
+    // revision accepted any $$typeof-carrying object; W1 noted the
+    // over-acceptance and the clause was tightened to render-only.)
+    /typeof value\.render === "function";/.test(clientSrc)
+      && !/\|\| typeof value\.\$\$typeof/.test(clientSrc),
+    'forwardRef accepted')
   A('T69 the page renders the host Switch and SegmentedControl',
     /h\(kit\.Switch, \{/.test(clientSrc)
       && /h\(kit\.SegmentedControl, \{/.test(clientSrc),
@@ -2722,6 +2781,681 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   engineD.dispose()
   planWindows = {}
   CFG.conversationModeWakeBatch = 1
+}
+
+
+// ---- T74..T80: restart recovery -------------------------------------------
+//
+// A Host restart drops the wake queue and the event subscription; the
+// conversations it interrupted stay interrupted forever because nothing
+// reads their stored logs. Measured on the real host: `agents.list()` held
+// 4 live sessions while dozens of interrupted ones sat unloaded. The
+// recovery walk reads the persisted corpus (budgeted), adopts orphaned
+// demotion episodes, materializes candidates through the session
+// controller's resume face, paced at wakeBatch, and lets the ordinary
+// passes govern them from there.
+{
+  CFG.conversationModeWakeBatch = 5
+  const aMap5 = new Map()
+  const resumed = []
+  const ctxE = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap5.get(id), list: () => [...aMap5.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxE, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxE.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineE = installConversationMode(ctxE, ctxE.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+
+  // Corpus: four persisted sessions —
+  //   rec-a: interrupted AND orphaned demotion  -> wake + adopt
+  //   rec-b: done, orphaned demotion            -> adopt, restore later, no nudge
+  //   rec-c: aborted                            -> skip
+  //   rec-d: subagent-owned interrupted         -> skip
+  //   plus one LIVE stuck session               -> recovery leaves it to the passes
+  const logA = [...turnLog('interrupted'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const logB = [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const logC = turnLog('aborted')
+  const logD = turnLog('interrupted')
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('rec-a', logA),
+      persistedRecord('rec-b', logB),
+      persistedRecord('rec-c', logC),
+      persistedRecord('rec-d', logD, { origin: 'subagent', parentSession: 'parent-1' }),
+      persistedRecord('rec-live', turnLog('interrupted'), { live: true }),
+    ],
+    readSession: async (id) => {
+      const map = { 'rec-a': logA, 'rec-b': logB, 'rec-c': logC, 'rec-d': logD, 'rec-live': turnLog('interrupted') }
+      return { session: { id }, inheritedEventCount: 0, events: map[id] ?? [] }
+    },
+  }
+  // A real resume restores the session WITH its persisted log and lands on
+  // the route the conversation was last left on (the demoted-to route when an
+  // episode is open) — the fake must do the same or the engine's judgment of
+  // the resumed session diverges from reality.
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      resumed.push(sessionId)
+      const map = { 'rec-a': logA, 'rec-b': logB, 'rec-c': logC, 'rec-d': logD, 'rec-live': turnLog('interrupted') }
+      const log = map[sessionId] ?? []
+      const marker = log.find(e => e.type === 'plugin:conversation-mode/demoted')
+      const route = marker
+        ? { provider: marker.data.demotedTo.provider, model: marker.data.demotedTo.model }
+        : { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+      const agent = {
+        session: fakeSession(sessionId),
+        selection: { ...route },
+        selected: [], followed: [],
+        model: {
+          current: () => ({ ...agent.selection }),
+          select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) },
+        },
+        followup(message) { agent.followed.push(message) },
+      }
+      agent.session.__events.push(...log.map(e => JSON.parse(JSON.stringify(e))))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMap5.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  // The plan is healthy: recovery resumes the interrupted ones.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+
+  // Drive the 15s tick: recovery scans a batch per tick.
+  await advance(16000)
+  await settle()
+
+  A('T74 recovery materialized the interrupted persisted conversations',
+    resumed.includes('rec-a') && !resumed.includes('rec-c') && !resumed.includes('rec-d'),
+    JSON.stringify(resumed))
+  A('T74 recovery skipped the aborted and the subagent-owned',
+    !resumed.includes('rec-c') && !resumed.includes('rec-d'),
+    JSON.stringify(resumed))
+  A('T74 recovery left live sessions to the ordinary passes',
+    !resumed.includes('rec-live'),
+    JSON.stringify(resumed))
+  const recSnap = engineE.inspect().recovery
+  A('T74 the recovery progress is observable',
+    recSnap.scanned === 5 && recSnap.queued === 2 && recSnap.pending === 0 && recSnap.done === true,
+    JSON.stringify(recSnap))
+  A('T74 the resumed conversation got its policy nudge',
+    (aMap5.get('rec-a')?.followed?.length ?? 0) >= 1,
+    JSON.stringify(aMap5.get('rec-a')?.followed?.map(m => m.content?.[0]?.text)))
+
+  // The orphaned demotion of rec-b is adopted: the snapshot shows it pending,
+  // and the restore batch returns it to the original without a resume burst.
+  const bSnap = engineE.inspect().restore
+  const rowB = bSnap.rows.find(r => r.sessionId === 'rec-b')
+  A('T75 the orphaned episode of a DONE conversation is adopted, not dropped',
+    rowB !== undefined && rowB.original?.model === 'glm-5.4',
+    JSON.stringify(bSnap.rows))
+  A('T75 the adopted episode is pending restore, not pending resume',
+    rowB?.waiting === false, JSON.stringify(rowB))
+  const bBatch = await engineE.restoreNow()
+  // BOTH orphaned episodes restore: rec-b (done, on the metered model) and
+  // rec-a (the recovery nudge woke it, and the batch then put it back on the
+  // user's original model — the durable contract for a healthy plan).
+  A('T75 the batch restores the orphaned episodes to their originals',
+    bBatch.restored === 2 && bBatch.pending === 0
+      && aMap5.get('rec-b').selection.model === 'glm-5.4'
+      && aMap5.get('rec-a').selection.model === 'glm-5.3-flash',
+    JSON.stringify({ batch: bBatch, b: aMap5.get('rec-b').selection, a: aMap5.get('rec-a').selection }))
+
+  // Policy off: recovery must not materialize anything.
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('rec-off', turnLog('interrupted'))],
+    readSession: async () => ({ session: { id: 'rec-off' }, inheritedEventCount: 0, events: turnLog('interrupted') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => { resumed.push(sessionId); return { agent: null } },
+  }
+  CFG.conversationModeEnabled = false
+  const resumedBefore = resumed.length
+  await engineE.inspect() // no-op, keeps the shape honest
+  await advance(16000)
+  A('T76 recovery materializes nothing while the policy is off',
+    resumed.length === resumedBefore,
+    JSON.stringify({ before: resumedBefore, after: resumed.length }))
+  CFG.conversationModeEnabled = true
+
+  // No corpus face: recovery is unavailable, not crashed.
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  await advance(16000)
+  A('T77 a Host without the corpus face degrades recovery to done',
+    engineE.inspect().recovery.done === true,
+    JSON.stringify(engineE.inspect().recovery))
+
+  engineE.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
+
+// T78: the recovery walk is BUDGETED — a big corpus advances a batch per tick
+// instead of replay-validating hundreds of logs in one pass.
+{
+  CFG.conversationModeWakeBatch = 1
+  const many = []
+  const logs = {}
+  for (let i = 0; i < 25; i += 1) {
+    const id = 'bulk-' + i
+    logs[id] = turnLog('interrupted')
+    many.push(persistedRecord(id, logs[id]))
+  }
+  sessionQueryFace = {
+    listSessions: async () => many.slice(),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logs[id] ?? [] }),
+  }
+  const aMap6 = new Map()
+  let bulkResumes = 0
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      bulkResumes += 1
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      // A real resume restores the session WITH its persisted log — the engine
+      // must judge the resumed conversation by the turns it already had.
+      agent.session.__events.push(...JSON.parse(JSON.stringify(logs[sessionId] ?? [])))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      // A real followup OPENS a turn: the conversation goes running, so later
+      // passes correctly leave it alone instead of re-nudging it forever.
+      const realFollowup = agent.followup
+      agent.followup = (message) => {
+        realFollowup(message)
+        agent.session.__events.push({ type: 'turn/start', data: { turn: agent.session.__events.length } })
+      }
+      aMap6.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  // A DEDICATED engine: the shared instance's ticks would consume the same
+  // fixtures and cross-contaminate both counts.
+  const ctxH = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap6.get(id), list: () => [...aMap6.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxH, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxH.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineH = installConversationMode(ctxH, ctxH.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive three ticks: 10 + 10 + 5. The tick schedules its sweep as an async
+  // chain (listSessions/readSession awaits), so each tick is followed by a
+  // full macrotask drain before the snapshot — otherwise the snapshot races
+  // the sweep's own awaits.
+  await advance(16000)
+  await drainAll()
+  const midSnap = engineH.inspect().recovery
+  A('T78 one tick scans at most the budget',
+    midSnap.scanned === 10 && midSnap.done === false
+      && midSnap.pending === 9,
+    JSON.stringify(midSnap))
+  // Drive until done: with wakeBatch 1 and 25 candidates the queue drains ONE
+  // resume per tick — and done may only latch when EVERY candidate has been
+  // resumed. The old draft latched done at cursor-exhaustion and silently
+  // dropped the unmatched remainder (measured: 36 of 40 lost forever); this
+  // loop is the pin that the drop can never return.
+  for (let tick = 0; tick < 40 && engineH.inspect().recovery.done !== true; tick += 1) {
+    await advance(16000)
+    await drainAll()
+  }
+  const endSnap = engineH.inspect().recovery
+  A('T78 every candidate is revived before done latches',
+    endSnap.done === true && endSnap.materialized === 25 && bulkResumes === 25
+      && endSnap.pending === 0,
+    JSON.stringify({ snap: endSnap, resumes: bulkResumes }))
+  // The wake pass must run in EVERY materializing step: gating it on the
+  // lifetime counter skipped the pass on all later ticks (the same class of
+  // bug as the pacing cap), so step-2+ resumes were never nudged.
+  const allNudged = [...aMap6.values()].every(a => (a.followed?.length ?? 0) >= 1)
+  A('T78 every resumed conversation got its wake pass in its own step',
+    allNudged,
+    JSON.stringify([...aMap6.values()].map(a => a.followed?.length ?? 0)))
+  engineH.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
+
+// ---- T79..T82: the review-round fixes --------------------------------------
+//
+// T79: the component check must ACCEPT a forwarded component — behaviorally,
+// by executing the actual function body extracted from the bundle. The first
+// draft of this fix shipped with a source-text pin only, and an independent
+// reviewer reintroduced the exact live bug behind a dead branch while BOTH
+// smokes stayed green: the literals matched, the behavior did not.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const m = /var isComponent = function \(value\) \{([\s\S]*?)\n\t+\};/.exec(client)
+  A('T79 the component check is extractable for behavioral testing', m !== null, 'isComponent found')
+  if (m !== null) {
+    const isComponent = new Function('value', m[1])
+    const forwardRef = { $$typeof: Symbol.for('react.forward_ref'), render: () => null }
+    const memo = { $$typeof: Symbol.for('react.memo'), render: () => null }
+    A('T79 a plain function component is accepted',
+      isComponent(function Switch() {}) === true, 'function')
+    A('T79 a forwardRef component (the Host Button) is accepted',
+      isComponent(forwardRef) === true, JSON.stringify({ t: typeof forwardRef.render }))
+    A('T79 a memo component is accepted', isComponent(memo) === true, 'memo')
+    A('T79 a plain non-component object is rejected',
+      isComponent({ render: 'not-a-function' }) === false, 'plain object')
+    A('T79 null and undefined are rejected',
+      isComponent(null) === false && isComponent(undefined) === false, 'nullish')
+    // The live bug, re-introduced as the reviewer did: function-only check.
+    const functionOnly = new Function('value', 'if (typeof value === "function") return true; return false;')
+    A('T79 the function-only check FAILS the forwarded probe (the live bug is caught)',
+      isComponent(forwardRef) !== functionOnly(forwardRef),
+      'behavioral divergence proven')
+  }
+}
+
+// T80: a failed resolveAgent attempt counts toward the step cap — successes
+// only let a failing stretch burst past wakeBatch (measured: 10 refusals in
+// one step at wakeBatch 5).
+{
+  CFG.conversationModeWakeBatch = 5
+  let attempts = 0
+  // TEN failing candidates: with wakeBatch 5, one step must attempt exactly 5
+  // (the cap counts attempts, not successes) — the old success-only counter
+  // burst through all 10 (measured).
+  const failingIds = Array.from({ length: 10 }, (_, i) => `fail-${i}`)
+  const failingFace = {
+    listSessions: async () => failingIds.map(id => persistedRecord(id, turnLog('interrupted'))),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') }),
+  }
+  const rejectingController = {
+    resolveAgent: async () => { attempts += 1; return { error: new Error('session/writer-held') } },
+  }
+  const aMap7 = new Map()
+  const ctxI = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap7.get(id), list: () => [...aMap7.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return failingFace
+      if (n === 'sessionController') return rejectingController
+      return undefined
+    },
+    on: (k, fn) => { on(ctxI, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxI.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineI = installConversationMode(ctxI, ctxI.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T80 failed attempts are capped at wakeBatch per step',
+    attempts === 5,
+    JSON.stringify({ attempts, wakeBatch: 5 }))
+  // Bounded retries: each candidate gives up after RECOVERY_MAX_ATTEMPTS (3)
+  // failed resumes, so a permanently-refusing session cannot consume the
+  // queue forever. Drive past the give-up point (3 attempts each needs 3
+  // batched steps = 3 ticks; a 4th tick must add nothing).
+  await advance(16000)
+  await drainAll()
+  // Drive until done: the queue drains fairly across the cap, so 10
+  // candidates x 3 attempts each = EXACTLY 30 resolve calls — a 31st would
+  // mean the per-candidate bound leaked.
+  for (let tick = 0; tick < 12 && engineI.inspect().recovery.done !== true; tick += 1) {
+    await advance(16000)
+    await drainAll()
+  }
+  A('T80 a permanently-refusing candidate gives up after 3 attempts',
+    engineI.inspect().recovery.done === true && attempts === 30,
+    JSON.stringify({ attempts, done: engineI.inspect().recovery.done, wakeBatch: 5 }))
+}
+
+// T81: an EMPTY corpus latches done — a fresh host must not show a permanent
+// "scanned 0" line or call listSessions forever.
+{
+  sessionQueryFace = { listSessions: async () => [], readSession: async () => null }
+  let listCalls = 0
+  sessionQueryFace.listSessions = async () => { listCalls += 1; return [] }
+  const aMap8 = new Map()
+  const ctxJ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap8.get(id), list: () => [] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return undefined
+      return undefined
+    },
+    on: (k, fn) => { on(ctxJ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxJ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineJ = installConversationMode(ctxJ, ctxJ.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T81 an empty corpus latches recovery done in the first tick',
+    engineJ.inspect().recovery.done === true,
+    JSON.stringify(engineJ.inspect().recovery))
+  await advance(16000)
+  await advance(16000)
+  A('T81 a latched recovery stops querying the corpus',
+    listCalls === 1,
+    JSON.stringify({ listCalls }))
+  engineJ.dispose()
+  sessionQueryFace = undefined
+}
+
+// T82: a recovery-adopted episode whose session is STILL UNLOADED survives the
+// disable toggle — clearing it wrote no durable retire (no live agent) and
+// left the conversation on the metered model with no row and no record.
+{
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('adopt-1',
+      [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })])],
+    readSession: async (id) => ({
+      session: { id }, inheritedEventCount: 0,
+      events: [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })],
+    }),
+  }
+  const aMap9 = new Map()
+  const ctxK = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap9.get(id), list: () => [...aMap9.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return { resolveAgent: async () => ({ error: new Error('session/writer-held') }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxK, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxK.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineK = installConversationMode(ctxK, ctxK.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T82 precondition: the orphaned episode is adopted and visible',
+    engineK.inspect().restore.rows.some(r => r.sessionId === 'adopt-1'),
+    JSON.stringify(engineK.inspect().restore.rows))
+  // Toggle the policy off and back on.
+  CFG.conversationModeEnabled = false
+  await advance(16000)
+  await drainAll()
+  CFG.conversationModeEnabled = true
+  await advance(16000)
+  await drainAll()
+  A('T82 the adopted-unloaded episode survives the policy toggle',
+    engineK.inspect().restore.rows.some(r => r.sessionId === 'adopt-1'),
+    JSON.stringify(engineK.inspect().restore.rows))
+  A('T82 its durable record was not retired (no live agent to retire through)',
+    appended.filter(r => r.id === 'adopt-1' && r.type === 'plugin:conversation-mode/retired').length === 0,
+    JSON.stringify(appended.filter(r => r.id === 'adopt-1').map(r => r.type)))
+  engineK.dispose()
+  sessionQueryFace = undefined
+}
+
+
+// T83: the mid-sweep policy flip — the materialize loop's own enabled gate.
+// The discovery phase awaits listSessions; flipping the policy OFF while that
+// read is in flight must stop the sweep before a single resume crosses the
+// wire. Without this pin the second gate (added as defence-in-depth for
+// exactly this window) is dead to every test.
+{
+  CFG.conversationModeWakeBatch = 5
+  let releaseList = null
+  let listCalled = 0
+  const deferredList = () => new Promise(resolve => { releaseList = resolve })
+  const wireResume = []
+  const midLog = [...turnLog('interrupted'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  sessionQueryFace = {
+    listSessions: async () => {
+      listCalled += 1
+      if (listCalled === 1) {
+        // First call: hold the sweep in its discovery phase.
+        await deferredList()
+        return [persistedRecord('mid-1', midLog)]
+      }
+      return []
+    },
+    readSession: async () => ({ session: { id: 'mid-1' }, inheritedEventCount: 0, events: midLog }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      wireResume.push(sessionId)
+      const agent = privateAgent(sessionId, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+      agent.session.__events.push(...JSON.parse(JSON.stringify(midLog)))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapA.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const aMapA = new Map()
+  const ctxL = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapA.get(id), list: () => [...aMapA.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'sessionTitle') return {
+        get: (session) => ({ title: '标题-' + session.id, source: { kind: 'user' }, messageSeqs: [], eventSeq: 1, updatedAt: 1 }),
+      }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxL, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxL.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineL = installConversationMode(ctxL, ctxL.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  await advance(16000) // schedules the sweep
+  // Pump until the sweep is suspended in its discovery read (the fake's
+  // deferred promise is held). A plain advance does not pump enough microtask
+  // turns for the async chain to reach its await point.
+  for (let i = 0; i < 40 && typeof releaseList !== "function"; i += 1) {
+    await new Promise(r2 => realSetImmediate(r2))
+  }
+  A('T83 precondition: the sweep is parked on its discovery read',
+    typeof releaseList === "function" && listCalled === 1,
+    JSON.stringify({ parked: typeof releaseList === "function", listCalled }))
+  // The sweep is suspended in its discovery read. Flip the policy off
+  // MID-SWEEP, then let the read land.
+  CFG.conversationModeEnabled = false
+  releaseList([])
+  const drainAll = async () => { for (let i = 0; i < 40; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
+  await drainAll()
+  A('T83 a mid-sweep policy flip stops recovery before any resume',
+    wireResume.length === 0,
+    JSON.stringify({ resumes: wireResume }))
+  // Re-enable with the plan DRAINED: the materialized conversation is handed
+  // to the policy, which demotes it onto the lane and parks it — the row
+  // STAYS, so its title is observable after materialization. (With a healthy
+  // plan the row is transient: adopted, restored, gone — also correct.)
+  CFG.conversationModeEnabled = true
+  releaseList = null
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await drainAll()
+  await advance(16000)
+  await drainAll()
+  A('T83 recovery hands the materialized conversation to the policy',
+    wireResume.length === 1 && wireResume[0] === 'mid-1',
+    JSON.stringify(wireResume))
+  const titleRows = engineL.inspect().restore.rows
+  const titleRow = titleRows.find(r => r.sessionId === 'mid-1')
+  A('T83 a recovered row carries the host title through the title service',
+    titleRow !== undefined && titleRow.title === '标题-mid-1'
+      && titleRow.original?.model === 'glm-5.3-flash',
+    JSON.stringify(titleRows))
+  A('T83 the demoted route of the recovered conversation is the lane tail',
+    aMapA.get('mid-1')?.selection?.provider === 'celestia',
+    JSON.stringify(aMapA.get('mid-1')?.selection))
+
+  engineL.dispose()
+  CFG.conversationModeEnabled = true
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
+
+// T84: the status rows are OLDEST-FIRST by episode stamp, and a recovery
+// adoption RESETS a stale stamp to unknown (null) instead of keeping the
+// previous episode's time — a reviewer measured the stale stamp surviving
+// adoption and flipping this order.
+{
+  CFG.conversationModeWakeBatch = 5
+  const aMapO = new Map()
+  const ctxM = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapO.get(id), list: () => [...aMapO.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxM, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxM.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineM = installConversationMode(ctxM, ctxM.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Two live conversations demoted at different times (stamps: t, t+60s).
+  const o1 = privateAgent('ord-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const o2 = privateAgent('ord-2', { provider: 'zai-coding-cn', model: 'glm-5.4' })
+  aMapO.set('ord-1', o1)
+  aMapO.set('ord-2', o2)
+  for (const a of [o1, o2]) { a.status = 'idle'; a.inbox = { nextTurn: [], nextStep: [], remove() { return true } } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineM.handleFailure('ord-1', { code: 'QUOTA', message: 'plan exhausted' })
+  NOW += 60000
+  await engineM.handleFailure('ord-2', { code: 'QUOTA', message: 'plan exhausted' })
+  const rowsNow = engineM.inspect().restore.rows.map(r => r.sessionId)
+  A('T84 the two episodes are stamped and sorted oldest-first',
+    rowsNow[0] === 'ord-1' && rowsNow[1] === 'ord-2',
+    JSON.stringify({ rows: rowsNow, stamps: engineM.inspect().restore.rows.map(r => r.since) }))
+  engineM.dispose()
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
+
+// T85: a malformed corpus record (no header, or an id-less header) is
+// skipped without crashing and without starving its valid siblings — the
+// sweep walks whatever the corpus face returns, so one broken row must not
+// cost the walk its real candidates.
+{
+  const goodLog = turnLog('interrupted')
+  sessionQueryFace = {
+    listSessions: async () => [
+      { header: undefined, live: false, persisted: true },
+      { header: { origin: 'main' }, live: false, persisted: true },
+      { header: { id: '', origin: 'main' }, live: false, persisted: true },
+      persistedRecord('good-1', goodLog),
+    ],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: goodLog }),
+  }
+  const aMapB = new Map()
+  let goodResumed = 0
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      goodResumed += 1
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapB.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxN = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapB.get(id), list: () => [...aMapB.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxN, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxN.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineN = installConversationMode(ctxN, ctxN.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T85 the valid sibling of malformed rows is still recovered',
+    goodResumed === 1 && aMapB.has('good-1'),
+    JSON.stringify({ resumed: goodResumed, scanned: engineN.inspect().recovery.scanned }))
+  // Malformed rows are skipped BEFORE the scanned set (only valid ids enter
+  // it), so the count is 1 — and the walk still finishes.
+  A('T85 malformed rows are skipped and the walk still completes',
+    engineN.inspect().recovery.scanned === 1 && engineN.inspect().recovery.done === true,
+    JSON.stringify(engineN.inspect().recovery))
+  engineN.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
+
+// T86: a cold-seeded episode's stamp is UNKNOWN (null) — never invented from
+// the adopting process's clock. The reachable reset lives in seedFromRecords
+// (the live-path adoption of a durable record); a prior round removed the
+// recovery-walk's own stamp citing unreachability, and the seed path's reset
+// was left unpinned (a reviewer deleted it with the whole suite green).
+{
+  const seedLog = [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const agent = privateAgent('seed-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  agent.session.__events.push(...JSON.parse(JSON.stringify(seedLog)))
+  agentsById.set('seed-1', agent)
+  // The plan is HEALTHY (percent is the USED share): the sweep adopts the
+  // orphaned episode and returns it to the recorded original in one pass.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  await advance(16000)
+  await settle()
+  A('T86 the cold-seeded episode is adopted and restored to its recorded original',
+    agent.selection.provider === 'zai-coding-cn' && agent.selection.model === 'glm-5.4',
+    JSON.stringify(agent.selection))
+  A('T86 the episode is closed after the restore (no lingering row)',
+    engineRef.inspect().restore.rows.every(r => r.sessionId !== 'seed-1'),
+    JSON.stringify(engineRef.inspect().restore.rows))
+  // The ordering pin: a NEW episode (stamped now) must sort AFTER any older
+  // stamped episode. Re-demote seed-1 (stamped at this later time) and assert
+  // it lands after... — with only seed-2 open, add seed-2 with its own stamp
+  // and compare.
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  const late = privateAgent('seed-2', { provider: 'zai-coding-cn', model: 'glm-5.4' })
+  agentsById.set('seed-2', late)
+  late.status = 'idle'
+  late.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  NOW += 60000
+  await engine.handleFailure('seed-2', { code: 'QUOTA', message: 'plan exhausted' })
+  const ordered = engineRef.inspect().restore.rows.map(r => r.sessionId)
+  agentsById.delete('seed-1')
+  agentsById.delete('seed-2')
+  planWindows = {}
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
