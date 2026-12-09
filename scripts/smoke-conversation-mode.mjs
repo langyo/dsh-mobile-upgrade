@@ -4517,6 +4517,54 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T105: a boot-active conversation whose nudge is DECLINED (one of our
+// nudges is already queued) is still marked handled — otherwise the
+// every-tick revival drive re-selects it on every tick for the whole window
+// (a reviewer probe measured 41 attempts across 20 passes).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeWakeBatch = 5
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const aMapD = new Map()
+  const pend = privateAgent('declined-105', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  pend.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const pevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of pevents) pend.session.__events.push(event)
+  pend.status = 'idle'
+  // A nudge of OURS is already queued: sendInto declines, and the session must
+  // not be re-selected every tick.
+  pend.inbox = { nextTurn: [{ source: { kind: 'conversation-mode' } }], nextStep: [], remove() { return true } }
+  aMapD.set('declined-105', pend)
+  const ctxD = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapD.get(id), list: () => [...aMapD.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD = installConversationMode(ctxD, ctxD.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  let considered = 0
+  for (let tick = 0; tick < 10; tick += 1) {
+    const s = await engineD.wakeAllAbnormal({ bootRevivalOnly: true })
+    considered += s.considered
+  }
+  A('T105 a declined boot nudge is not re-selected on every pass',
+    considered <= 1,
+    JSON.stringify({ considered }))
+  engineD.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
