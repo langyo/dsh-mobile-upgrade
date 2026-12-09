@@ -350,9 +350,16 @@ A('T8 no auto-reload while fetch requests are visible', !windowStub.__reloads)
 //     to the next attempt is the 120s tier (jitter 0.75-1.25), not the base 5s.
 //     Attempts fail fast here (instant 504) so the loop never leaves one
 //     hanging on the wire when the stage ends.
+// Start from a known episode: force the store back to pending so the counter
+// cannot have been reset by a ready phase between stages, then let it climb.
+listPhase = 'pending'; listIds = []
+listFetchShouldSucceed = false
+settleAfterMs = 0
+notify()
+await flush()
+advance(1100); await flush()
 const a0 = dbg().attempts
 let guard = 0
-settleAfterMs = 0
 while (dbg().attempts < a0 + 5 && guard < 4000) { advance(1000); await flush(); guard++ }
 A('T8b fifth attempt schedules the top backoff tier',
   dbg().attempts >= a0 + 5 && dbg().nextAttemptIn >= 60000,
