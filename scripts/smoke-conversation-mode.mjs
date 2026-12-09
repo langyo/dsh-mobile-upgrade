@@ -2034,6 +2034,43 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeBuckets = 'zai:fiveHour'
 }
 
+// 56. THE LOG KEEPS GROWING. The replay must SCAN for the last demoted /
+//     retired record, not read the tail: on a real host every later turn
+//     appends (model/selection, agent/inbox/spliced), so a marker written at
+//     demotion time is never the last event by the time a cold engine reads.
+//     The fake only received plugin writes, which is why a tail-read looked
+//     correct here and would be inert on the host.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const grown = privateAgent('grown-56', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  grown.session.__events.push(
+    { type: 'plugin:conversation-mode/demoted', data: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, ignorable: true },
+    // The log kept growing after the marker, exactly as a working conversation does.
+    { type: 'agent/inbox/spliced', data: { inserted: [] } },
+    { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  )
+  const grownMap = new Map([['grown-56', grown]])
+  const grownCtx = {
+    get: (n) => (n === 'agents' ? { get: id => grownMap.get(id), list: () => [...grownMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(grownCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: grownCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const grownEngine = installConversationMode(grownCtx, grownCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  A('T56 a demotion whose log kept growing is still replayed after a restart',
+    grown.selection.provider === 'zai-coding-cn' && grown.selection.model === 'glm-5.3-flash',
+    JSON.stringify(grown.selection))
+  grownEngine.dispose()
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
