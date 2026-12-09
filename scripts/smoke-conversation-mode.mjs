@@ -1508,6 +1508,48 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T41 a restore writes the retired marker to the session log',
     ep.session.__events.some(e => e.type === 'plugin:conversation-mode/retired'),
     JSON.stringify(ep.session.__events.map(e => e.type)))
+  // ONE sweep must do both: restore the route AND retire the record. The
+  // assertion above passes even when the successful-restore exit never
+  // retires, because the very next sweep's cold re-seed lands on the
+  // already-correct-route exit, which retires instead. That one-interval lag
+  // is reachable: a user who moves the conversation inside it is re-adopted
+  // by the un-closed record and dragged back to the pre-episode route, and a
+  // restart in that window replays an episode the plugin already ended.
+  {
+    const single = privateAgent('same-41', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    const sameMap = new Map([['same-41', single]])
+    const sameCtx = {
+      get: (n) => (n === 'agents' ? { get: id => sameMap.get(id), list: () => [...sameMap.values()] }
+        : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+      on: (k, fn) => { on(sameCtx, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: sameCtx.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const sameEngine = installConversationMode(sameCtx, sameCtx.logger(), () => CFG,
+      { appendPluginRecord: hostAppendPluginRecord })
+    setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+    await sameEngine.handleFailure('same-41', { code: 'QUOTA', message: 'quota' })
+    await settle()
+    A('T41b precondition: demoted onto the lane', single.selection.provider === 'celestia',
+      JSON.stringify(single.selection))
+    setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+    // EXACTLY ONE sweep tick.
+    await advance(16000)
+    await settle()
+    A('T41b the restore and its retired marker land in the SAME sweep',
+      single.selection.provider === 'zai-coding-cn'
+        && single.session.__events.some(e => e.type === 'plugin:conversation-mode/retired'),
+      JSON.stringify({ route: single.selection, log: single.session.__events.map(e => e.type) }))
+    // The user moves inside the next interval; the un-closed record must not
+    // re-impose the pre-episode route on them.
+    single.model.select({ provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+    await settle()
+    for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+    A('T41b a move made right after the restore is not undone',
+      single.selection.provider === 'celestia', JSON.stringify(single.selection))
+    sameEngine.dispose()
+  }
 }
 
 // 42. The wake loop must not re-arm from a superseded tick: two timers would
@@ -1555,6 +1597,14 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T43 the mid-episode choice survives the plan returning',
     mid.selection.provider === 'user/provider' && mid.selection.model === 'user-pick',
     JSON.stringify(mid.selection))
+  // The respect-the-user's-choice exit must CLOSE the episode durably. Without
+  // the marker the record stays open forever, so a later cold start re-adopts
+  // it and drags a conversation the user has since moved back onto the lane
+  // off it again (the same class of bug T43 checks one layer up, but a warm
+  // sweep masks it: the in-memory entry is already cleared).
+  A('T43 the user-moved exit also retires the episode durably',
+    mid.session.__events.some(e => e.type === 'plugin:conversation-mode/retired'),
+    JSON.stringify(mid.session.__events.map(e => e.type)))
   midEngine.dispose()
 }
 
