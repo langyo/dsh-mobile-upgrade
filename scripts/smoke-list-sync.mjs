@@ -433,12 +433,19 @@ function sectionListenersDrained(client) {
     /route === '\/conversation-mode\/wake-all'/.test(host)
       && /wakeAllAbnormal/.test(host),
     'route present')
-  A('wake-all judges a session by whether its last turn closed',
+  A('wake-all judges a session by HOW its last turn ended',
     /function lastTurnState\(session\)/.test(engine)
-      && /event\?\.type === 'turn\/start'/.test(engine)
-      && /if \(open\) return 'open'/.test(engine)
-      && /endReason\.kind === 'error' \? 'failed' : 'done'/.test(engine),
-    'turn-open detection')
+      && /if \(open\) return 'running'/.test(engine)
+      && /endReason\.kind === 'interrupted' \|\| endReason\.kind === 'error'\) return 'stuck'/.test(engine),
+    'interrupted/failed detection')
+  A('a running conversation is never treated as stuck',
+    /if \(lastTurnState\(session\) !== 'stuck'\)/.test(engine),
+    'running excluded')
+  A('the resume branch honours the configured pace',
+    /let resumesLeft = Math\.max\(1, current\.wakeBatch\)/.test(engine)
+      && /if \(resumesLeft <= 0\)/.test(engine)
+      && /resumesLeft -= 1/.test(engine),
+    'wakeBatch pacing')
   A('wake-all applies the configured rule, never a third one',
     /if \(current\.mode === 'pause'\)/.test(engine)
       && /if \(demote\(id, entry, current\.lane\)\)/.test(engine)
