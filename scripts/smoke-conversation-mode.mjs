@@ -1911,6 +1911,47 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   ceilEngine.dispose()
 }
 
+// 54. The lane-exhaustion quota park must carry NO invented deadline, and it
+//     must not spend the rate-limit streak. T51 observed the outcome only
+//     through the wake predicate, which the byplan guard masks — so the
+//     fabricated `until` and the polluted streak were both invisible.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeIntervalMs = 1000
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: '' })
+  const fab = privateAgent('fab-54', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const fabMap = new Map([['fab-54', fab]])
+  const fabCtx = {
+    get: (n) => (n === 'agents' ? { get: id => fabMap.get(id), list: () => [...fabMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(fabCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: fabCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const fabEngine = installConversationMode(fabCtx, fabCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await fabEngine.handleFailure('fab-54', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  await fabEngine.handleFailure('fab-54', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  const fabParked = fabEngine.inspect().waiting.find(w => w.sessionId === 'fab-54')
+  A('T54 a lane-exhausted quota park carries no invented deadline',
+    fabParked !== undefined && fabParked.until === null,
+    'until=' + JSON.stringify(fabParked?.until))
+  // A genuine 429 afterwards must still get the base wait, not a doubled one.
+  await fabEngine.handleFailure('fab-54', { code: 'RATE_LIMIT', message: '429' })
+  await settle()
+  const rl = fabEngine.inspect().waiting.find(w => w.sessionId === 'fab-54')
+  A('T54 a quota park does not spend the rate-limit streak',
+    rl !== undefined && rl.until - NOW === 1000, 'wait=' + (rl === undefined ? 'none' : rl.until - NOW))
+  fabEngine.dispose()
+  CFG.conversationModeWakeIntervalMs = 4000
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
