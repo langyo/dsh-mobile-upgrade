@@ -3200,6 +3200,14 @@ function mfxTr(hans, hant, en) {
 				var kit = primitives === null || primitives === undefined ? {} : primitives;
 				var has = function (name) { return typeof kit[name] === "function"; };
 				var complete = has("Switch") && has("Button") && has("SegmentedControl");
+				// The kit resolves from the shell's static module table, not from
+				// node_modules — a node-side `require.resolve` MISSING here proves
+				// nothing about the browser. But resolution is a runtime fact the
+				// source-level gates cannot pin, so the degradation says its name:
+				// this line in the console is the observable half of that contract.
+				try {
+					console.info("[dsh-mobile-upgrade] host UI kit " + (complete ? "resolved" : "UNAVAILABLE — plain fallback controls"));
+				} catch (e) {}
 				var iconNames = [
 					"IconDragHandleOutlineRegular", "IconChevronUpOutlineRegular",
 					"IconChevronDownOutlineRegular", "IconCloseOutlineRegular",
@@ -3539,9 +3547,15 @@ function mfxTr(hans, hant, en) {
 					});
 				}
 
+				// The busy state renders on the NEXT React tick; two clicks inside
+				// the same frame (double-tap, keyboard repeat) would both pass a
+				// state-only guard, so the latch is synchronous and lives beside
+				// the fetch it guards.
+				var runLatch = false;
 				/** Run one engine action and report what it actually did. */
 				function runAction(path, describe) {
-					if (busy) return;
+					if (busy || runLatch) return;
+					runLatch = true;
 					setBusy(true);
 					setNotice({ text: "", warn: false });
 					var request;
@@ -3551,6 +3565,7 @@ function mfxTr(hans, hant, en) {
 						});
 					} catch (e) { request = null; }
 					if (!request || typeof request.then !== "function") {
+						runLatch = false;
 						setBusy(false);
 						setNotice({ text: cmT("请求没能发出。", "請求沒能發出。", "The request could not be sent."), warn: true });
 						return;
@@ -3558,6 +3573,7 @@ function mfxTr(hans, hant, en) {
 					void request.then(function (res) {
 						return res && res.ok ? res.json() : null;
 					}).then(function (body) {
+						runLatch = false;
 						setBusy(false);
 						if (!body) {
 							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
@@ -3577,6 +3593,7 @@ function mfxTr(hans, hant, en) {
 								.then(function (next) { if (next) setEngine(next); }, function () {});
 						}
 					}, function () {
+						runLatch = false;
 						setBusy(false);
 						setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
 					});
@@ -3796,8 +3813,14 @@ function mfxTr(hans, hant, en) {
 							"（另有 " + body.movedByUser + " 個已被你手動改過，未動）",
 							" (" + body.movedByUser + " left alone — you had moved them)");
 					}
+					var failedCount = typeof body.failed === "number" ? body.failed : 0;
+					var failedNote = failedCount > 0
+						? cmT("（另有 " + failedCount + " 个切换失败，保持原状等待下批）",
+							"（另有 " + failedCount + " 個切換失敗，保持原狀等待下批）",
+							" (" + failedCount + " failed to switch and stay as they are for the next batch)")
+						: "";
 					return moved + cmT(" 个已切回原模型，还有 ", " 個已切回原模型，還有 ", " switched back; ")
-						+ left + cmT(" 个待切回。", " 個待切回。", " still pending.") + extra;
+						+ left + cmT(" 个待切回。", " 個待切回。", " still pending.") + failedNote + extra;
 				}
 				function describeWake(body) {
 					var s = body && body.summary ? body.summary : null;
@@ -3976,8 +3999,8 @@ function mfxTr(hans, hant, en) {
 							disabled: busy || !form.enabled,
 							onClick: function () { runAction("/conversation-mode/wake-all", describeWake); },
 						}, cmT("唤醒异常对话", "喚醒異常對話", "Resume stuck conversations")),
-						text({ marginTop: "0", display: notice.text.length > 0 ? "none" : undefined },
-							restore === null
+						text({ marginTop: "0", display: notice.text.length > 0 || pending === 0 ? "none" : undefined },
+							restore === null || pending === 0
 								? ""
 								: cmT("每批至多 " + (restore.batchSize || 1) + " 个（自动巡检另算）",
 									"每批至多 " + (restore.batchSize || 1) + " 個（自動巡檢另算）",

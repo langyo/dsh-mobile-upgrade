@@ -598,6 +598,29 @@ function sectionListenersDrained(client) {
     /typeof body\.restored === "number"/.test(client)
       && /typeof body\.pending === "number"/.test(client),
     'reported result')
+  // A thrown switch must not read as "the next batch will handle it": the
+  // verdict carries the failed count when the engine reports one.
+  A('the restore verdict reports failed switches distinctly',
+    /typeof body\.failed === "number" \? body\.failed : 0/.test(client)
+      && /切换失败|切換失敗|failed to switch/.test(client),
+    'failed count shown')
+  // The busy state renders on the next tick; a same-frame double click would
+  // pass a state-only guard. The latch is synchronous, beside the fetch.
+  A('engine actions are guarded by a synchronous latch, not just render state',
+    /var runLatch = false;/.test(client)
+      && /if \(busy \|\| runLatch\) return;/.test(client)
+      && /runLatch = false;/.test(client),
+    'latch beside the fetch')
+  // The "at most N per batch" hint promises an available action; showing it
+  // while nothing is pending (button disabled) reads as a lie.
+  A('the capacity hint only shows while a batch can actually run',
+    /restore === null \|\| pending === 0\n?\s*\? ""/.test(client),
+    'hint gated on pending')
+  // Runtime observability: the gates pin source, but kit resolution is a
+  // runtime fact — the degradation must say its name in the console.
+  A('kit degradation is observable in the console',
+    /host UI kit " \+ \(complete \? "resolved" : "UNAVAILABLE/.test(client),
+    'degradation logged')
   A('the state poll is torn down with the page',
     /var timer = setInterval\(read, CM_STATE_MS\)/.test(client)
       && /clearInterval\(timer\)/.test(client),
