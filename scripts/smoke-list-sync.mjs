@@ -513,10 +513,21 @@ function sectionListenersDrained(client) {
     /require\("@deepseek-ai\/dsh-client-ui-primitives"\)/.test(client)
       && /try \{[^}]*require\("@deepseek-ai\/dsh-client-ui-primitives"\)[^}]*\} catch \(e\) \{ primitives = null; \}/.test(client),
     'guarded require')
-  A('the kit is resolved into one fallback-aware handle',
-    /var cmKit = \(function \(\) \{/.test(client)
-      && /if \(!has\("Switch"\) \|\| !has\("Button"\) \|\| !has\("SegmentedControl"\)\) return null;/.test(client),
-    'kit handle')
+  A('the kit is resolved into one fallback-aware handle that is NEVER null',
+    // The degraded kit is an object, not a null: a null here would crash the
+    // whole section at the first `kit.Switch` read on a host without the kit —
+    // the opposite of the degradation this page promises (measured, not
+    // assumed: R1 reproduced the TypeError against the null-returning build).
+    // The check is SPAN-based, not spelling-based: any `return null` anywhere
+    // inside cmKit is the defect, whatever its surrounding punctuation.
+    (function () {
+      const m = /var cmKit = \(function \(\) \{[\s\S]*?\n\t+\}\)\(\);/.exec(client)
+      if (m === null) return false
+      return !/return\s+null\b/.test(m[0])
+        && /degraded: true,/.test(m[0])
+        && /degraded: false,/.test(m[0])
+    })(),
+    'kit handle never null')
   A('the policy renders the host Switch and SegmentedControl',
     /h\(kit\.Switch, \{/.test(client)
       && /h\(kit\.SegmentedControl, \{/.test(client),

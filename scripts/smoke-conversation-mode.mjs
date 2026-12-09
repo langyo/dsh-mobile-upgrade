@@ -2639,6 +2639,91 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T71b/T73: the two no-op/failure branches of the restore pass are distinct,
+// and each is pinned separately. T71 pins the third-route move (movedByUser);
+// these pin the move-BACK case (alreadyThere, not movedByUser) and the thrown
+// switch (failed, episode stays open).
+{
+  CFG.conversationModeWakeBatch = 5
+  const aMap4 = new Map()
+  const ctxD = {
+    get: (n) => (n === 'agents' ? { get: id => aMap4.get(id), list: () => [...aMap4.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(ctxD, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD = installConversationMode(ctxD, ctxD.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+
+  // --- T71b: the user already put it back themselves -----------------------
+  const b1 = privateAgent('tb-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  aMap4.set('tb-1', b1)
+  b1.status = 'idle'
+  b1.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineD.handleFailure('tb-1', { code: 'QUOTA', message: 'plan exhausted' })
+  b1.model.select({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }) // back to the original
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  // The one nudge so far is the demotion's own "continuing on a backup" note;
+  // the batch must add no second message to a conversation that needs nothing.
+  const nudgesBefore = b1.followed.length
+  const backBatch = await engineD.restoreNow()
+  A('T71b a conversation the user already returned counts as alreadyThere, not movedByUser',
+    backBatch.alreadyThere === 1 && backBatch.movedByUser === 0 && backBatch.restored === 0,
+    JSON.stringify(backBatch))
+  A('T71b it sits on its original model and the batch added no nudge',
+    b1.selection.provider === 'zai-coding-cn' && b1.selection.model === 'glm-5.3-flash'
+      && b1.followed.length === nudgesBefore,
+    JSON.stringify({ selection: b1.selection, nudges: [nudgesBefore, b1.followed.length] }))
+  A('T71b the episode is closed (no row left pending)',
+    backBatch.pending === 0, JSON.stringify(backBatch))
+
+  // --- T73: a thrown switch is a FAILURE, not "already there" --------------
+  const f1 = {
+    session: fakeSession('tf-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [],
+    model: {
+      current: () => ({ ...f1.selection }),
+      select(next) {
+        if (f1.model.__fail) throw new Error('select failed (test)')
+        f1.selection = { ...next }
+        f1.selected.push({ ...next })
+      },
+    },
+    followup(message) { f1.followed.push(message) },
+  }
+  aMap4.set('tf-1', f1)
+  f1.status = 'idle'
+  f1.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineD.handleFailure('tf-1', { code: 'QUOTA', message: 'plan exhausted' })
+  A('T73 precondition: the conversation was demoted despite the failing route later',
+    f1.selection.provider === 'celestia', JSON.stringify(f1.selection))
+  const appendedBefore = appended.filter(r => r.id === 'tf-1').length
+  f1.model.__fail = true
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const failBatch = await engineD.restoreNow()
+  A('T73 a thrown switch is reported as failed, never as alreadyThere',
+    failBatch.failed === 1 && failBatch.alreadyThere === 0 && failBatch.restored === 0,
+    JSON.stringify(failBatch))
+  A('T73 the episode STAYS open: the row is still pending in the snapshot',
+    failBatch.pending === 1 && engineD.inspect().restore.rows.some(r => r.sessionId === 'tf-1'),
+    JSON.stringify(engineD.inspect().restore))
+  A('T73 the durable record was not retired by the failed pass',
+    appended.filter(r => r.id === 'tf-1' && r.type === 'plugin:conversation-mode/retired').length === 0
+      && appended.filter(r => r.id === 'tf-1').length === appendedBefore,
+    JSON.stringify(appended.filter(r => r.id === 'tf-1').map(r => r.type)))
+  A('T73 it is still on the metered model, so quota keeps burning visibly',
+    f1.selection.provider === 'celestia', JSON.stringify(f1.selection))
+  engineD.dispose()
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 

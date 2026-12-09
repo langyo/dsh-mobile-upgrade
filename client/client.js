@@ -3183,21 +3183,73 @@ function mfxTr(hans, hant, en) {
 
 			// ---- the Host UI kit, or a same-contract stand-in ----------------
 			//
-			// One object, resolved once. `degraded` records which one we got so
-			// the page can say so instead of silently looking different.
+			// One object, resolved once. `degraded` records which one we got:
+			// the real Host components when the module table serves them, or a
+			// plain-element stand-in with the same props contract when it does
+			// not. Callers never branch on it — every control works either way.
+			//
+			// NEVER null: a kit missing any of the three structural components
+			// (Switch / Button / SegmentedControl) yields the degraded kit —
+			// same-contract plain elements themed through the Host's tokens —
+			// because `degraded` is a fact to carry, not a reason to crash. A
+			// null here would take the whole settings section down with a
+			// TypeError from the first `kit.Switch` read, which is the opposite
+			// of the degradation this page promises.
 			var cmKit = (function () {
-				var kit = primitives === null || primitives === undefined ? {} : primitives;
 				var h = React.createElement;
+				var kit = primitives === null || primitives === undefined ? {} : primitives;
 				var has = function (name) { return typeof kit[name] === "function"; };
-				if (!has("Switch") || !has("Button") || !has("SegmentedControl")) return null;
-				var icons = {};
-				[
+				var complete = has("Switch") && has("Button") && has("SegmentedControl");
+				var iconNames = [
 					"IconDragHandleOutlineRegular", "IconChevronUpOutlineRegular",
 					"IconChevronDownOutlineRegular", "IconCloseOutlineRegular",
 					"IconRefreshOutlineRegular", "IconClockOutlineRegular",
 					"IconPlanOutlineRegular",
-				].forEach(function (name) { icons[name] = has(name) ? kit[name] : null; });
+				];
+				if (!complete) {
+					// Degraded kit: plain elements with the same props contract
+					// (checked/onChange, disabled/onClick/children, value/options/
+					// onChange/label). Icons are null so the page's existing
+					// `=== null` fallbacks (text glyphs) kick in.
+					var icons0 = {};
+					iconNames.forEach(function (name) { icons0[name] = null; });
+					return {
+						degraded: true,
+						Switch: function (p) {
+							return h("input", {
+								type: "checkbox", checked: p.checked === true,
+								disabled: p.disabled === true, "aria-label": p.label,
+								onChange: function () { p.onChange(p.checked !== true); },
+							});
+						},
+						Button: function (p) {
+							return h("button", {
+								type: "button", disabled: p.disabled === true,
+								onClick: p.onClick, className: p.className, id: p.id,
+							}, p.children);
+						},
+						SegmentedControl: function (p) {
+							return h("select", {
+								id: p.id, value: p.value, "aria-label": p.label,
+								disabled: p.disabled === true,
+								onChange: function (e) { p.onChange(e.target.value); },
+							}, p.options.map(function (o) {
+								return h("option", { key: o.value, value: o.value }, o.label);
+							}));
+						},
+						Input: null,
+						Menu: null,
+						Tag: null,
+						icons: icons0,
+						tag: function (tone, text) {
+							return h("span", { "data-mfx-tag": tone, style: { fontSize: "11px", opacity: 0.8 } }, text);
+						},
+					};
+				}
+				var icons = {};
+				iconNames.forEach(function (name) { icons[name] = has(name) ? kit[name] : null; });
 				return {
+					degraded: false,
 					Switch: kit.Switch,
 					Button: kit.Button,
 					SegmentedControl: kit.SegmentedControl,
@@ -3851,14 +3903,6 @@ function mfxTr(hans, hant, en) {
 							}, cmT("添加", "新增", "Add"))),
 						localNote.length > 0
 							? h("div", { role: "status", style: Object.assign({}, descStyle, { marginTop: "6px" }) }, localNote)
-							: null,
-						notice.text.length > 0 && notice.warn
-							? h("div", {
-								role: "alert",
-								style: Object.assign({}, descStyle, {
-									marginTop: "6px", color: "var(--dsw-alias-state-error-primary)",
-								}),
-							}, notice.text)
 							: null));
 
 				var stateBlock = h("div", { id: "mfx-cm-state", style: { paddingTop: "16px" } },
@@ -3932,14 +3976,24 @@ function mfxTr(hans, hant, en) {
 							disabled: busy || !form.enabled,
 							onClick: function () { runAction("/conversation-mode/wake-all", describeWake); },
 						}, cmT("唤醒异常对话", "喚醒異常對話", "Resume stuck conversations")),
-						text({ marginTop: "0" },
-							notice.text.length > 0 && !notice.warn
-								? notice.text
-								: (restore === null
-									? ""
-									: cmT("每批至多 " + (restore.batchSize || 1) + " 个（自动巡检另算）",
-										"每批至多 " + (restore.batchSize || 1) + " 個（自動巡檢另算）",
-										"At most " + (restore.batchSize || 1) + " per batch; the automatic sweep is separate")))));
+						text({ marginTop: "0", display: notice.text.length > 0 ? "none" : undefined },
+							restore === null
+								? ""
+								: cmT("每批至多 " + (restore.batchSize || 1) + " 个（自动巡检另算）",
+									"每批至多 " + (restore.batchSize || 1) + " 個（自動巡檢另算）",
+									"At most " + (restore.batchSize || 1) + " per batch; the automatic sweep is separate"))),
+					// The action's own verdict renders where the action lives: a
+					// warning that appears under the add-route box instead of next
+					// to the buttons that raised it reads as someone else's error.
+					notice.text.length > 0
+						? h("div", {
+							role: notice.warn ? "alert" : "status",
+							style: Object.assign({}, descStyle, {
+								marginTop: "6px",
+								color: notice.warn ? "var(--dsw-alias-state-error-primary)" : undefined,
+							}),
+						}, notice.text)
+						: null);
 
 				return h("div", {
 					id: "mfx-cm-card",
