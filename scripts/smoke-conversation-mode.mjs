@@ -2294,6 +2294,48 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
+// 61. With the watched plan drained, the wake pass must APPLY THE RULE, not
+//     just resume. Resuming would leave the conversation on the exhausted plan
+//     and burn it again — the shape the mutant "always resume regardless of
+//     plan" produces.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeBatch = 5
+  // percent is the USED share: 100 means the plan is exhausted.
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const drainedAgent = privateAgent('drain-61', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  drainedAgent.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  for (const event of [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
+  ]) drainedAgent.session.__events.push(event)
+  drainedAgent.status = 'idle'
+  drainedAgent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  const dMap = new Map([['drain-61', drainedAgent]])
+  const dCtx = {
+    get: (n) => (n === 'agents' ? { get: id => dMap.get(id), list: () => [...dMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(dCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: dCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const dEngine = installConversationMode(dCtx, dCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const dSummary = await dEngine.wakeAllAbnormal()
+  A('T61 a drained plan demotes the conversation instead of resuming it',
+    drainedAgent.selection.provider === 'celestia' && dSummary.demoted >= 1,
+    JSON.stringify({ route: drainedAgent.selection, summary: dSummary }))
+  const message = drainedAgent.followed[0]?.content?.[0]?.text ?? ''
+  A('T61 the nudge says it moved to a backup, not that it simply continued',
+    /backup/i.test(message), JSON.stringify(message))
+  dEngine.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 

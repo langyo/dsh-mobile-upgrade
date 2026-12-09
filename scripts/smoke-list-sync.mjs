@@ -459,10 +459,14 @@ function sectionListenersDrained(client) {
 {
   const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
   A('the update banner removes any earlier one before showing',
-    /function clearBanners\(\) \{[\s\S]{0,400}?querySelectorAll\("#mfx-update-banner"\)/.test(client)
-      && /clearBanners\(\);\s*\n\s*var offerReload/.test(client.replace(/\t/g, '  '))
-      || /clearBanners\(\);/.test(client) && /querySelectorAll\("#mfx-update-banner"\)/.test(client),
-    'singleton banner')
+    /var clearBanners = function \(\) \{[\s\S]{0,400}?querySelectorAll\("#mfx-update-banner"\)/.test(client)
+      // BOTH clears matter: the startup sweep handles a previous instance, the
+      // creation-path clear handles a sibling whose banner is still mounted.
+      // `overlayEls` and the re-home watchdog are per-apply, so dropping either
+      // lets two applies re-append each other's node and stack banners again.
+      && /clearBanners\(\);/.test(client.slice(0, client.indexOf('var offerReload')))
+      && /if \(bannerShown\) return;[\s\S]{0,700}?clearBanners\(\);/.test(client),
+    'startup AND pre-show clears')
   A('a re-apply clears stale banners at startup',
     /var clearBanners = function \(\) \{/.test(client)
       && /clearBanners\(\);\n\t+var offerReload/.test(client),
@@ -551,6 +555,9 @@ function sectionListenersDrained(client) {
       && /var cmMode = cmPicker\(/.test(client)
       && /value: "fallback"/.test(client) && /value: "pause"/.test(client),
     'switch + mode present')
+  A('the picker clears its list before rebuilding it',
+    /setItems: function \(next\) \{[\s\S]{0,400}?while \(list\.firstChild\) list\.removeChild\(list\.firstChild\)/.test(client),
+    'list cleared before fill')
   A('the pickers are self-drawn, not native selects',
     /function cmPicker\(spec\)/.test(client)
       && /role", "listbox"/.test(client)
