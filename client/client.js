@@ -1,6 +1,6 @@
 window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	var React = require("react");
-	var inject = ["slots", "sessions", "remote", "remote.settings"];
+	var inject = ["slots", "sessions", "remote", "remote.settings", "remote.session"];
 	/* faces beyond this list are read through the optional ctx.get() lookup —
 	   never declared in `inject` and never touched as bare properties: a
 	   declared-but-missing service keeps the whole plugin from activating
@@ -3405,6 +3405,69 @@ function mfxTr(hans, hant, en) {
 				cmEmpty.style.display = cmLane.length === 0 ? "block" : "none";
 				for (var i = 0; i < cmLane.length; i++) cmList.appendChild(cmRow(i));
 			}
+			// ---- model catalog -> the picker ----------------------------------
+			//
+			// Routes come from the Host's own catalog, the same one the model
+			// selector reads (`remote.session.modelCatalog`). Groups expose
+			// `{id,name,models:[{id,name}]}`, so the picker can show readable
+			// names while the payload stays `provider/model`.
+			var cmCatalog = null;
+			var cmCatalogBusy = false;
+			function cmFillPick() {
+				while (cmPick.firstChild) cmPick.removeChild(cmPick.firstChild);
+				var head = document.createElement("option");
+				head.value = "";
+				head.textContent = cmT("从列表选择模型…", "從清單選擇模型…", "Pick a model…");
+				cmPick.appendChild(head);
+				if (cmCatalog === null) return;
+				for (var g = 0; g < cmCatalog.length; g++) {
+					var group = cmCatalog[g];
+					if (group.models.length === 0) continue;
+					var og = document.createElement("optgroup");
+					og.label = group.name || group.id;
+					for (var m = 0; m < group.models.length; m++) {
+						var model = group.models[m];
+						var opt = document.createElement("option");
+						opt.value = group.id + "/" + model.id;
+						opt.textContent = model.name || model.id;
+						og.appendChild(opt);
+					}
+					cmPick.appendChild(og);
+				}
+			}
+			function cmLoadCatalog() {
+				if (cmCatalogBusy || cmCatalog !== null) return;
+				cmCatalogBusy = true;
+				// The host half owns the LLM runtime, so it answers this; the
+				// client's `remote.session` face is one more dependency that can
+				// be absent or still connecting when the page opens.
+				fetch(ROUTE_PREFIX + "/conversation-mode/models", { credentials: "same-origin" })
+					.then(function (res) { return res.ok ? res.json() : null; })
+					.then(function (body) {
+						cmCatalogBusy = false;
+						if (!body || body.ok !== true) return;
+						var groups = body.groups;
+						if (!groups || typeof groups.length !== "number") return;
+						var out = [];
+						for (var i = 0; i < groups.length; i++) {
+							var g = groups[i];
+							if (!g || typeof g.id !== "string") continue;
+							var models = [];
+							var list = g.models || [];
+							for (var j = 0; j < list.length; j++) {
+								var m = list[j];
+								if (m && typeof m.id === "string") {
+									models.push({ id: m.id, name: typeof m.name === "string" ? m.name : m.id });
+								}
+							}
+							out.push({ id: g.id, name: typeof g.name === "string" ? g.name : g.id, models: models });
+						}
+						cmCatalog = out;
+						cmFillPick();
+					})
+					.catch(function () { cmCatalogBusy = false; });
+			}
+
 			function cmAddEntry() {
 				var entry = String(cmInput.value === undefined ? "" : cmInput.value).trim();
 				if (entry.length === 0) return;
@@ -3559,7 +3622,11 @@ function mfxTr(hans, hant, en) {
 				"  background: var(--dsw-alias-button-info-fill, #4f7cd6); color: var(--dsw-alias-label-on-color, #fff); }",
 				"#mfx-cm-card .mfx-cm-empty { padding: 10px 6px; font-size: 12px; line-height: 18px;",
 				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
-				"#mfx-cm-addrow { flex: none; display: flex; align-items: center; gap: 8px; margin: 10px 0 0; }",
+								"#mfx-cm-pick { flex: 0 1 auto; max-width: 42%; min-width: 0; box-sizing: border-box;",
+				"  padding: 7px 9px; border-radius: 8px; font-family: inherit; font-size: 13px;",
+				"  border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4));",
+				"  background: var(--dsw-specific-menu, transparent); color: inherit; }",
+"#mfx-cm-addrow { flex: none; display: flex; align-items: center; gap: 8px; margin: 10px 0 0; }",
 				"#mfx-cm-input { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border-radius: 8px;",
 				"  border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4)); background: transparent;",
 				"  color: var(--dsw-alias-label-primary, #eee);",
@@ -3606,6 +3673,15 @@ function mfxTr(hans, hant, en) {
 				"No lane configured yet — nothing to step down to when a plan runs out.");
 			var cmAddRow = document.createElement("div");
 			cmAddRow.id = "mfx-cm-addrow";
+			// The route is picked from the Host's own model catalog rather than
+			// typed: a hand-typed `provider/model` is unverifiable, and one
+			// typo silently becomes a lane entry that can never be selected.
+			// The free-text input stays as a fallback for a route the catalog
+			// does not advertise (a provider that is temporarily unreachable).
+			var cmPick = document.createElement("select");
+			cmPick.id = "mfx-cm-pick";
+			cmPick.className = "mfx-cm-pick";
+			cmPick.setAttribute("aria-label", cmT("选择模型", "選擇模型", "Choose a model"));
 			var cmInput = document.createElement("input");
 			cmInput.id = "mfx-cm-input";
 			cmInput.type = "text";
@@ -3617,6 +3693,7 @@ function mfxTr(hans, hant, en) {
 			cmAdd.id = "mfx-cm-add";
 			cmAdd.className = "mfx-cm-btn mfx-cm-primary";
 			cmAdd.textContent = cmT("添加", "新增", "Add");
+			cmAddRow.appendChild(cmPick);
 			cmAddRow.appendChild(cmInput);
 			cmAddRow.appendChild(cmAdd);
 			var cmNote = document.createElement("div");
@@ -3633,6 +3710,12 @@ function mfxTr(hans, hant, en) {
 			cmCard.appendChild(cmNote);
 			cmCard.appendChild(cmState);
 
+			cmPick.addEventListener("change", function () {
+				if (cmPick.value === "") return;
+				cmInput.value = cmPick.value;
+				cmNotice("");
+				cmInput.focus();
+			});
 			cmAdd.addEventListener("click", cmAddEntry);
 			cmInput.addEventListener("keydown", function (e) {
 				if (e.key === "Enter") {
@@ -3698,6 +3781,8 @@ function mfxTr(hans, hant, en) {
 				cmSyncLane();
 				// The flags may not have arrived yet; repaint when they do.
 				try { loadNamespaceFlags(); } catch (e) {}
+				// Routes for the picker, from the Host's own catalog.
+				try { cmLoadCatalog(); } catch (e) {}
 				cmSetStateVisible(false);
 				cmRefreshState();
 				if (cmTimer === null) cmTimer = setInterval(cmRefreshState, CM_STATE_MS);
