@@ -483,6 +483,24 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+  // `changed` drives whether the status line is cleared; a literal `false`
+  // makes the hook permanently inert while the repaint text still matches.
+  A('cmSyncLane derives changed by comparing the entries',
+    /var changed = next\.length !== cmLane\.length/.test(client)
+      && /next\[i\] !== cmLane\[i\]/.test(client),
+    'changed derived from a comparison')
+  // `indexOf(cmRepaint) + 1` keeps the splice text but removes the NEIGHBOUR
+  // and leaks this hook — measured at +16 DOM nodes per open/close cycle.
+  A('detach splices out the hook at its own index',
+    /var at = sectionListeners\.indexOf\(cmRepaint\);/.test(client)
+      && !/sectionListeners\.indexOf\(cmRepaint\)\s*\+/.test(client),
+    'own index, no offset')
+  // Re-entrancy: a second attach must not restart the tick, and the hook must
+  // bail out once the section is gone.
+  A('cmAttach is single-entry and the hook bails when closed',
+    /function cmAttach\(host\) \{[\s\S]{0,400}?if \(cmOpen\) return/.test(client)
+      && /cmRepaint = function \(\) \{[\s\S]{0,120}?if \(!cmOpen \|\| cmDisposed\) return/.test(client),
+    'single entry + closed bail')
 }
 
 if (failures > 0) {
