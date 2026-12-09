@@ -3068,12 +3068,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   if (m !== null) {
     const isComponent = new Function('value', m[1])
     const forwardRef = { $$typeof: Symbol.for('react.forward_ref'), render: () => null }
-    const memo = { $$typeof: Symbol.for('react.memo'), render: () => null }
     A('T79 a plain function component is accepted',
       isComponent(function Switch() {}) === true, 'function')
     A('T79 a forwardRef component (the Host Button) is accepted',
       isComponent(forwardRef) === true, JSON.stringify({ t: typeof forwardRef.render }))
-    A('T79 a memo component is accepted', isComponent(memo) === true, 'memo')
+    // A REAL React.memo(fn) is {$$typeof, type, compare} — no top-level
+    // render — so the render-only isComponent REJECTS it. The kit uses no
+    // memo components today; if a future kit ships one, isComponent must
+    // learn the memo shape deliberately rather than by accident.
+    const realMemo = { $$typeof: Symbol.for('react.memo'), type: function () {}, compare: null }
+    A('T79 a real memo component is rejected by the render-only check (documented)',
+      isComponent(realMemo) === false, 'memo')
     A('T79 a plain non-component object is rejected',
       isComponent({ render: 'not-a-function' }) === false, 'plain object')
     A('T79 null and undefined are rejected',
@@ -3482,31 +3487,48 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 // of "orphaned" and "actively streaming" is identical (turn/start, no end)
 // and the discriminator is the agent's live status.
 {
-  const orphan = privateAgent('orph-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-  agentsById.set('orph-1', orphan)
-  orphan.status = 'idle'
-  orphan.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
-  // Log ends INSIDE an open turn: turn/start with no turn/end.
-  orphan.session.__events.push({ type: 'turn/start', data: { turn: 1 } })
-  const streaming = privateAgent('orph-2', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
-  agentsById.set('orph-2', streaming)
-  streaming.status = 'running'
-  streaming.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
-  streaming.session.__events.push({ type: 'turn/start', data: { turn: 1 } })
+  // A DEDICATED engine with wakeBatch 5 and NO other candidates: the budget
+  // cannot mask the streaming exclusion, and sendInto's own guard cannot
+  // pre-decline a candidate that is judged first (both masked the assertion
+  // in an earlier mutation round — measured).
+  CFG.conversationModeWakeBatch = 5
+  const aMapQ = new Map()
+  const mkQ = (id, status) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.status = status
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    a.session.__events.push({ type: 'turn/start', data: { turn: 1 } })
+    aMapQ.set(id, a)
+    return a
+  }
+  const orphan = mkQ('orph-1', 'idle')
+  const streaming = mkQ('orph-2', 'running')
   planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
-  // Drive the wake pass once via the shared engine's test hook.
-  const summary = await engine.wakeAllAbnormal()
+  const ctxQ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapQ.get(id), list: () => [...aMapQ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxQ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxQ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineQ = installConversationMode(ctxQ, ctxQ.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const summary = await engineQ.wakeAllAbnormal()
   A('T87 an orphaned open turn (idle agent) is considered stuck',
-    summary.considered >= 1, JSON.stringify(summary))
+    summary.considered === 1, JSON.stringify(summary))
   const orphanNudge = orphan.followed?.[0]?.content?.[0]?.text ?? ''
   A('T87 the orphaned conversation is nudged exactly once, with resume text',
     (orphan.followed?.length ?? 0) === 1 && orphanNudge.length > 0,
     JSON.stringify({ n: orphan.followed?.length ?? 0, text: orphanNudge }))
   A('T87 a genuinely streaming agent is never nudged',
-    (streaming.followed?.length ?? 0) === 0,
+    (streaming.followed?.length ?? 0) === 0 && streaming.status === 'running',
     JSON.stringify({ n: streaming.followed?.length ?? 0, status: streaming.status }))
-  agentsById.delete('orph-1')
-  agentsById.delete('orph-2')
+  engineQ.dispose()
+  CFG.conversationModeWakeBatch = 1
   planWindows = {}
 }
 
