@@ -10,7 +10,15 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// degraded page (plain controls) rather than a plugin that fails to load —
 	// every other feature here is independent of this one.
 	var primitives = null;
-	try { primitives = require("@deepseek-ai/dsh-client-ui-primitives"); } catch (e) { primitives = null; }
+	try {
+		primitives = require("@deepseek-ai/dsh-client-ui-primitives");
+	} catch (e) {
+		primitives = null;
+		// A silent swallow here cost a live debugging session: the require is
+		// seed-first in the Host's module table, so a throw means the table
+		// itself changed shape — always say what it was.
+		try { console.info("[dsh-mobile-upgrade] host UI kit require failed: " + String((e && e.message) || e)); } catch (_) {}
+	}
 	var inject = ["slots", "sessions", "remote", "remote.settings", "remote.session"];
 	/* faces beyond this list are read through the optional ctx.get() lookup —
 	   never declared in `inject` and never touched as bare properties: a
@@ -34,7 +42,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// The build this bundle is. Kept in step with package.json by
 	// scripts/check-manifest.js, and surfaced in the settings row plus the
 	// self-update banner below so a device can always say what it runs.
-	var BUILD = "0.11.0";
+	var BUILD = "0.11.1";
 
 	// Most of what this plugin renders lives inside native host slots; the
 	// documented exceptions are the connection chip and card, the self-update
@@ -3198,15 +3206,31 @@ function mfxTr(hans, hant, en) {
 			var cmKit = (function () {
 				var h = React.createElement;
 				var kit = primitives === null || primitives === undefined ? {} : primitives;
-				var has = function (name) { return typeof kit[name] === "function"; };
+				// A Host component is a function (plain) OR a forwarded/memo
+				// component — an OBJECT carrying `render` and/or a React $$typeof
+				// brand. Button ships as React.forwardRef, so a typeof==="function"
+				// check is true for Switch but false for Button, and the page
+				// degraded itself on the real host while every seed check passed.
+				// Measured in the live console before this fix:
+				//   resolved=object Switch=function Button=object complete=false
+				var isComponent = function (value) {
+					if (typeof value === "function") return true;
+					return value !== null && value !== undefined && typeof value === "object"
+						&& (typeof value.render === "function" || typeof value.$$typeof !== "undefined");
+				};
+				var has = function (name) { return isComponent(kit[name]); };
 				var complete = has("Switch") && has("Button") && has("SegmentedControl");
 				// The kit resolves from the shell's static module table, not from
 				// node_modules — a node-side `require.resolve` MISSING here proves
 				// nothing about the browser. But resolution is a runtime fact the
 				// source-level gates cannot pin, so the degradation says its name:
-				// this line in the console is the observable half of that contract.
+				// this line in the console is the observable half of that contract,
+				// carrying the per-component shape so the next shape surprise reads
+				// itself instead of hiding behind "UNAVAILABLE".
 				try {
-					console.info("[dsh-mobile-upgrade] host UI kit " + (complete ? "resolved" : "UNAVAILABLE — plain fallback controls"));
+					console.info("[dsh-mobile-upgrade] host UI kit " + (complete ? "resolved" : "UNAVAILABLE — plain fallback controls")
+						+ " (Switch=" + typeof kit.Switch + " Button=" + typeof kit.Button
+						+ " SegmentedControl=" + typeof kit.SegmentedControl + ")");
 				} catch (e) {}
 				var iconNames = [
 					"IconDragHandleOutlineRegular", "IconChevronUpOutlineRegular",
@@ -3783,6 +3807,10 @@ function mfxTr(hans, hant, en) {
 				var pending = restore && typeof restore.pending === "number" ? restore.pending : 0;
 				var parked = restore && typeof restore.parked === "number" ? restore.parked : 0;
 				var waiting = engine && Array.isArray(engine.waiting) ? engine.waiting : [];
+				// Restart-recovery progress: the walk reads the persisted corpus a
+				// batch at a tick, so a sweep in flight is a state worth showing
+				// rather than a silent gap between restart and revival.
+				var recovery = engine && engine.recovery ? engine.recovery : null;
 
 				function routeLabel(route) {
 					if (!route || typeof route.provider !== "string" || typeof route.model !== "string") return "?";
@@ -3938,6 +3966,15 @@ function mfxTr(hans, hant, en) {
 								? cmT("策略已关闭。", "策略已關閉。", "The policy is off.")
 								: cmT("已降级待切回 ", "已降級待切回 ", "Demoted, pending restore: ") + pending
 									+ cmT("，等待套餐恢复 ", "，等待方案恢復 ", ", waiting on the plan: ") + parked)),
+					recovery !== null && !recovery.done
+						? text({ marginTop: "4px" },
+							cmT("重启恢复：已扫描 " + recovery.scanned + " 个会话，发现 " + recovery.matched
+								+ " 个中断，已唤醒 " + recovery.materialized + "。",
+								"重啟恢復：已掃描 " + recovery.scanned + " 個會話，發現 " + recovery.matched
+								+ " 個中斷，已喚醒 " + recovery.materialized + "。",
+								"Restart recovery: scanned " + recovery.scanned + ", found " + recovery.matched
+								+ " interrupted, woke " + recovery.materialized + "."))
+						: null,
 					rows.length === 0
 						? null
 						: h("div", { id: "mfx-cm-rows", style: { marginTop: "8px" } },

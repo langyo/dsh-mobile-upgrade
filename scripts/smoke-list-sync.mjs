@@ -510,9 +510,16 @@ function sectionListenersDrained(client) {
 
   // The kit: declared, required, guarded, and actually used.
   A('the client requires the host UI kit behind a guard',
-    /require\("@deepseek-ai\/dsh-client-ui-primitives"\)/.test(client)
-      && /try \{[^}]*require\("@deepseek-ai\/dsh-client-ui-primitives"\)[^}]*\} catch \(e\) \{ primitives = null; \}/.test(client),
+    (function () {
+      const m = /try\s*\{([\s\S]*?)\}\s*catch\s*\((\w+)\)\s*\{\s*primitives\s*=\s*null;?/.exec(client)
+      return m !== null && m[1].indexOf('require("@deepseek-ai/dsh-client-ui-primitives")') >= 0
+    })(),
     'guarded require')
+  // The require failure says what it was: a silent swallow here cost a live
+  // debugging session when the kit's runtime shape surprised the gate.
+  A('a kit require failure is logged, not swallowed silently',
+    /host UI kit require failed: /.test(client),
+    'require failure logged')
   A('the kit is resolved into one fallback-aware handle that is NEVER null',
     // The degraded kit is an object, not a null: a null here would crash the
     // whole section at the first `kit.Switch` read on a host without the kit —
@@ -621,6 +628,13 @@ function sectionListenersDrained(client) {
   A('kit degradation is observable in the console',
     /host UI kit " \+ \(complete \? "resolved" : "UNAVAILABLE/.test(client),
     'degradation logged')
+  // Restart recovery is a state worth showing, not a silent gap: the page
+  // reads the engine's recovery block while the walk is in flight.
+  A('the page shows restart-recovery progress while the walk is in flight',
+    /engine\.recovery/.test(client)
+      && /recovery !== null && !recovery\.done/.test(client)
+      && /restart recovery|重啟恢復|重启恢复/i.test(client),
+    'recovery progress shown')
   A('the state poll is torn down with the page',
     /var timer = setInterval\(read, CM_STATE_MS\)/.test(client)
       && /clearInterval\(timer\)/.test(client),

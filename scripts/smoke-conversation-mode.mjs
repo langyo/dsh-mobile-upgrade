@@ -95,6 +95,41 @@ function emitEvent(key, ...args) {
 function hasListener(key) { return (listeners.get(key) ?? []).length > 0 }
 
 let planWindows = {}
+/**
+ * The persisted-corpus + resume faces the restart-recovery sweep reads. Tests
+ * install per-case fixtures; the default has no face at all (a Host without
+ * them makes recovery unavailable, which is a degradation, not a crash).
+ */
+let sessionQueryFace = undefined
+let sessionControllerFace = undefined
+/** Build one persisted (NOT live) corpus record with a fake log. */
+function persistedRecord(id, events, options = {}) {
+  return {
+    header: {
+      id,
+      parentSessionId: options.parentSessionId === undefined ? null : options.parentSessionId,
+    },
+    live: options.live === true,
+    persisted: true,
+    __events: events,
+  }
+}
+/** Marker helpers so tests build logs exactly like the engine writes them. */
+function demotionEvent(original, demotedTo) {
+  return {
+    type: 'plugin:conversation-mode/demoted',
+    data: {
+      provider: original.provider, model: original.model,
+      ...(original.reasoningEffort === undefined ? {} : { reasoningEffort: original.reasoningEffort }),
+      demotedTo,
+    },
+  }
+}
+function turnLog(kind) {
+  const events = [{ type: 'turn/start', data: { turn: 1 } }]
+  if (kind !== 'open') events.push({ type: 'turn/end', data: { turn: 1, reason: { kind } } })
+  return events
+}
 function setPlan(provider, window, value) {
   planWindows[provider] = planWindows[provider] ?? { windows: {} }
   planWindows[provider].windows[window] = value
@@ -152,6 +187,8 @@ const ctx = {
   get(name) {
     if (name === 'agents') return { get: id => agentsById.get(id), list: () => [...agentsById.values()] }
     if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+    if (name === 'sessionQuery') return sessionQueryFace
+    if (name === 'sessionController') return sessionControllerFace
     // The real service is read-only (no update()), and the engine publishes
     // nothing for routing — it only needs the face to exist so an accidental
     // dependency shows up as a failure rather than a silent undefined.
@@ -2507,8 +2544,15 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify(pkg.dsh?.client?.external))
   A('T69 the client requires the kit and degrades when it is absent',
     /require\("@deepseek-ai\/dsh-client-ui-primitives"\)/.test(clientSrc)
-      && /catch \(e\) \{ primitives = null; \}/.test(clientSrc),
+      && /catch\s*\((\w+)\)\s*\{\s*primitives\s*=\s*null;/.test(clientSrc),
     'guarded require')
+  // The Host's Button is React.forwardRef — an OBJECT, not a function. The
+  // component check must accept both shapes or the page degrades itself on
+  // the real host (measured in the live console before this fix).
+  A('T69 the component check accepts forwarded components',
+    /typeof value === "function" ? true : true/.test(clientSrc) === false
+      && /typeof value\.render === "function" \|\| typeof value\.\$\$typeof !== "undefined"/.test(clientSrc),
+    'forwardRef accepted')
   A('T69 the page renders the host Switch and SegmentedControl',
     /h\(kit\.Switch, \{/.test(clientSrc)
       && /h\(kit\.SegmentedControl, \{/.test(clientSrc),
@@ -2720,6 +2764,165 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T73 it is still on the metered model, so quota keeps burning visibly',
     f1.selection.provider === 'celestia', JSON.stringify(f1.selection))
   engineD.dispose()
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
+
+// ---- T74..T80: restart recovery -------------------------------------------
+//
+// A Host restart drops the wake queue and the event subscription; the
+// conversations it interrupted stay interrupted forever because nothing
+// reads their stored logs. Measured on the real host: `agents.list()` held
+// 4 live sessions while dozens of interrupted ones sat unloaded. The
+// recovery walk reads the persisted corpus (budgeted), adopts orphaned
+// demotion episodes, materializes candidates through the session
+// controller's resume face, paced at wakeBatch, and lets the ordinary
+// passes govern them from there.
+{
+  CFG.conversationModeWakeBatch = 5
+  const aMap5 = new Map()
+  const resumed = []
+  const ctxE = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap5.get(id), list: () => [...aMap5.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxE, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxE.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineE = installConversationMode(ctxE, ctxE.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+
+  // Corpus: four persisted sessions —
+  //   rec-a: interrupted AND orphaned demotion  -> wake + adopt
+  //   rec-b: done, orphaned demotion            -> adopt, restore later, no nudge
+  //   rec-c: aborted                            -> skip
+  //   rec-d: subagent-owned interrupted         -> skip
+  //   plus one LIVE stuck session               -> recovery leaves it to the passes
+  const logA = [...turnLog('interrupted'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const logB = [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const logC = turnLog('aborted')
+  const logD = turnLog('interrupted')
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('rec-a', logA),
+      persistedRecord('rec-b', logB),
+      persistedRecord('rec-c', logC),
+      persistedRecord('rec-d', logD, { parentSessionId: 'parent-1' }),
+      persistedRecord('rec-live', turnLog('interrupted'), { live: true }),
+    ],
+    readSession: async (id) => {
+      const map = { 'rec-a': logA, 'rec-b': logB, 'rec-c': logC, 'rec-d': logD, 'rec-live': turnLog('interrupted') }
+      return { session: { id }, inheritedEventCount: 0, events: map[id] ?? [] }
+    },
+  }
+  // A real resume restores the session WITH its persisted log and lands on
+  // the route the conversation was last left on (the demoted-to route when an
+  // episode is open) — the fake must do the same or the engine's judgment of
+  // the resumed session diverges from reality.
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      resumed.push(sessionId)
+      const map = { 'rec-a': logA, 'rec-b': logB, 'rec-c': logC, 'rec-d': logD, 'rec-live': turnLog('interrupted') }
+      const log = map[sessionId] ?? []
+      const marker = log.find(e => e.type === 'plugin:conversation-mode/demoted')
+      const route = marker
+        ? { provider: marker.data.demotedTo.provider, model: marker.data.demotedTo.model }
+        : { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+      const agent = {
+        session: fakeSession(sessionId),
+        selection: { ...route },
+        selected: [], followed: [],
+        model: {
+          current: () => ({ ...agent.selection }),
+          select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) },
+        },
+        followup(message) { agent.followed.push(message) },
+      }
+      agent.session.__events.push(...log.map(e => JSON.parse(JSON.stringify(e))))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMap5.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  // The plan is healthy: recovery resumes the interrupted ones.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+
+  // Drive the 15s tick: recovery scans a batch per tick.
+  await advance(16000)
+  await settle()
+
+  A('T74 recovery materialized the interrupted persisted conversations',
+    resumed.includes('rec-a') && !resumed.includes('rec-c') && !resumed.includes('rec-d'),
+    JSON.stringify(resumed))
+  A('T74 recovery skipped the aborted and the subagent-owned',
+    !resumed.includes('rec-c') && !resumed.includes('rec-d'),
+    JSON.stringify(resumed))
+  A('T74 recovery left live sessions to the ordinary passes',
+    !resumed.includes('rec-live'),
+    JSON.stringify(resumed))
+  const recSnap = engineE.inspect().recovery
+  A('T74 the recovery progress is observable',
+    recSnap.scanned === 5 && recSnap.matched === 2 && recSnap.done === true,
+    JSON.stringify(recSnap))
+  A('T74 the resumed conversation got its policy nudge',
+    (aMap5.get('rec-a')?.followed?.length ?? 0) >= 1,
+    JSON.stringify(aMap5.get('rec-a')?.followed?.map(m => m.content?.[0]?.text)))
+
+  // The orphaned demotion of rec-b is adopted: the snapshot shows it pending,
+  // and the restore batch returns it to the original without a resume burst.
+  const bSnap = engineE.inspect().restore
+  const rowB = bSnap.rows.find(r => r.sessionId === 'rec-b')
+  A('T75 the orphaned episode of a DONE conversation is adopted, not dropped',
+    rowB !== undefined && rowB.original?.model === 'glm-5.4',
+    JSON.stringify(bSnap.rows))
+  A('T75 the adopted episode is pending restore, not pending resume',
+    rowB?.waiting === false, JSON.stringify(rowB))
+  const bBatch = await engineE.restoreNow()
+  // BOTH orphaned episodes restore: rec-b (done, on the metered model) and
+  // rec-a (the recovery nudge woke it, and the batch then put it back on the
+  // user's original model — the durable contract for a healthy plan).
+  A('T75 the batch restores the orphaned episodes to their originals',
+    bBatch.restored === 2 && bBatch.pending === 0
+      && aMap5.get('rec-b').selection.model === 'glm-5.4'
+      && aMap5.get('rec-a').selection.model === 'glm-5.3-flash',
+    JSON.stringify({ batch: bBatch, b: aMap5.get('rec-b').selection, a: aMap5.get('rec-a').selection }))
+
+  // Policy off: recovery must not materialize anything.
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('rec-off', turnLog('interrupted'))],
+    readSession: async () => ({ session: { id: 'rec-off' }, inheritedEventCount: 0, events: turnLog('interrupted') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => { resumed.push(sessionId); return { agent: null } },
+  }
+  CFG.conversationModeEnabled = false
+  const resumedBefore = resumed.length
+  await engineE.inspect() // no-op, keeps the shape honest
+  await advance(16000)
+  A('T76 recovery materializes nothing while the policy is off',
+    resumed.length === resumedBefore,
+    JSON.stringify({ before: resumedBefore, after: resumed.length }))
+  CFG.conversationModeEnabled = true
+
+  // No corpus face: recovery is unavailable, not crashed.
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  await advance(16000)
+  A('T77 a Host without the corpus face degrades recovery to done',
+    engineE.inspect().recovery.done === true,
+    JSON.stringify(engineE.inspect().recovery))
+
+  engineE.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
   planWindows = {}
   CFG.conversationModeWakeBatch = 1
 }
