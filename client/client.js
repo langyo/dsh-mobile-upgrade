@@ -3654,17 +3654,6 @@ function mfxTr(hans, hant, en) {
 				if (cmSwap(from, at)) cmCommit();
 				else cmRenderRows();
 			});
-			// Esc and a tap outside close the panel; both listeners are added on
-			// open and removed on close, so a closed panel leaves nothing behind.
-			function cmOnKey(e) {
-				if (e.key === "Escape") cmClosePanel();
-			}
-			function cmOnOutside(e) {
-				if (!cmOpen) return;
-				var target = e.target;
-				if (target && typeof target.closest === "function" && target.closest("#mfx-cm-card")) return;
-				cmClosePanel();
-			}
 			// Re-read the lane and repaint. Called on open AND whenever the
 			// namespace flags land, because describe() is asynchronous: reading
 			// once on open raced it, rendered the empty state over a configured
@@ -3733,14 +3722,9 @@ function mfxTr(hans, hant, en) {
 			function cmDispose() {
 				cmClosePanel();
 				cmUnbindPointer();
-				document.removeEventListener("keydown", cmOnKey, true);
-				document.removeEventListener("pointerdown", cmOnOutside, true);
 				if (cmTimer !== null) {
 					clearInterval(cmTimer);
 					cmTimer = null;
-				}
-				for (var i = overlayEls.length - 1; i >= 0; i--) {
-					if (overlayEls[i] === cmCard) overlayEls.splice(i, 1);
 				}
 				if (cmCard.parentNode) cmCard.parentNode.removeChild(cmCard);
 				if (cmStyle.parentNode) cmStyle.parentNode.removeChild(cmStyle);
@@ -3749,28 +3733,18 @@ function mfxTr(hans, hant, en) {
 			// The face a manual check (or a future smoke test) needs: the panel
 			// is otherwise only reachable through the settings row.
 			try {
+				// The editor is a settings section now: the host mounts it and
+				// there is no "open a floating panel" action to expose, so the
+				// old open() would report a state the user cannot see. `attached`
+				// says whether a section is currently mounted instead.
 				window.__mfxConversationMode = {
-					open: cmOpenPanel,
+					open: function () { return cmOpen; },
 					close: cmClosePanel,
 					dispose: cmDispose,
 					lane: function () { return cmLane.slice(); }
 				};
 			} catch (e) {}
 
-			function CmIcon() {
-				return React.createElement(
-					"svg",
-					{ width: "16", height: "16", viewBox: "0 0 24 24", fill: "none",
-					  stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round",
-					  strokeLinejoin: "round", "aria-hidden": "true" },
-					React.createElement("path", { d: "M9 6h11" }),
-					React.createElement("path", { d: "M9 12h11" }),
-					React.createElement("path", { d: "M9 18h11" }),
-					React.createElement("path", { d: "M5 4v16" }),
-					React.createElement("path", { d: "M3 6l2-2 2 2" }),
-					React.createElement("path", { d: "M3 18l2 2 2-2" })
-				);
-			}
 			// Section body. The editor's DOM is built once at apply() time and
 			// MOVED here on mount, so all of its drag/pointer/keyboard wiring
 			// keeps working while the host provides the page frame.

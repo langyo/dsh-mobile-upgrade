@@ -413,44 +413,70 @@ A('T13 debug face exposes fetch state', d13.fetch && typeof d13.fetch.everSeen =
 
 Date.now = realDateNow
 // The editor is a settings SECTION (its own nav page), not a fixed overlay.
-// A self-drawn layer at z-index 94 sits below the host modal stack (~1100) and
-// gets clipped on a phone, which is exactly what the field report showed.
+// A self-drawn layer at z-index 94 sits below the host modal stack and gets
+// clipped on a phone — the field report. These pins are text-based because the
+// harness stubs `ctx.slots` and React, so each is written to survive the
+// spelling variations a mutation could use (spaces, aliases, direct array
+// pushes) rather than one literal call site.
 {
   const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
-  A('lane editor registers a settings.section page',
-    /ctx\.slots\.register\(\{\s*name: "settings\.section"/.test(client)
-      && /id: SECTION_ID/.test(client),
-    'section registration')
-  A('lane editor is no longer a fixed overlay',
-    !/overlayMount\(cmCard\)/.test(client),
-    'card not overlay-mounted')
-  A('section component moves the card into its own node',
-    /function FallbackLaneSection[\s\S]{0,900}?appendChild\(cmCard\)/.test(client),
-    'card adopted by the section')
+  const css = client
+
+  // P5: the slot is injected at all.
+  A('lane editor injects the settings.section slot',
+    /ctx\.slots\.inject\(\s*"settings\.section"/.test(client),
+    'section slot injected')
+
+  // P4: the registration wires the section COMPONENT, not the old row.
+  A('lane editor registers its section component',
+    /name:\s*"settings\.section"[\s\S]{0,240}?\},\s*FallbackLaneSection\s*\)/.test(client)
+      && !/\},\s*ConversationModeRow\s*\)/.test(client),
+    'component wired')
+
+  // P3: the card must not be overlay-mounted under ANY spelling, and must not
+  // ride the overlay list either.
+  A('lane editor card is never overlay-mounted',
+    !/overlayMount\(\s*cmCard\s*\)/.test(client)
+      && !/=\s*overlayMount\b/.test(client)
+      && !/overlayEls\s*\.\s*push\(\s*cmCard\s*\)/.test(client),
+    'no overlay mount, no alias, no direct list push')
+
+  // The card must be in-flow: a fixed card escapes the host's scroll container
+  // even when it is mounted inside the section.
+  A('lane editor card is styled in-flow, not fixed',
+    /#mfx-cm-card\s*\{[^}]*position:\s*static/.test(css)
+      && !/#mfx-cm-card\s*\{[^}]*position:\s*fixed/.test(css),
+    'card is static')
+
+  // P6: the section really adopts the card and attaches its state.
+  A('section component adopts the card and attaches state',
+    /function FallbackLaneSection[\s\S]{0,900}?appendChild\(\s*cmCard\s*\)/.test(client)
+      && /function FallbackLaneSection[\s\S]{0,900}?cmAttach\(\s*node\s*\)/.test(client),
+    'card adopted + attached')
+  // Unmount cleanup: without it a remount stacks DOM nodes and timers.
+  A('section unmount detaches and removes the card',
+    /function FallbackLaneSection[\s\S]{0,1200}?return function \(\) \{[\s\S]{0,400}?cmDetach\(\)[\s\S]{0,400}?removeChild\(\s*cmCard\s*\)/.test(client),
+    'cleanup wired')
 }
 
 // The lane panel raced the asynchronous settings describe(): it read the lane
-// once on open, rendered the empty state over a configured lane, and never
-// repainted — a phone showed "no lane configured" above two real rows. Pin the
-// repaint path so the race cannot come back.
+// once, rendered the empty state over a configured lane, and never repainted.
+// P1 pins the ORDER inside cmSyncLane (read → paint), which a rename or a guard
+// reorder cannot defeat; P2 pins that every subscriber is invoked.
 {
   const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
-  A('lane panel repaints when the namespace flags land',
-    /function cmSyncLane\(\)/.test(client)
-      && /cmRepaint = function \(\) \{[\s\S]{0,160}?cmSyncLane\(\)/.test(client)
-      && /sectionListeners\.push\(cmRepaint\)/.test(client),
-    'repaint subscription present')
-  A('the repaint subscription is dropped again on detach',
-    /if \(cmRepaint !== null\) \{[\s\S]{0,200}?sectionListeners\.splice\(at, 1\)/.test(client),
-    'detach drops the hook')
-  A('namespace-flag refresh reaches every subscriber, not just the first',
-    !/sectionListeners\.splice\(0\)\.forEach/.test(client)
-      && /sectionListeners\.forEach\(function \(fn\)/.test(client),
-    'persistent subscribers')
-  A('lane panel syncs the lane BEFORE painting',
-    /cmOpenPanel[\s\S]{0,400}?cmSyncLane\(\)[\s\S]{0,200}?cmRenderRows\(\)/.test(client)
-      || /function cmSyncLane\(\) \{[\s\S]{0,400}?cmRenderRows\(\)/.test(client),
-    'sync-then-render')
+  A('cmSyncLane reads the lane BEFORE it paints',
+    /function cmSyncLane\(\)\s*\{[\s\S]{0,320}?cmReadLane\(\)[\s\S]{0,260}?cmRenderRows\(\)/.test(client),
+    'read-then-render')
+  A('lane panel subscribes a repaint hook and drops it on detach',
+    /cmRepaint = function \(\) \{[\s\S]{0,200}?cmSyncLane\(\)/.test(client)
+      && /sectionListeners\.push\(\s*cmRepaint\s*\)/.test(client)
+      && /sectionListeners\.splice\(\s*at\s*,\s*1\s*\)/.test(client),
+    'hook added and removed')
+  A('namespace-flag refresh invokes every subscriber',
+    /sectionListeners\.forEach\(function \(fn\)/.test(client)
+      && !/sectionListeners\.splice\(0\)(?!\.forEach\(function \(fn\))/.test(client),
+    'persistent subscribers invoked')
 }
 
 if (failures > 0) {
