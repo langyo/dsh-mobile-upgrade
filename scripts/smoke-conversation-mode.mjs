@@ -664,7 +664,37 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
 //     that let the defect through, so it is pinned against the real schema.
 {
   const { createRequire } = await import('node:module')
-  const dshRequire = createRequire('/mnt/work/dsh/package.json')
+  // The live dsh tree is not present on a bare checkout (CI/publish), so these
+  // stages skip rather than crash the gate.
+  const dshRoot = process.env.DSH_INSTALL_ROOT ?? '/mnt/work/dsh'
+  let dshRequire = null
+  try {
+    dshRequire = createRequire(dshRoot + '/package.json')
+    dshRequire.resolve('@deepseek-ai/schemastery')
+  } catch (error) {
+    // Only ABSENCE is a skip. A tree that exists but is broken must fail
+    // loudly: silently passing would hide a real install problem.
+    if (error?.code !== 'MODULE_NOT_FOUND' && error?.code !== 'ERR_MODULE_NOT_FOUND') throw error
+    dshRequire = null
+  }
+  // The host half must hand the engine UNWRAPPED values. Reading `config`
+  // raw is exactly the regression that made the policy inert, and the module
+  // cannot be imported here (it needs the dsh dependency tree), so assert the
+  // wiring at the source level: the engine is installed with an unwrapping
+  // closure, not with the raw config object.
+  {
+    const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+    A('T11 the host half installs the engine with an unwrapping closure',
+      /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+        && /installConversationMode\(ctx, logger, modeConfig,/.test(hostSource)
+        && !/installConversationMode\(ctx, logger, \(\) => config/.test(hostSource)
+        // The durable writer is a package export, not a Session method.
+        && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
+      'wiring checked')
+  }
+  if (dshRequire === null) {
+    A('T11 host tree unavailable here — volatile-ref stage skipped', true)
+  } else {
   const schemasteryMod = await import(dshRequire.resolve('@deepseek-ai/schemastery'))
   const z = schemasteryMod.default ?? schemasteryMod
   // Same nesting the plugin config uses: plain fields beside a volatile one.
@@ -682,30 +712,15 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
     ? value.get() : value)
   A('T11 unwrapping yields the plain value the engine needs',
     unwrap(resolved.vol) === 'v', 'unwrapped=' + JSON.stringify(unwrap(resolved.vol)))
-  // The host half must hand the engine UNWRAPPED values. Reading `config`
-  // raw is exactly the regression that made the policy inert, and the module
-  // cannot be imported here (it needs the dsh dependency tree), so assert the
-  // wiring at the source level: the engine is installed with an unwrapping
-  // closure, not with the raw config object.
-  {
-    const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
-    A('T11 the host half installs the engine with an unwrapping closure',
-      /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
-        && /installConversationMode\(ctx, logger, modeConfig,/.test(hostSource)
-        && !/installConversationMode\(ctx, logger, \(\) => config/.test(hostSource)
-        // The durable writer is a package export, not a Session method.
-        && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
-      'wiring checked')
-  }
   // BEHAVIOURAL: hand the engine a config built out of RAW VOLATILE REFS —
   // exactly what the host supplies — and prove it still parses a lane. A
   // host-half refactor that dropped the unwrap would leave the source-shape
   // assertion above green while the policy went inert in production; this
   // stage fails instead.
   {
-    const { createRequire: cr } = await import('node:module')
-    const req2 = cr('/mnt/work/dsh/package.json')
-    const sm = await import(req2.resolve('@deepseek-ai/schemastery'))
+    // The outer guard already proved this resolves; reuse the handle.
+    {
+    const sm = await import(dshRequire.resolve('@deepseek-ai/schemastery'))
     const zz = sm.default ?? sm
     const realSchema = zz.object({
       conversationModeEnabled: zz.boolean().default(true).volatile(),
@@ -728,7 +743,9 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
       refEngine.inspect().mode === 'fallback')
     refEngine.dispose?.()
   }
-  A('T11 an unwrapped lane string survives parseLane',
+}
+
+A('T11 an unwrapped lane string survives parseLane',
     (() => {
       const probe = installConversationMode(ctx, ctx.logger(), () => ({
         conversationModeEnabled: unwrap(resolved.plain) === 'p',
@@ -737,6 +754,7 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
       }))
       return probe.inspect().lane.length === 2
     })())
+  }
 }
 
 // 12. RESTART DURABILITY: after a host restart the in-memory map is empty,
