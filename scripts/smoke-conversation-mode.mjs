@@ -1871,6 +1871,46 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'generation guard present')
 }
 
+// 53. The CEILING release must not claim the plan came back. T15 checked the
+//     wording in pause mode with no demotion, so `restoreOriginal` returned
+//     falsy and the claim was never reachable. This drives the real case:
+//     demote, exhaust the lane, then advance to the wait ceiling.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100 })
+  const ceil2 = privateAgent('ceil-53', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const ceilMap = new Map([['ceil-53', ceil2]])
+  const ceilCtx = {
+    get: (n) => (n === 'agents' ? { get: id => ceilMap.get(id), list: () => [...ceilMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(ceilCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ceilCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const ceilEngine = installConversationMode(ceilCtx, ceilCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Demote, then exhaust the lane.
+  await ceilEngine.handleFailure('ceil-53', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  await ceilEngine.handleFailure('ceil-53', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T53a precondition: demoted and parked',
+    ceil2.selection.provider === 'celestia'
+      && ceilEngine.inspect().waiting.some(w => w.sessionId === 'ceil-53'),
+    JSON.stringify({ route: ceil2.selection, waiting: ceilEngine.inspect().waiting.map(w => w.sessionId) }))
+  // Advance past the 12h ceiling with the plan still drained.
+  await advance(12 * 60 * 60 * 1000 + 400_000)
+  await settle()
+  const msgs = ceil2.followed.map(m => m.content?.[0]?.text ?? '')
+  A('T53 the ceiling release does NOT claim the plan came back',
+    !msgs.some(t => /plan is back/i.test(t)), JSON.stringify(msgs))
+  ceilEngine.dispose()
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
