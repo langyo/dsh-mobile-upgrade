@@ -4255,6 +4255,55 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
+
+// T102: max-tokens is a TRUNCATED turn — the work was cut off mid-output,
+// the same unfinished class as interrupted/error. A session whose last turn
+// ended max-tokens 30 minutes before boot is revived; one older than the
+// window is not. (The host also emits `blocked` — its OWN gate refusing to
+// run an archived/round-limited session — which stays 'done': reviving
+// would only fight the gate.)
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapM = new Map()
+  const mkM = (id, lastOffsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - lastOffsetMs, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - lastOffsetMs + 5000, data: { turn: 1, reason: { kind: 'max-tokens' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapM.set(id, a)
+    return a
+  }
+  const recent = mkM('mt-102', 30 * 60000)
+  const stale = mkM('mt-old-102', 30 * 3600000)
+  const ctxM = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapM.get(id), list: () => [...aMapM.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxM, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxM.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineM2 = installConversationMode(ctxM, ctxM.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineM2.wakeAllAbnormal()
+  A('T102 a max-tokens-truncated turn inside the window is revived',
+    (recent.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: recent.followed?.length ?? 0 }))
+  A('T102 a max-tokens turn beyond the window stays alone',
+    (stale.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: stale.followed?.length ?? 0 }))
+  engineM2.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
