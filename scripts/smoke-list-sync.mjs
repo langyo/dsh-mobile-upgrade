@@ -539,13 +539,13 @@ function sectionListenersDrained(client) {
       && /if \(cmLocalOnly \|\| raw === null\)/.test(client)
       && /function cmPersistLocal\(text\) \{[\s\S]{0,120}?cmLocalOnly = true;/.test(client),
     'mirror wins while a write is refused')
-  A('every page field writes through the Host config-form face',
+  A('every page field writes through one commit path, reading the config-form snapshot',
     /function cmForm\(\)/.test(client)
       && /ctx\.get\("configForms"\)/.test(client)
       && /function cmCommitField\(key, value\)/.test(client)
       && /cmCommitField\("conversationModeEnabled"/.test(client)
       && /cmCommitField\("conversationModeStrategy"/.test(client),
-    'configForms write path')
+    'one write path, configForms read-only')
   A('the policy shows all three behaviours on this page',
     /id = "mfx-cm-enabled"/.test(client)
       && /var cmMode = cmPicker\(/.test(client)
