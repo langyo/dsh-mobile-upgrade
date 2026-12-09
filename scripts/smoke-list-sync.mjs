@@ -445,8 +445,10 @@ function sectionListenersDrained(client) {
     /const turnState = lastTurnState\(session\)/.test(engine)
       && /const orphanedOpenTurn = turnState === 'running' && !agentRunning\(agent\)/.test(engine)
       && /const isStuck = turnState === 'stuck' \|\| orphanedOpenTurn/.test(engine)
-      && /if \(!isStuck\) \{ summary\.skipped \+= 1; continue \}/.test(engine),
-    'running excluded, orphaned open turn included')
+      && /if \(!isStuck\) \{/.test(engine)
+      && /recovery\.bootRevived\.has\(id\)/.test(engine)
+      && /activeBeforeRestart\(eventsOf\(session\)\)/.test(engine),
+    'running excluded, orphaned open turn + boot-active revival included')
   A('the resume branch honours the configured pace',
     /let resumesLeft = Math\.max\(1, current\.wakeBatch\)/.test(engine)
       && /if \(resumesLeft <= 0\)/.test(engine)

@@ -3631,6 +3631,63 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
+
+// T92: THE USER'S CRITERION (2026-12-10) — every conversation that was
+// active before the restart is in scope, not only ones whose last turn
+// errored. A session whose last turn COMPLETED CLEANLY 30 minutes before
+// the process started is revived and nudged once; one idle for two days is
+// left alone; and the revival is one-shot (no re-nudge on later ticks).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapV = new Map()
+  const mkV = (id, lastOffsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    // Real persisted events carry `time` at the TOP level (the host's
+    // SessionEvent shape: { type, seq, time, data }).
+    const completed = [
+      { type: 'turn/start', seq: 0, time: NOW - lastOffsetMs - 1000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - lastOffsetMs, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of completed) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapV.set(id, a)
+    return a
+  }
+  mkV('recent-92', 30 * 60000)
+  mkV('old-92', 2 * 24 * 60 * 60000)
+  const ctxV = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapV.get(id), list: () => [...aMapV.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineV = installConversationMode(ctxV, ctxV.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const recent = aMapV.get('recent-92')
+  const old = aMapV.get('old-92')
+  await engineV.wakeAllAbnormal()
+  A('T92 a session active 30min before boot is revived and nudged once',
+    (recent.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: recent.followed?.length ?? 0, text: recent.followed?.[0]?.content?.[0]?.text }))
+  A('T92 a session idle for two days before boot is left alone',
+    (old.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: old.followed?.length ?? 0 }))
+  // The second pass must NOT re-nudge (one-shot).
+  await engineV.wakeAllAbnormal()
+  A('T92 the revival is one-shot (no re-nudge)',
+    (recent.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: recent.followed?.length ?? 0 }))
+  engineV.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
