@@ -485,6 +485,17 @@ function sectionListenersDrained(client) {
     'persistent subscribers invoked')
   // `changed` drives whether the status line is cleared; a literal `false`
   // makes the hook permanently inert while the repaint text still matches.
+  // Hygiene: no paint may precede the read inside cmSyncLane. Painting first
+  // commits an intermediate frame of the stale lane (the empty state over real
+  // rows); it is invisible only because a second paint follows the read.
+  A('cmSyncLane does not paint before it reads',
+    (function () {
+      const m = /function cmSyncLane\(\)\s*\{([\s\S]*?)\n\t{3}\}/.exec(client)
+      if (m === null) return false
+      const at = m[1].indexOf('cmReadLane()')
+      return at >= 0 && m[1].slice(0, at).indexOf('cmRenderRows()') < 0
+    })(),
+    'no paint before the read')
   A('cmSyncLane derives changed by comparing the entries',
     /var changed = next\.length !== cmLane\.length/.test(client)
       && /next\[i\] !== cmLane\[i\]/.test(client),
