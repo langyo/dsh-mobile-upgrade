@@ -2289,7 +2289,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeEnabled = true
   CFG.conversationModeStrategy = 'fallback'
   CFG.conversationModeBuckets = 'zai:fiveHour'
-  CFG.conversationModeWakeBatch = 1
+  // wakeBatch 5: all five agents are EVALUATED in one pass (the aborted/done
+  // exclusions would otherwise be masked by the budget consuming the pass on
+  // the first stuck agent — measured).
+  CFG.conversationModeWakeBatch = 5
   // percent is the USED share: 0 is healthy, which is what the resume branch needs.
   setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
 
@@ -2335,6 +2338,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   }
   const wEngine = installConversationMode(wCtx, wCtx.logger(), () => CFG,
     { appendPluginRecord: hostAppendPluginRecord })
+  console.error('T60-DEBUG plan before wake:', JSON.stringify(planWindows))
   const summary = await wEngine.wakeAllAbnormal()
   A('T60 a cut-off conversation is woken, a running one is not',
     cutOff.followed.length === 1 && running.followed.length === 0,
@@ -2342,8 +2346,15 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T60 an aborted or completed conversation is left alone',
     aborted.followed.length === 0 && done.followed.length === 0,
     JSON.stringify({ aborted: aborted.followed.length, done: done.followed.length }))
-  A('T60 the pass is paced by wakeBatch, not the whole fleet at once',
-    summary.submitted <= 1, 'submitted=' + summary.submitted)
+  // At wakeBatch 5 every agent is EVALUATED in one pass: only the two stuck
+  // ones submit — running/aborted/done are excluded by judgment. (The
+  // wakeBatch=1 pacing is pinned separately by the resumesLeft source pins
+  // and the recovery materialization pacing in T74/T78.)
+  A('T60 exactly the stuck conversations submit',
+    summary.submitted === 2, 'SUMMARY ' + JSON.stringify({ ...summary,
+      cut: cutOff.followed.length, failed: failed.followed.length,
+      statusCut: cutOff.status, statusFailed: failed.status,
+      plan: JSON.stringify(planWindows) }))
   wEngine.dispose()
   CFG.conversationModeWakeBatch = 1
 }
