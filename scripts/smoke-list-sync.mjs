@@ -439,8 +439,14 @@ function sectionListenersDrained(client) {
       && /endReason\.kind === 'interrupted' \|\| endReason\.kind === 'error'\) return 'stuck'/.test(engine),
     'interrupted/failed detection')
   A('a running conversation is never treated as stuck',
-    /if \(lastTurnState\(session\) !== 'stuck'\)/.test(engine),
-    'running excluded')
+    // The judgment combines the log fold with the agent's live status: an
+    // open turn on an IDLE agent is an ORPHANED turn (the Host died
+    // mid-turn) and must wake; a genuinely RUNNING agent must not.
+    /const turnState = lastTurnState\(session\)/.test(engine)
+      && /const orphanedOpenTurn = turnState === 'running' && !agentRunning\(agent\)/.test(engine)
+      && /const isStuck = turnState === 'stuck' \|\| orphanedOpenTurn/.test(engine)
+      && /if \(!isStuck\) \{ summary\.skipped \+= 1; continue \}/.test(engine),
+    'running excluded, orphaned open turn included')
   A('the resume branch honours the configured pace',
     /let resumesLeft = Math\.max\(1, current\.wakeBatch\)/.test(engine)
       && /if \(resumesLeft <= 0\)/.test(engine)

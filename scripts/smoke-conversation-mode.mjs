@@ -2311,7 +2311,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     { type: 'turn/start', data: { turn: 1 } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA' } } } },
   ])
+  // GENUINELY streaming: the agent's live status is what distinguishes an
+  // actively-streaming turn from an orphaned one — the log shape is identical
+  // for both (turn/start, no end), so the fixture must carry the status.
   const running = mk('run-60', [{ type: 'turn/start', data: { turn: 1 } }])
+  running.status = 'running'
   const done = mk('done-60', [
     { type: 'turn/start', data: { turn: 1 } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
@@ -2969,12 +2973,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       agent.session.__events.push(...JSON.parse(JSON.stringify(logs[sessionId] ?? [])))
       agent.status = 'idle'
       agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
-      // A real followup OPENS a turn: the conversation goes running, so later
-      // passes correctly leave it alone instead of re-nudging it forever.
+      // A real followup OPENS a turn AND the agent goes RUNNING: later passes
+      // correctly leave it alone instead of re-nudging it forever.
       const realFollowup = agent.followup
       agent.followup = (message) => {
         realFollowup(message)
         agent.session.__events.push({ type: 'turn/start', data: { turn: agent.session.__events.length } })
+        agent.status = 'running'
       }
       aMap6.set(sessionId, agent)
       return { agent }
@@ -3456,6 +3461,112 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   agentsById.delete('seed-1')
   agentsById.delete('seed-2')
   planWindows = {}
+}
+
+
+// T87: an OPEN turn on an IDLE agent is an ORPHANED turn — the Host process
+// died mid-turn and the conversation has been dead since. The real restarted
+// host measured dozens of sessions in exactly this shape (open turn, idle
+// agent) while the wake pass reported zero candidates, because the log shape
+// of "orphaned" and "actively streaming" is identical (turn/start, no end)
+// and the discriminator is the agent's live status.
+{
+  const orphan = privateAgent('orph-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  agentsById.set('orph-1', orphan)
+  orphan.status = 'idle'
+  orphan.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  // Log ends INSIDE an open turn: turn/start with no turn/end.
+  orphan.session.__events.push({ type: 'turn/start', data: { turn: 1 } })
+  const streaming = privateAgent('orph-2', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  agentsById.set('orph-2', streaming)
+  streaming.status = 'running'
+  streaming.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  streaming.session.__events.push({ type: 'turn/start', data: { turn: 1 } })
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  // Drive the wake pass once via the shared engine's test hook.
+  const summary = await engine.wakeAllAbnormal()
+  A('T87 an orphaned open turn (idle agent) is considered stuck',
+    summary.considered >= 1, JSON.stringify(summary))
+  A('T87 the orphaned conversation is nudged to continue',
+    (orphan.followed?.length ?? 0) === 1,
+    JSON.stringify(orphan.followed?.map(m => m.content?.[0]?.text)))
+  A('T87 a genuinely streaming agent is never nudged',
+    (streaming.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: streaming.followed?.length ?? 0, status: streaming.status }))
+  agentsById.delete('orph-1')
+  agentsById.delete('orph-2')
+  planWindows = {}
+}
+
+
+// T89: NO corpus cap — the interrupted conversation may be an OLD creation
+// (listSessions orders by CREATED date; the real host's walk at cap 300
+// queued ZERO candidates while 34 interrupted sessions sat in the corpus,
+// several of them days-old creations). A candidate at the very END of a
+// large corpus must still be revived.
+{
+  CFG.conversationModeWakeBatch = 3
+  const many = []
+  const logs2 = {}
+  for (let i = 0; i < 25; i += 1) {
+    const id = 'tail-' + i
+    logs2[id] = [{ type: 'turn/start', data: { turn: 1 } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }]
+    many.push(persistedRecord(id, logs2[id]))
+  }
+  // The candidate is the LAST record of a 26-record corpus.
+  const tailId = 'tail-interrupted'
+  logs2[tailId] = turnLog('interrupted')
+  many.push(persistedRecord(tailId, logs2[tailId]))
+  sessionQueryFace = {
+    listSessions: async () => many.slice(),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logs2[id] ?? [] }),
+  }
+  const aMapP = new Map()
+  let tailResumed = 0
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      tailResumed += 1
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.session.__events.push(...JSON.parse(JSON.stringify(logs2[sessionId] ?? [])))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapP.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxP = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP.get(id), list: () => [...aMapP.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineP = installConversationMode(ctxP, ctxP.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive until done (26 candidates, wakeBatch 3 → ~9 ticks; headroom 20).
+  for (let tick = 0; tick < 20 && engineP.inspect().recovery.done !== true; tick += 1) {
+    await advance(16000)
+    await drainAll()
+  }
+  const snapP = engineP.inspect().recovery
+  A('T89 the walk covers the whole corpus without a cap',
+    snapP.done === true && snapP.scanned === 26,
+    JSON.stringify(snapP))
+  A('T89 the tail candidate is revived (only it qualifies — the rest are done)',
+    tailResumed === 1 && aMapP.has(tailId),
+    JSON.stringify({ tailResumed }))
+  engineP.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
