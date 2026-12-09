@@ -416,4 +416,20 @@ if (failures > 0) {
   console.error('smoke-list-sync: ' + failures + ' failure(s)')
   process.exit(1)
 }
+// The lane panel raced the asynchronous settings describe(): it read the lane
+// once on open, rendered the empty state over a configured lane, and never
+// repainted — a phone showed "no lane configured" above two real rows. Pin the
+// repaint path so the race cannot come back.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('lane panel repaints when the namespace flags land',
+    /function cmSyncLane\(\)/.test(client)
+      && /sectionListeners\.push\(function \(\) \{\s*if \(!cmOpen \|\| cmDisposed\) return;\s*if \(cmSyncLane\(\)\) cmNotice/.test(client),
+    'repaint subscription present')
+  A('lane panel syncs the lane BEFORE painting',
+    /cmOpenPanel[\s\S]{0,400}?cmSyncLane\(\)[\s\S]{0,200}?cmRenderRows\(\)/.test(client)
+      || /function cmSyncLane\(\) \{[\s\S]{0,400}?cmRenderRows\(\)/.test(client),
+    'sync-then-render')
+}
+
 console.log('smoke-list-sync: ok (' + logs.length + ' plugin log lines)')

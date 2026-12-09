@@ -3666,15 +3666,30 @@ function mfxTr(hans, hant, en) {
 				if (target && typeof target.closest === "function" && target.closest("#mfx-cm-card")) return;
 				cmClosePanel();
 			}
+			// Re-read the lane and repaint. Called on open AND whenever the
+			// namespace flags land, because describe() is asynchronous: reading
+			// once on open raced it, rendered the empty state over a configured
+			// lane, and never repainted (a phone opened the panel and saw "no
+			// lane configured" above two real rows).
+			function cmSyncLane() {
+				var next = cmReadLane();
+				var changed = next.length !== cmLane.length;
+				if (!changed) {
+					for (var i = 0; i < next.length; i++) {
+						if (next[i] !== cmLane[i]) { changed = true; break; }
+					}
+				}
+				cmLane = next;
+				cmRenderRows();
+				return changed;
+			}
 			function cmOpenPanel() {
 				if (cmOpen || cmDisposed) return;
 				cmOpen = true;
-				// Re-read before showing: the lane may have been edited in the
-				// native Settings form since this page booted.
-				try { loadNamespaceFlags(); } catch (e) {}
-				cmLane = cmReadLane();
 				cmNotice("");
-				cmRenderRows();
+				cmSyncLane();
+				// The flags may not have arrived yet; repaint when they do.
+				try { loadNamespaceFlags(); } catch (e) {}
 				cmCard.setAttribute("data-open", "1");
 				cmCard.setAttribute("aria-hidden", "false");
 				cmSetStateVisible(false);
@@ -3682,6 +3697,12 @@ function mfxTr(hans, hant, en) {
 				if (cmTimer === null) cmTimer = setInterval(cmRefreshState, CM_STATE_MS);
 				document.addEventListener("keydown", cmOnKey, true);
 				document.addEventListener("pointerdown", cmOnOutside, true);
+				// A describe() reply that arrives while the panel is open must
+				// repaint it; otherwise the empty state sticks.
+				sectionListeners.push(function () {
+					if (!cmOpen || cmDisposed) return;
+					if (cmSyncLane()) cmNotice("");
+				});
 			}
 			function cmClosePanel() {
 				if (!cmOpen) return;
