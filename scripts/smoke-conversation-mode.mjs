@@ -718,18 +718,11 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   // assertion above green while the policy went inert in production; this
   // stage fails instead.
   {
+    // The outer guard already proved this resolves, so re-probing here would
+    // be dead code that reads like coverage. Reuse the handle it resolved.
     const { createRequire: cr } = await import('node:module')
-    let req2 = null
-    try {
-      req2 = cr((process.env.DSH_INSTALL_ROOT ?? '/mnt/work/dsh') + '/package.json')
-      req2.resolve('@deepseek-ai/schemastery')
-    } catch (error) {
-      if (error?.code !== 'MODULE_NOT_FOUND' && error?.code !== 'ERR_MODULE_NOT_FOUND') throw error
-      req2 = null
-    }
-    if (req2 === null) {
-      A('T11 second stage skipped — host tree unavailable', true)
-    } else {
+    const req2 = cr((process.env.DSH_INSTALL_ROOT ?? '/mnt/work/dsh') + '/package.json')
+    {
     const sm = await import(req2.resolve('@deepseek-ai/schemastery'))
     const zz = sm.default ?? sm
     const realSchema = zz.object({
