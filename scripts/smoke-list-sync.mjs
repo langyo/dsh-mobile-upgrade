@@ -412,10 +412,6 @@ const d13 = dbg()
 A('T13 debug face exposes fetch state', d13.fetch && typeof d13.fetch.everSeen === 'boolean')
 
 Date.now = realDateNow
-if (failures > 0) {
-  console.error('smoke-list-sync: ' + failures + ' failure(s)')
-  process.exit(1)
-}
 // The editor is a settings SECTION (its own nav page), not a fixed overlay.
 // A self-drawn layer at z-index 94 sits below the host modal stack (~1100) and
 // gets clipped on a phone, which is exactly what the field report showed.
@@ -441,12 +437,24 @@ if (failures > 0) {
   const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
   A('lane panel repaints when the namespace flags land',
     /function cmSyncLane\(\)/.test(client)
-      && /sectionListeners\.push\(function \(\) \{\s*if \(!cmOpen \|\| cmDisposed\) return;\s*if \(cmSyncLane\(\)\) cmNotice/.test(client),
+      && /cmRepaint = function \(\) \{[\s\S]{0,160}?cmSyncLane\(\)/.test(client)
+      && /sectionListeners\.push\(cmRepaint\)/.test(client),
     'repaint subscription present')
+  A('the repaint subscription is dropped again on detach',
+    /if \(cmRepaint !== null\) \{[\s\S]{0,200}?sectionListeners\.splice\(at, 1\)/.test(client),
+    'detach drops the hook')
+  A('namespace-flag refresh reaches every subscriber, not just the first',
+    !/sectionListeners\.splice\(0\)\.forEach/.test(client)
+      && /sectionListeners\.forEach\(function \(fn\)/.test(client),
+    'persistent subscribers')
   A('lane panel syncs the lane BEFORE painting',
     /cmOpenPanel[\s\S]{0,400}?cmSyncLane\(\)[\s\S]{0,200}?cmRenderRows\(\)/.test(client)
       || /function cmSyncLane\(\) \{[\s\S]{0,400}?cmRenderRows\(\)/.test(client),
     'sync-then-render')
 }
 
+if (failures > 0) {
+  console.error('smoke-list-sync: ' + failures + ' failure(s)')
+  process.exit(1)
+}
 console.log('smoke-list-sync: ok (' + logs.length + ' plugin log lines)')

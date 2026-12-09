@@ -242,7 +242,9 @@ function mfxTr(hans, hant, en) {
 					var value = entry.value !== undefined ? entry.value : entry;
 					if (value && typeof value === "object") {
 						namespaceFlags = value;
-						sectionListeners.splice(0).forEach(function (fn) {
+						// Persistent subscribers: these are repaint hooks that
+						// must survive every refresh, not one-shot callbacks.
+						sectionListeners.forEach(function (fn) {
 							try { fn(); } catch (e) {}
 						});
 					}
@@ -3504,9 +3506,13 @@ function mfxTr(hans, hant, en) {
 				// box; the literals are the pre-theme-host fallback. z-index 94
 				// sits above the connection card (93) and below the update
 				// banner (200).
-				"#mfx-cm-card { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 94;",
-				"  width: min(430px, calc(100vw - 28px)); max-height: min(76vh, 580px); box-sizing: border-box;",
-				"  display: none; flex-direction: column; padding: 14px; border-radius: 14px;",
+				// In-flow, NOT fixed: the card is the body of a settings SECTION,
+				// so it must sit inside the host's own scroll container. A fixed
+				// layer escapes that container and gets clipped on a phone — the
+				// field report this page exists to fix.
+				"#mfx-cm-card { position: static; z-index: auto;",
+				"  width: 100%; max-height: none; box-sizing: border-box;",
+				"  display: flex; flex-direction: column; padding: 14px; border-radius: 14px;",
 				"  border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4));",
 				"  background: var(--dsw-specific-menu, rgba(24,24,28,.97));",
 				"  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(14px));",
@@ -3514,7 +3520,6 @@ function mfxTr(hans, hant, en) {
 				"  color: var(--dsw-alias-label-primary, #eee);",
 				"  font-family: inherit; font-size: 13px; line-height: 20px;",
 				"  box-shadow: var(--dsw-elevation-panel, 0 8px 28px rgba(0,0,0,.4)); }",
-				"#mfx-cm-card[data-open=\"1\"] { display: flex; }",
 				"#mfx-cm-card .mfx-cm-head { flex: none; display: flex; align-items: center; gap: 8px; }",
 				"#mfx-cm-card .mfx-cm-title { flex: 1; min-width: 0; font-weight: 600; font-size: 14px; }",
 				"#mfx-cm-card .mfx-cm-x { flex: none; width: 26px; height: 26px; display: inline-flex;",
@@ -3578,12 +3583,6 @@ function mfxTr(hans, hant, en) {
 			cmTitleEl.id = "mfx-cm-title";
 			cmTitleEl.className = "mfx-cm-title";
 			cmTitleEl.textContent = cmT("降级路线", "降級路線", "Fallback lane");
-			var cmClose = document.createElement("button");
-			cmClose.type = "button";
-			cmClose.id = "mfx-cm-close";
-			cmClose.className = "mfx-cm-x";
-			cmClose.setAttribute("aria-label", cmT("关闭", "關閉", "Close"));
-			cmClose.textContent = "✕";
 			cmHead.appendChild(cmTitleEl);
 			var cmHint = document.createElement("div");
 			cmHint.id = "mfx-cm-hint";
@@ -3688,10 +3687,10 @@ function mfxTr(hans, hant, en) {
 			// live state, `cmDetach` releases it. The fixed-layer open/close
 			// pair is kept as thin aliases for the teardown path and any older
 			// caller.
-			var cmHostNode = null;
+			// The repaint hook, kept so detach can drop it again.
+			var cmRepaint = null;
 			function cmAttach(host) {
 				if (cmDisposed) return;
-				cmHostNode = host || null;
 				if (cmOpen) return;
 				cmOpen = true;
 				cmNotice("");
@@ -3703,15 +3702,23 @@ function mfxTr(hans, hant, en) {
 				if (cmTimer === null) cmTimer = setInterval(cmRefreshState, CM_STATE_MS);
 				// A describe() reply that arrives while the section is shown
 				// must repaint it; otherwise the empty state sticks.
-				sectionListeners.push(function () {
-					if (!cmOpen || cmDisposed) return;
-					if (cmSyncLane()) cmNotice("");
-				});
+				if (cmRepaint === null) {
+					cmRepaint = function () {
+						if (!cmOpen || cmDisposed) return;
+						if (cmSyncLane()) cmNotice("");
+					};
+					sectionListeners.push(cmRepaint);
+				}
 			}
 			function cmDetach() {
 				if (!cmOpen) return;
 				cmOpen = false;
 				cmEndDrag();
+				if (cmRepaint !== null) {
+					var at = sectionListeners.indexOf(cmRepaint);
+					if (at >= 0) sectionListeners.splice(at, 1);
+					cmRepaint = null;
+				}
 				if (cmTimer !== null) {
 					clearInterval(cmTimer);
 					cmTimer = null;
@@ -3789,27 +3796,7 @@ function mfxTr(hans, hant, en) {
 					style: { display: "flex", flexDirection: "column", minHeight: "0", flex: "1 1 auto" }
 				});
 			}
-			function ConversationModeRow() {
-				var label = cmT("降级路线", "降級路線", "Fallback lane");
-				return React.createElement(
-					"button",
-					{
-						type: "button",
-						title: label,
-						"aria-label": label,
-						"aria-haspopup": "dialog",
-						style: {
-							display: "flex", alignItems: "center", gap: "8px", width: "100%",
-							margin: "2px 0", padding: "9px 12px", borderRadius: "8px",
-							border: "1px solid rgba(128,128,128,.35)", background: "transparent",
-							color: "inherit", cursor: "pointer", fontSize: "13px"
-						},
-						onClick: function () { cmOpenPanel(); }
-					},
-					React.createElement(CmIcon),
-					label
-				);
-			}
+
 			// The editor is a settings SECTION, not a row that opens a self-drawn
 			// overlay. The host owns the modal, the scroll container and the back
 			// affordance, so it cannot be clipped or covered by the host's own
