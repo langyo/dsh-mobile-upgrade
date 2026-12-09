@@ -3206,6 +3206,85 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionQueryFace = undefined
 }
 
+
+// T83: the mid-sweep policy flip — the materialize loop's own enabled gate.
+// The discovery phase awaits listSessions; flipping the policy OFF while that
+// read is in flight must stop the sweep before a single resume crosses the
+// wire. Without this pin the second gate (added as defence-in-depth for
+// exactly this window) is dead to every test.
+{
+  CFG.conversationModeWakeBatch = 5
+  let releaseList = null
+  let listCalled = 0
+  const deferredList = () => new Promise(resolve => { releaseList = resolve })
+  const wireResume = []
+  sessionQueryFace = {
+    listSessions: async () => {
+      listCalled += 1
+      if (listCalled === 1) {
+        // First call: hold the sweep in its discovery phase.
+        await deferredList()
+        return [persistedRecord('mid-1', turnLog('interrupted'))]
+      }
+      return []
+    },
+    readSession: async () => ({ session: { id: 'mid-1' }, inheritedEventCount: 0, events: turnLog('interrupted') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => { wireResume.push(sessionId); return { agent: null } },
+  }
+  const aMapA = new Map()
+  const ctxL = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapA.get(id), list: () => [...aMapA.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxL, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxL.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineL = installConversationMode(ctxL, ctxL.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  await advance(16000) // schedules the sweep
+  // Pump until the sweep is suspended in its discovery read (the fake's
+  // deferred promise is held). A plain advance does not pump enough microtask
+  // turns for the async chain to reach its await point.
+  for (let i = 0; i < 40 && typeof releaseList !== "function"; i += 1) {
+    await new Promise(r2 => realSetImmediate(r2))
+  }
+  A('T83 precondition: the sweep is parked on its discovery read',
+    typeof releaseList === "function" && listCalled === 1,
+    JSON.stringify({ parked: typeof releaseList === "function", listCalled }))
+  // The sweep is suspended in its discovery read. Flip the policy off
+  // MID-SWEEP, then let the read land.
+  CFG.conversationModeEnabled = false
+  releaseList([])
+  const drainAll = async () => { for (let i = 0; i < 40; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
+  await drainAll()
+  A('T83 a mid-sweep policy flip stops recovery before any resume',
+    wireResume.length === 0,
+    JSON.stringify({ resumes: wireResume }))
+  // Re-enable: the next tick re-reads the corpus and resumes normally.
+  CFG.conversationModeEnabled = true
+  releaseList = null
+  await drainAll()
+  await advance(16000)
+  await drainAll()
+  A('T83 recovery resumes normally after re-enable',
+    wireResume.length === 1 && wireResume[0] === 'mid-1',
+    JSON.stringify(wireResume))
+  engineL.dispose()
+  CFG.conversationModeEnabled = true
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
