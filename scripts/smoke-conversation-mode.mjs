@@ -3355,6 +3355,66 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
+
+// T85: a malformed corpus record (no header, or an id-less header) is
+// skipped without crashing and without starving its valid siblings — the
+// sweep walks whatever the corpus face returns, so one broken row must not
+// cost the walk its real candidates.
+{
+  const goodLog = turnLog('interrupted')
+  sessionQueryFace = {
+    listSessions: async () => [
+      { header: undefined, live: false, persisted: true },
+      { header: { origin: 'main' }, live: false, persisted: true },
+      { header: { id: '', origin: 'main' }, live: false, persisted: true },
+      persistedRecord('good-1', goodLog),
+    ],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: goodLog }),
+  }
+  const aMapB = new Map()
+  let goodResumed = 0
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      goodResumed += 1
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapB.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxN = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapB.get(id), list: () => [...aMapB.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxN, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxN.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineN = installConversationMode(ctxN, ctxN.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T85 the valid sibling of malformed rows is still recovered',
+    goodResumed === 1 && aMapB.has('good-1'),
+    JSON.stringify({ resumed: goodResumed, scanned: engineN.inspect().recovery.scanned }))
+  // Malformed rows are skipped BEFORE the scanned set (only valid ids enter
+  // it), so the count is 1 — and the walk still finishes.
+  A('T85 malformed rows are skipped and the walk still completes',
+    engineN.inspect().recovery.scanned === 1 && engineN.inspect().recovery.done === true,
+    JSON.stringify(engineN.inspect().recovery))
+  engineN.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
