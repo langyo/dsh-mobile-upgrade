@@ -3898,6 +3898,105 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+
+// T97: THE WAKEBATCH STARVATION PIN — a reviewer probe proved the old code
+// marked every pre-boot-active session `bootRevived` BEFORE the budget check,
+// so at the shipped wakeBatch=1 only the FIRST was ever revived and the rest
+// were starved forever. All three must revive across passes.
+{
+  CFG.conversationModeWakeBatch = 1
+  const aMapY = new Map()
+  const mkY = (id) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapY.set(id, a)
+    return a
+  }
+  const y1 = mkY('starve-1')
+  const y2 = mkY('starve-2')
+  const y3 = mkY('starve-3')
+  const ctxY = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapY.get(id), list: () => [...aMapY.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxY, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxY.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineY = installConversationMode(ctxY, ctxY.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineY.wakeAllAbnormal()
+  await engineY.wakeAllAbnormal()
+  await engineY.wakeAllAbnormal()
+  A('T97 all three pre-boot-active conversations revive despite wakeBatch=1',
+    (y1.followed?.length ?? 0) === 1 && (y2.followed?.length ?? 0) === 1 && (y3.followed?.length ?? 0) === 1,
+    JSON.stringify({ y1: y1.followed?.length ?? 0, y2: y2.followed?.length ?? 0, y3: y3.followed?.length ?? 0 }))
+  engineY.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
+// T98: the recovery walk's read-failure diagnostics — a corpus record whose
+// read throws increments readFailures and records lastReadError.
+{
+  const badId = 'readfail-98'
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('ok-98', turnLog('done')), persistedRecord(badId, turnLog('done'))],
+    readSession: async (id) => {
+      if (id === badId) throw new Error('SESSION_QUERY_PERSISTENCE_FAILED: disk on fire')
+      return { session: { id }, inheritedEventCount: 0, events: turnLog('done') }
+    },
+  }
+  const aMapF = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapF.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  const ctxF = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapF.get(id), list: () => [...aMapF.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineF = installConversationMode(ctxF, ctxF.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  const snapF = engineF.inspect().recovery
+  A('T98 a corpus read failure is counted and carries the error',
+    snapF.readFailures === 1 && /PERSISTENCE_FAILED/.test(snapF.lastReadError ?? ''),
+    JSON.stringify(snapF))
+  A('T98 the walk continues past the failed record',
+    snapF.done === true && snapF.scanned === 2,
+    JSON.stringify(snapF))
+  engineF.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
