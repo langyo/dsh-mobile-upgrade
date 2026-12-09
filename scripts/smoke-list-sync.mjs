@@ -449,6 +449,12 @@ function sectionListenersDrained(client) {
       && /recovery\.bootRevived\.has\(id\)/.test(engine)
       && /activeBeforeRestart\(eventsOf\(session\)\)/.test(engine),
     'running excluded, orphaned open turn + boot-active revival included')
+  A('the tick revival drive is bounded by the revive window, never the walk',
+    /const inRevivalPeriod = current\.reviveWindowMin > 0/.test(engine)
+      && /Date\.now\(\) - bootAt <= current\.reviveWindowMin \* 60000/.test(engine)
+      && /if \(inRevivalPeriod\) \{/.test(engine)
+      && !/if \(!recovery\.done \|\| inRevivalPeriod\)/.test(engine),
+    'window-bounded, not walk-gated')
   A('the resume branch honours the configured pace',
     /let resumesLeft = Math\.max\(1, current\.wakeBatch\)/.test(engine)
       && /if \(resumesLeft <= 0\)/.test(engine)

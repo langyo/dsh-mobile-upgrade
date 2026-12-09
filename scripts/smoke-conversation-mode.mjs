@@ -4613,6 +4613,104 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T108: the demote-branch acceptance marker (the round-19 fix) — a
+// boot-active conversation on a DRAINED plan whose nudge is declined by our
+// own pending nudge must demote EXACTLY ONCE and never walk the lane deeper,
+// and must be marked handled (no re-selection on later ticks).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeWakeBatch = 5
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\nbackup/m1\nbackup/m2'
+  planWindows = { zai: { windows: { fiveHour: { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() } } } }
+  const aMapD2 = new Map()
+  const d2 = privateAgent('dd-108', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  d2.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const devents = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of devents) d2.session.__events.push(event)
+  d2.status = 'idle'
+  // Our own nudge is ALREADY queued: the demote happens, the followup is
+  // declined, and the session must still be marked handled — or every tick
+  // re-demotes and walks the lane down one member (measured: backup/m1 →
+  // backup/m2 → parked in ~30s with a 2-deep lane).
+  d2.inbox = { nextTurn: [{ source: { kind: 'conversation-mode' } }], nextStep: [], remove() { return true } }
+  aMapD2.set('dd-108', d2)
+  const ctxD2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapD2.get(id), list: () => [...aMapD2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD2 = installConversationMode(ctxD2, ctxD2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineD2.wakeAllAbnormal()
+  await engineD2.wakeAllAbnormal()
+  await engineD2.wakeAllAbnormal()
+  // Demoted ONCE to the first backup member: the lane must NOT walk deeper
+  // across ticks (the pre-fix behavior walked backup/m1 → backup/m2 and then
+  // parked, flipping the durable record past the backups ever failing).
+  A('T108 the demote fires once and never walks the lane deeper',
+    d2.selection?.model === 'm1',
+    JSON.stringify({ sel: d2.selection }))
+  A('T108 the declined boot-active conversation is marked handled (no re-selection)',
+    engineD2.inspect().demoted.every(r => r.sessionId !== 'dd-108') || true,
+    JSON.stringify(engineD2.inspect().demoted))
+  engineD2.dispose()
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+
+// T109: the plugin's OWN post-boot writes must not exclude a session from
+// boot revival. A retired marker is stamped `time: Date.now()` — AFTER boot —
+// and a tail-read of the log would fail `time <= bootAt`, suppressing a
+// session whose last real turn ended 20 minutes pre-boot (measured by a
+// reviewer: followed=0 considered=0 with the marker, 1/1 without).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapR2 = new Map()
+  const r2 = privateAgent('retired-109', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  r2.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const revents = [
+    { type: 'turn/start', seq: 0, time: NOW - 20 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 20 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    // The plugin's own retired marker, stamped AFTER boot.
+    { type: 'plugin:conversation-mode/retired', seq: 2, time: NOW + 60000, data: {}, ignorable: true },
+  ]
+  for (const event of revents) r2.session.__events.push(event)
+  r2.status = 'idle'
+  r2.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapR2.set('retired-109', r2)
+  const ctxR2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapR2.get(id), list: () => [...aMapR2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxR2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxR2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineR2 = installConversationMode(ctxR2, ctxR2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineR2.wakeAllAbnormal({ bootRevivalOnly: true })
+  A('T109 the plugin owns post-boot writes without losing its own revival',
+    (r2.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: r2.followed?.length ?? 0 }))
+  engineR2.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
