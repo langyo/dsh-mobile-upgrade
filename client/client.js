@@ -3515,29 +3515,22 @@ function mfxTr(hans, hant, en) {
 			var cmCatalog = null;
 			var cmCatalogBusy = false;
 			function cmFillPick() {
-				while (cmPick.firstChild) cmPick.removeChild(cmPick.firstChild);
-				var head = document.createElement("option");
-				head.value = "";
-				head.textContent = cmT("从列表选择模型…", "從清單選擇模型…", "Pick a model…");
-				cmPick.appendChild(head);
 				if (cmCatalog === null) return;
-				var offered = 0;
+				var items = [];
 				for (var g = 0; g < cmCatalog.length; g++) {
 					var group = cmCatalog[g];
 					if (group.models.length === 0) continue;
-					var og = document.createElement("optgroup");
-					og.label = group.name || group.id;
 					for (var m = 0; m < group.models.length; m++) {
 						var model = group.models[m];
-						var opt = document.createElement("option");
-						opt.value = group.id + "/" + model.id;
-						opt.textContent = model.name || model.id;
-						og.appendChild(opt);
+						items.push({
+							value: group.id + "/" + model.id,
+							label: model.name || model.id,
+							group: group.name || group.id,
+						});
 					}
-					cmPick.appendChild(og);
-					offered += og.childElementCount;
 				}
-				if (offered > 0) cmPick.setAttribute("data-ready", "1");
+				cmPick.setItems(items);
+				cmPick.root.setAttribute("data-ready", items.length > 0 ? "1" : "0");
 			}
 			function cmLoadCatalog() {
 				if (cmCatalogBusy || cmCatalog !== null) return;
@@ -3730,7 +3723,40 @@ function mfxTr(hans, hant, en) {
 								// Policy rows above the lane: the same title/description/control
 				// shape the Host's General section uses, so the switch and the
 				// mode read as settings rather than as part of the list.
-				"#mfx-cm-policy { flex: none; }",
+								// Self-drawn picker: the field is the same 40px rounded control
+				// the Host uses, and the popup is a plain surface with hairline
+				// separators instead of the un-themeable OS list.
+				"#mfx-cm-card .mfx-cm-picker { position: relative; display: inline-flex; min-width: 0; }",
+				"#mfx-cm-card .mfx-cm-field { display: flex; align-items: center; gap: 8px;",
+				"  box-sizing: border-box; height: 40px; padding: 0 12px 0 14px; width: 100%;",
+				"  border-radius: 10px; border: 0.5px solid var(--dsw-alias-border-l2);",
+				"  background: var(--dsw-alias-bg-layer-2, transparent);",
+				"  color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 14px;",
+				"  cursor: pointer; text-align: left; }",
+				"#mfx-cm-card .mfx-cm-field[data-empty=\"1\"] { color: var(--dsw-alias-label-secondary); }",
+				"#mfx-cm-card .mfx-cm-fieldtext { flex: 1; min-width: 0; white-space: nowrap;",
+				"  overflow: hidden; text-overflow: ellipsis; }",
+				"#mfx-cm-card .mfx-cm-caret { flex: none; opacity: .55; font-size: 11px; line-height: 1; }",
+				"#mfx-cm-card .mfx-cm-listbox { position: absolute; left: 0; right: 0; top: calc(100% + 6px);",
+				"  z-index: 40; max-height: 264px; overflow-y: auto; overscroll-behavior: contain;",
+				"  padding: 6px; border-radius: 12px;",
+				"  border: 0.5px solid var(--dsw-alias-border-l2);",
+				"  background: var(--dsw-alias-bg-layer-2, rgba(30,30,34,.98));",
+				"  box-shadow: var(--dsw-elevation-prominent, 0 10px 30px rgba(0,0,0,.28)); }",
+				"#mfx-cm-card .mfx-cm-group { padding: 8px 8px 4px; font-size: 11px; line-height: 16px;",
+				"  letter-spacing: .02em; color: var(--dsw-alias-label-tertiary); }",
+				"#mfx-cm-card .mfx-cm-option { display: block; width: 100%; box-sizing: border-box;",
+				"  padding: 8px; border: none; border-radius: 8px; background: transparent;",
+				"  color: inherit; font-family: inherit; font-size: 14px; line-height: 20px;",
+				"  text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden;",
+				"  text-overflow: ellipsis; }",
+				"#mfx-cm-card .mfx-cm-option:hover { background: var(--dsw-alias-interactive-bg-hover); }",
+				"#mfx-cm-card #mfx-cm-pick { flex: 0 1 auto; max-width: 44%; min-width: 0; }",
+				// Hidden until the catalog actually offers routes: an empty field
+				// reads as broken, and the media query below would otherwise give
+				// it a whole row on a phone.
+				"#mfx-cm-card #mfx-cm-pick:not([data-ready=\"1\"]) { display: none; }",
+"#mfx-cm-policy { flex: none; }",
 				"#mfx-cm-policy .mfx-cm-prow { display: flex; align-items: center; gap: 16px;",
 				"  padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
 				"#mfx-cm-policy .mfx-cm-pmain { flex: 1; min-width: 0; }",
@@ -3773,6 +3799,12 @@ function mfxTr(hans, hant, en) {
 				"#mfx-cm-card[data-lane-idle=\"1\"] #mfx-cm-list,",
 				"#mfx-cm-card[data-lane-idle=\"1\"] #mfx-cm-addwrap { opacity: .45; }",
 "#mfx-cm-addwrap { flex: none; padding: 16px 0 0; }",
+				"#mfx-cm-wakewrap { flex: none; display: flex; align-items: center; gap: 12px;",
+				"  flex-wrap: wrap; padding: 16px 0 0; }",
+				"#mfx-cm-wakewrap #mfx-cm-wake { height: 36px; padding: 0 16px; font-size: 14px; }",
+				"#mfx-cm-wakewrap #mfx-cm-wake[data-busy=\"1\"] { opacity: .6; }",
+				"#mfx-cm-wakeout { flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 18px;",
+				"  color: var(--dsw-alias-label-secondary); }",
 				"#mfx-cm-addwrap .mfx-cm-addlabel { font-size: 12px; line-height: 18px; margin: 0 0 6px;",
 				"  color: var(--dsw-alias-label-secondary); }",
 				"#mfx-cm-addrow { display: flex; align-items: center; gap: 8px; }",
@@ -3833,6 +3865,119 @@ function mfxTr(hans, hant, en) {
 			// plugin config form means a reader who finds the lane list has no
 			// way to see that the whole policy can be turned off or made to
 			// pause instead of falling back.
+			// ---- a self-drawn picker -----------------------------------------
+			//
+			// A native <select> opens an OS list that cannot be themed, which is
+			// what made this page look foreign next to the Host's own controls.
+			// This is the same shape the Host uses: a field-styled button, and a
+			// popup anchored under it with role=listbox semantics.
+			function cmPicker(spec) {
+				var root = document.createElement("div");
+				root.className = "mfx-cm-picker";
+				var field = document.createElement("button");
+				field.type = "button";
+				field.className = "mfx-cm-field";
+				field.setAttribute("aria-haspopup", "listbox");
+				field.setAttribute("aria-expanded", "false");
+				if (spec.label) field.setAttribute("aria-label", spec.label);
+				var text = document.createElement("span");
+				text.className = "mfx-cm-fieldtext";
+				var caret = document.createElement("span");
+				caret.className = "mfx-cm-caret";
+				caret.setAttribute("aria-hidden", "true");
+				caret.textContent = "\u25BE";
+				field.appendChild(text);
+				field.appendChild(caret);
+				var list = document.createElement("div");
+				list.className = "mfx-cm-listbox";
+				list.setAttribute("role", "listbox");
+				list.hidden = true;
+				root.appendChild(field);
+				root.appendChild(list);
+
+				var items = [];
+				var value = null;
+				var open = false;
+
+				function paint() {
+					var shown = null;
+					for (var i = 0; i < items.length; i++) {
+						if (items[i].value === value) shown = items[i];
+					}
+					text.textContent = shown === null ? (spec.placeholder || "") : shown.label;
+					field.setAttribute("data-empty", shown === null ? "1" : "0");
+				}
+				function close() {
+					if (!open) return;
+					open = false;
+					list.hidden = true;
+					field.setAttribute("aria-expanded", "false");
+					document.removeEventListener("pointerdown", onOut, true);
+					document.removeEventListener("keydown", onKey, true);
+				}
+				function onOut(e) {
+					if (root.contains(e.target)) return;
+					close();
+				}
+				function onKey(e) {
+					if (e.key === "Escape") { close(); field.focus(); }
+				}
+				function choose(v) {
+					value = v;
+					paint();
+					close();
+					if (spec.onPick) spec.onPick(v);
+				}
+				function openList() {
+					if (open || items.length === 0) return;
+					open = true;
+					list.hidden = false;
+					field.setAttribute("aria-expanded", "true");
+					document.addEventListener("pointerdown", onOut, true);
+					document.addEventListener("keydown", onKey, true);
+				}
+				field.addEventListener("click", function (e) {
+					e.preventDefault();
+					if (open) close();
+					else openList();
+				});
+
+				return {
+					root: root,
+					setItems: function (next) {
+						items = next.slice();
+						while (list.firstChild) list.removeChild(list.firstChild);
+						var group = null;
+						for (var i = 0; i < items.length; i++) {
+							var item = items[i];
+							if (item.group !== undefined && item.group !== group) {
+								group = item.group;
+								var head = document.createElement("div");
+								head.className = "mfx-cm-group";
+								head.textContent = String(group);
+								list.appendChild(head);
+							}
+							var row = document.createElement("button");
+							row.type = "button";
+							row.className = "mfx-cm-option";
+							row.setAttribute("role", "option");
+							row.setAttribute("data-value", item.value);
+							row.textContent = item.label;
+							row.addEventListener("click", (function (v) {
+								return function () { choose(v); };
+							})(item.value));
+							list.appendChild(row);
+						}
+						if (items.length === 0) close();
+						paint();
+					},
+					setValue: function (v) { value = v; paint(); },
+					value: function () { return value; },
+					close: close,
+					destroy: function () { close(); }
+				};
+			}
+
 			var cmPolicy = document.createElement("div");
 			cmPolicy.id = "mfx-cm-policy";
 
@@ -3863,17 +4008,18 @@ function mfxTr(hans, hant, en) {
 			cmEnabled.setAttribute("role", "switch");
 			cmEnabled.setAttribute("aria-label", cmT("套餐耗尽时接管对话", "方案耗盡時接管對話", "Take over when a plan runs out"));
 
-			var cmMode = document.createElement("select");
-			cmMode.id = "mfx-cm-mode";
-			[
-				["fallback", cmT("降级到备份模型", "降級到備份模型", "Fall back to backup")],
-				["pause", cmT("暂停，等待套餐恢复", "暫停，等待方案恢復", "Pause until the plan returns")],
-			].forEach(function (pair) {
-				var opt = document.createElement("option");
-				opt.value = pair[0];
-				opt.textContent = pair[1];
-				cmMode.appendChild(opt);
+			var cmMode = cmPicker({
+				label: cmT("处理方式", "處理方式", "What happens"),
+				placeholder: cmT("选择…", "選擇…", "Choose…"),
+				onPick: function (v) {
+					cmCommitField("conversationModeStrategy", v);
+					cmApplyPolicyState();
+				},
 			});
+			cmMode.setItems([
+				{ value: "fallback", label: cmT("降级到备份模型", "降級到備份模型", "Fall back to backup") },
+				{ value: "pause", label: cmT("暂停，等待套餐恢复", "暫停，等待方案恢復", "Pause until the plan returns") },
+			]);
 
 			cmPolicy.appendChild(cmPolicyRow(
 				cmT("套餐耗尽时接管对话", "方案耗盡時接管對話", "Take over when a plan runs out"),
@@ -3882,14 +4028,10 @@ function mfxTr(hans, hant, en) {
 			cmPolicy.appendChild(cmPolicyRow(
 				cmT("处理方式", "處理方式", "What happens"),
 				cmT("降级沿下面路线下滑；暂停则等待套餐恢复。", "降級沿下面路線下滑；暫停則等待方案恢復。", "Fall back down the lane, or wait for the plan."),
-				cmMode, "wide"));
+				cmMode.root, "wide"));
 
 			cmEnabled.addEventListener("change", function () {
 				cmCommitField("conversationModeEnabled", cmEnabled.checked === true);
-				cmApplyPolicyState();
-			});
-			cmMode.addEventListener("change", function () {
-				cmCommitField("conversationModeStrategy", cmMode.value);
 				cmApplyPolicyState();
 			});
 
@@ -3898,7 +4040,7 @@ function mfxTr(hans, hant, en) {
 				var on = cmField("conversationModeEnabled", true) === true;
 				var mode = cmField("conversationModeStrategy", "fallback");
 				cmEnabled.checked = on;
-				cmMode.value = mode === "pause" ? "pause" : "fallback";
+				cmMode.setValue(mode === "pause" ? "pause" : "fallback");
 				cmPolicy.setAttribute("data-off", on ? "0" : "1");
 				// A pause-mode policy never reads the lane, so the list is shown
 				// dimmed rather than hidden: its order still matters the moment
@@ -3918,10 +4060,17 @@ function mfxTr(hans, hant, en) {
 			// typo silently becomes a lane entry that can never be selected.
 			// The free-text input stays as a fallback for a route the catalog
 			// does not advertise (a provider that is temporarily unreachable).
-			var cmPick = document.createElement("select");
-			cmPick.id = "mfx-cm-pick";
-			cmPick.className = "mfx-cm-pick";
-			cmPick.setAttribute("aria-label", cmT("选择模型", "選擇模型", "Choose a model"));
+			var cmPick = cmPicker({
+				label: cmT("选择模型", "選擇模型", "Choose a model"),
+				placeholder: cmT("从列表选择模型…", "從清單選擇模型…", "Pick a model…"),
+				onPick: function (v) {
+					if (v === "") return;
+					cmInput.value = v;
+					cmNotice("");
+					cmInput.focus();
+				},
+			});
+			cmPick.root.id = "mfx-cm-pick";
 			var cmInput = document.createElement("input");
 			cmInput.id = "mfx-cm-input";
 			cmInput.type = "text";
@@ -3934,7 +4083,7 @@ function mfxTr(hans, hant, en) {
 			cmAdd.className = "mfx-cm-btn mfx-cm-primary";
 			cmAdd.textContent = cmT("添加", "新增", "Add");
 			cmAddWrap.appendChild(cmAddLabel);
-			cmAddRow.appendChild(cmPick);
+			cmAddRow.appendChild(cmPick.root);
 			cmAddRow.appendChild(cmInput);
 			cmAddRow.appendChild(cmAdd);
 			cmAddWrap.appendChild(cmAddRow);
@@ -3951,14 +4100,52 @@ function mfxTr(hans, hant, en) {
 			cmCard.appendChild(cmEmpty);
 			cmCard.appendChild(cmAddWrap);
 			cmCard.appendChild(cmNote);
+			// A stuck conversation whose failure predates this page load is not
+			// something the event-driven path can see, so offer the rule on
+			// demand: whichever mode is configured, applied to every session
+			// whose last turn ended in an error.
+			var cmWakeWrap = document.createElement("div");
+			cmWakeWrap.id = "mfx-cm-wakewrap";
+			var cmWake = document.createElement("button");
+			cmWake.type = "button";
+			cmWake.id = "mfx-cm-wake";
+			cmWake.className = "mfx-cm-btn mfx-cm-primary";
+			cmWake.textContent = cmT("唤醒异常会话", "喚醒異常會話", "Wake stuck sessions");
+			var cmWakeOut = document.createElement("div");
+			cmWakeOut.id = "mfx-cm-wakeout";
+			cmWakeWrap.appendChild(cmWake);
+			cmWakeWrap.appendChild(cmWakeOut);
+			cmWake.addEventListener("click", function () {
+				if (cmWake.getAttribute("data-busy") === "1") return;
+				cmWake.setAttribute("data-busy", "1");
+				cmWakeOut.textContent = cmT("正在处理…", "正在處理…", "Working…");
+				fetch(ROUTE_PREFIX + "/conversation-mode/wake-all", {
+					method: "POST",
+					credentials: "same-origin",
+				}).then(function (res) { return res.ok ? res.json() : null; }).then(function (body) {
+					cmWake.setAttribute("data-busy", "0");
+					if (!body || body.ok !== true) {
+						cmWakeOut.textContent = cmT("处理失败。", "處理失敗。", "That did not work.");
+						return;
+					}
+					var r = body.summary || {};
+					if (r.enabled === false) {
+						cmWakeOut.textContent = cmT("策略已关闭，未处理。", "策略已關閉，未處理。", "The policy is off, so nothing was done.");
+						return;
+					}
+					cmWakeOut.textContent = cmT("已检查 ", "已檢查 ", "Checked ") + (r.considered || 0)
+						+ cmT(" 个异常会话：降级 ", " 個異常會話：降級 ", " stuck sessions: fell back ")
+						+ (r.demoted || 0) + cmT("，等待 ", "，等待 ", ", waited ")
+						+ (r.parked || 0);
+					try { cmSyncLane(); cmRefreshState(); } catch (e) {}
+				}).catch(function () {
+					cmWake.setAttribute("data-busy", "0");
+					cmWakeOut.textContent = cmT("处理失败。", "處理失敗。", "That did not work.");
+				});
+			});
+			cmCard.appendChild(cmWakeWrap);
 			cmCard.appendChild(cmState);
 
-			cmPick.addEventListener("change", function () {
-				if (cmPick.value === "") return;
-				cmInput.value = cmPick.value;
-				cmNotice("");
-				cmInput.focus();
-			});
 			cmAdd.addEventListener("click", cmAddEntry);
 			cmInput.addEventListener("keydown", function (e) {
 				if (e.key === "Enter") {

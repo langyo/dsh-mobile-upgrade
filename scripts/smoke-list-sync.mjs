@@ -418,6 +418,28 @@ function sectionListenersDrained(client) {
   return /sectionListeners\.splice\(0\)/.test(client)
 }
 
+// The page offers a manual pass over already-stuck conversations, because the
+// event-driven path cannot see a failure that happened while it was not
+// watching. It must reuse the configured rule rather than add a third mode.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const host = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const engine = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  A('the page has a wake-stuck-sessions action',
+    /id = "mfx-cm-wake"/.test(client)
+      && /conversation-mode\/wake-all/.test(client),
+    'wake button wired')
+  A('the host exposes the wake-all route',
+    /route === '\/conversation-mode\/wake-all'/.test(host)
+      && /wakeAllAbnormal/.test(host),
+    'route present')
+  A('wake-all reuses handleFailure, so the configured rule decides',
+    /async function wakeAllAbnormal\(\)/.test(engine)
+      && /await handleFailure\(id,/.test(engine)
+      && /reason\?\.kind !== 'error'/.test(engine),
+    'policy reused')
+}
+
 // The update banner must be a singleton. A re-apply used to build another
 // banner with the same id and leave the previous one on screen, so a page that
 // had been edited a few times accumulated a stack of them.
@@ -513,9 +535,14 @@ function sectionListenersDrained(client) {
     'configForms write path')
   A('the policy shows all three behaviours on this page',
     /id = "mfx-cm-enabled"/.test(client)
-      && /id = "mfx-cm-mode"/.test(client)
-      && /\["fallback"/.test(client) && /\["pause"/.test(client),
+      && /var cmMode = cmPicker\(/.test(client)
+      && /value: "fallback"/.test(client) && /value: "pause"/.test(client),
     'switch + mode present')
+  A('the pickers are self-drawn, not native selects',
+    /function cmPicker\(spec\)/.test(client)
+      && /role", "listbox"/.test(client)
+      && !/document\.createElement\("select"\)/.test(client),
+    'no native select remains')
   A('cmSyncLane repaints only when the lane changed',
     /if \(changed \|\| !cmPainted\) \{[\s\S]{0,120}?cmRenderRows\(\)/.test(client),
     'conditional repaint')
