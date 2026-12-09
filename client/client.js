@@ -3420,6 +3420,7 @@ function mfxTr(hans, hant, en) {
 				head.textContent = cmT("从列表选择模型…", "從清單選擇模型…", "Pick a model…");
 				cmPick.appendChild(head);
 				if (cmCatalog === null) return;
+				var offered = 0;
 				for (var g = 0; g < cmCatalog.length; g++) {
 					var group = cmCatalog[g];
 					if (group.models.length === 0) continue;
@@ -3433,7 +3434,9 @@ function mfxTr(hans, hant, en) {
 						og.appendChild(opt);
 					}
 					cmPick.appendChild(og);
+					offered += og.childElementCount;
 				}
+				if (offered > 0) cmPick.setAttribute("data-ready", "1");
 			}
 			function cmLoadCatalog() {
 				if (cmCatalogBusy || cmCatalog !== null) return;
@@ -3582,62 +3585,68 @@ function mfxTr(hans, hant, en) {
 				// so it must sit inside the host's own scroll container. A fixed
 				// layer escapes that container and gets clipped on a phone — the
 				// field report this page exists to fix.
-				"#mfx-cm-card { position: static; z-index: auto;",
-				"  width: 100%; max-height: none; box-sizing: border-box;",
-				"  display: flex; flex-direction: column; padding: 14px; border-radius: 14px;",
-				"  border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4));",
-				"  background: var(--dsw-specific-menu, rgba(24,24,28,.97));",
-				"  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(14px));",
-				"  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(14px));",
-				"  color: var(--dsw-alias-label-primary, #eee);",
-				"  font-family: inherit; font-size: 13px; line-height: 20px;",
-				"  box-shadow: var(--dsw-elevation-panel, 0 8px 28px rgba(0,0,0,.4)); }",
+				// Matches the Host's own settings sections rather than looking
+				// like a panel dropped into a page: no card frame, rows separated
+				// by hairlines, 14px titles and 12px secondary copy (the same
+				// scale DeveloperToolsRow.module.css uses).
+				"#mfx-cm-card { position: static; width: 100%; box-sizing: border-box;",
+				"  display: flex; flex-direction: column; padding: 0; border: none;",
+				"  background: transparent; color: var(--dsw-alias-label-primary);",
+				"  font-family: inherit; font-size: 14px; line-height: 20px; }",
 				"#mfx-cm-card .mfx-cm-head { flex: none; display: flex; align-items: center; gap: 8px; }",
-				"#mfx-cm-card .mfx-cm-title { flex: 1; min-width: 0; font-weight: 600; font-size: 14px; }",
-				"#mfx-cm-card .mfx-cm-hint { flex: none; margin: 6px 0 0; font-size: 12px; line-height: 17px;",
-				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
-				"#mfx-cm-list { flex: 1 1 auto; min-height: 0; margin: 10px 0 0; overflow-y: auto;",
+				"#mfx-cm-card .mfx-cm-title { display: none; }",
+				"#mfx-cm-card .mfx-cm-hint { flex: none; margin: 0 0 4px; font-size: 12px; line-height: 18px;",
+				"  color: var(--dsw-alias-label-secondary); }",
+				"#mfx-cm-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; overflow-y: auto;",
 				"  overscroll-behavior: contain; }",
-				"#mfx-cm-list .mfx-cm-row { display: flex; align-items: center; gap: 8px; padding: 5px 6px;",
-				"  margin: 0 0 4px; border-radius: 8px; border: 1px solid transparent; }",
-				"#mfx-cm-list .mfx-cm-row:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,.06)); }",
-				"#mfx-cm-list .mfx-cm-row[data-cm-drop=\"1\"] { border-color: var(--dsw-alias-button-info-fill, #4f7cd6); }",
+				"#mfx-cm-list .mfx-cm-row { display: flex; align-items: center; gap: 12px;",
+				"  padding: 14px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
+				"#mfx-cm-list .mfx-cm-row[data-cm-drop=\"1\"] { box-shadow: inset 0 2px 0 0 var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6); }",
 				"#mfx-cm-list .mfx-cm-row[data-cm-drag=\"1\"] { opacity: .45; }",
-				"#mfx-cm-card .mfx-cm-handle { flex: none; width: 16px; text-align: center; cursor: grab;",
-				"  color: var(--dsw-alias-label-tertiary, rgba(238,238,238,.55));",
-				"  touch-action: none; -webkit-user-select: none; user-select: none; }",
+				"#mfx-cm-card .mfx-cm-handle { flex: none; width: 12px; text-align: center; cursor: grab;",
+				"  color: var(--dsw-alias-label-tertiary); touch-action: none;",
+				"  -webkit-user-select: none; user-select: none; }",
 				"#mfx-cm-card .mfx-cm-handle:active { cursor: grabbing; }",
-				"#mfx-cm-card .mfx-cm-rank { flex: none; min-width: 14px; text-align: right; font-size: 11px;",
-				"  color: var(--dsw-alias-label-tertiary, rgba(238,238,238,.55)); }",
+				"#mfx-cm-card .mfx-cm-rank { display: none; }",
 				"#mfx-cm-card .mfx-cm-route { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden;",
-				"  text-overflow: ellipsis; font-size: 13px; }",
-				"#mfx-cm-card .mfx-cm-actions { flex: none; display: inline-flex; gap: 2px; }",
-				"#mfx-cm-card .mfx-cm-btn { flex: none; min-width: 26px; height: 26px; padding: 0 6px;",
-				"  border-radius: 7px; border: 1px solid transparent; background: transparent;",
-				"  color: var(--dsw-alias-label-primary, #eee);",
-				"  font-family: inherit; font-size: 13px; line-height: 1; cursor: pointer; }",
-				"#mfx-cm-card .mfx-cm-btn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,.1)); }",
+				"  text-overflow: ellipsis; font-size: 16px; line-height: 24px; }",
+				"#mfx-cm-card .mfx-cm-actions { flex: none; display: inline-flex; gap: 4px; }",
+				"#mfx-cm-card .mfx-cm-btn { flex: none; min-width: 32px; height: 32px; padding: 0 10px;",
+				"  border-radius: 999px; border: none;",
+				"  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12));",
+				"  color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 14px;",
+				"  line-height: 1; cursor: pointer; transition: filter .12s ease; }",
+				"#mfx-cm-card .mfx-cm-btn:hover { filter: brightness(.96); }",
 				"#mfx-cm-card .mfx-cm-btn[disabled] { opacity: .35; cursor: default; }",
-				"#mfx-cm-card .mfx-cm-btn.mfx-cm-primary { border-color: var(--dsw-alias-button-info-fill, #4f7cd6);",
-				"  background: var(--dsw-alias-button-info-fill, #4f7cd6); color: var(--dsw-alias-label-on-color, #fff); }",
-				"#mfx-cm-card .mfx-cm-empty { padding: 10px 6px; font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
-								"#mfx-cm-pick { flex: 0 1 auto; max-width: 42%; min-width: 0; box-sizing: border-box;",
-				"  padding: 7px 9px; border-radius: 8px; font-family: inherit; font-size: 13px;",
-				"  border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4));",
-				"  background: var(--dsw-specific-menu, transparent); color: inherit; }",
-"#mfx-cm-addrow { flex: none; display: flex; align-items: center; gap: 8px; margin: 10px 0 0; }",
-				"#mfx-cm-input { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border-radius: 8px;",
-				"  border: 1px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4)); background: transparent;",
-				"  color: var(--dsw-alias-label-primary, #eee);",
-				"  font-family: inherit; font-size: 13px; line-height: 18px; }",
-				"#mfx-cm-notice { flex: none; display: none; margin: 6px 0 0; font-size: 12px; line-height: 17px;",
-				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
-				"#mfx-cm-notice[data-on=\"1\"] { display: block; }",
-				"#mfx-cm-state { flex: none; display: none; margin: 12px 0 0; padding-top: 10px;",
-				"  border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25));",
-				"  font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary, rgba(238,238,238,.72)); }",
+				"#mfx-cm-card .mfx-cm-btn.mfx-cm-primary { padding: 0 18px; height: 40px;",
+				"  font-weight: 500; border-radius: 999px;",
+				"  background: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6);",
+				"  color: var(--dsw-alias-label-on-color, #fff); }",
+				"#mfx-cm-card .mfx-cm-btn.mfx-cm-primary:hover { filter: brightness(1.06); }",
+				"#mfx-cm-card .mfx-cm-empty { padding: 14px 0; font-size: 12px; line-height: 18px;",
+				"  color: var(--dsw-alias-label-secondary);",
+				"  border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
+				"#mfx-cm-addwrap { flex: none; padding: 16px 0 0; }",
+				"#mfx-cm-addwrap .mfx-cm-addlabel { font-size: 12px; line-height: 18px; margin: 0 0 6px;",
+				"  color: var(--dsw-alias-label-secondary); }",
+				"#mfx-cm-addrow { display: flex; align-items: center; gap: 8px; }",
+				"#mfx-cm-pick, #mfx-cm-input { box-sizing: border-box; height: 40px; padding: 0 14px;",
+				"  border-radius: 10px; font-family: inherit; font-size: 14px; line-height: 20px;",
+				"  border: 0.5px solid var(--dsw-alias-border-l2);",
+				"  background: var(--dsw-alias-bg-layer-2, transparent);",
+				"  color: var(--dsw-alias-label-primary); }",
+				"#mfx-cm-pick { flex: 0 1 auto; max-width: 44%; min-width: 0; display: none; }",
+				"#mfx-cm-pick[data-ready=\"1\"] { display: block; }",
+				"#mfx-cm-input { flex: 1 1 auto; min-width: 0; }",
+				"#mfx-cm-pick:focus-visible, #mfx-cm-input:focus-visible {",
+				"  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6);",
+				"  outline-offset: 1px; }",
+				"#mfx-cm-note, #mfx-cm-state { flex: none; font-size: 12px; line-height: 18px;",
+				"  color: var(--dsw-alias-label-secondary); }",
+				"#mfx-cm-note { display: none; padding: 8px 0 0; }",
+				"#mfx-cm-note[data-on=\"1\"] { display: block; }",
+				"#mfx-cm-state { display: none; padding: 12px 0 0;",
+				"  border-top: 0.5px solid var(--dsw-alias-border-l2); margin-top: 14px; }",
 				"#mfx-cm-state[data-on=\"1\"] { display: block; }",
 				"#mfx-cm-state .mfx-cm-stateline { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
 			].join("\n");
@@ -3671,6 +3680,11 @@ function mfxTr(hans, hant, en) {
 				"还没有配置降级路线：计划用尽时不会有可切换的模型。",
 				"還沒有配置降級路線：方案用盡時不會有可切換的模型。",
 				"No lane configured yet — nothing to step down to when a plan runs out.");
+			var cmAddWrap = document.createElement("div");
+			cmAddWrap.id = "mfx-cm-addwrap";
+			var cmAddLabel = document.createElement("div");
+			cmAddLabel.className = "mfx-cm-addlabel";
+			cmAddLabel.textContent = cmT("添加降级路线", "新增降級路線", "Add a fallback route");
 			var cmAddRow = document.createElement("div");
 			cmAddRow.id = "mfx-cm-addrow";
 			// The route is picked from the Host's own model catalog rather than
@@ -3693,9 +3707,11 @@ function mfxTr(hans, hant, en) {
 			cmAdd.id = "mfx-cm-add";
 			cmAdd.className = "mfx-cm-btn mfx-cm-primary";
 			cmAdd.textContent = cmT("添加", "新增", "Add");
+			cmAddWrap.appendChild(cmAddLabel);
 			cmAddRow.appendChild(cmPick);
 			cmAddRow.appendChild(cmInput);
 			cmAddRow.appendChild(cmAdd);
+			cmAddWrap.appendChild(cmAddRow);
 			var cmNote = document.createElement("div");
 			cmNote.id = "mfx-cm-notice";
 			cmNote.setAttribute("data-on", "0");
@@ -3706,7 +3722,7 @@ function mfxTr(hans, hant, en) {
 			cmCard.appendChild(cmHint);
 			cmCard.appendChild(cmList);
 			cmCard.appendChild(cmEmpty);
-			cmCard.appendChild(cmAddRow);
+			cmCard.appendChild(cmAddWrap);
 			cmCard.appendChild(cmNote);
 			cmCard.appendChild(cmState);
 
