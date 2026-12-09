@@ -2960,8 +2960,18 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     resolveAgent: async (sessionId) => {
       bulkResumes += 1
       const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      // A real resume restores the session WITH its persisted log — the engine
+      // must judge the resumed conversation by the turns it already had.
+      agent.session.__events.push(...JSON.parse(JSON.stringify(logs[sessionId] ?? [])))
       agent.status = 'idle'
       agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      // A real followup OPENS a turn: the conversation goes running, so later
+      // passes correctly leave it alone instead of re-nudging it forever.
+      const realFollowup = agent.followup
+      agent.followup = (message) => {
+        realFollowup(message)
+        agent.session.__events.push({ type: 'turn/start', data: { turn: agent.session.__events.length } })
+      }
       aMap6.set(sessionId, agent)
       return { agent }
     },
@@ -3007,6 +3017,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T78 every candidate is revived before done latches',
     endSnap.done === true && endSnap.materialized === 25 && bulkResumes === 25,
     JSON.stringify({ snap: endSnap, resumes: bulkResumes }))
+  // The wake pass must run in EVERY materializing step: gating it on the
+  // lifetime counter skipped the pass on all later ticks (the same class of
+  // bug as the pacing cap), so step-2+ resumes were never nudged.
+  const allNudged = [...aMap6.values()].every(a => (a.followed?.length ?? 0) >= 1)
+  A('T78 every resumed conversation got its wake pass in its own step',
+    allNudged,
+    JSON.stringify([...aMap6.values()].map(a => a.followed?.length ?? 0)))
   engineH.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
@@ -3081,17 +3098,26 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const engineI = installConversationMode(ctxI, ctxI.logger(), () => CFG,
     { appendPluginRecord: hostAppendPluginRecord })
   await advance(16000)
-  const drainAll = async () => { for (let i = 0; i < 30; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
   await drainAll()
   A('T80 failed attempts are capped at wakeBatch per step',
     attempts === 5,
     JSON.stringify({ attempts, wakeBatch: 5 }))
-  // Bounded retries: the candidate gives up after RECOVERY_MAX_ATTEMPTS (3),
-  // so a permanently-refusing session cannot consume the queue forever.
+  // Bounded retries: each candidate gives up after RECOVERY_MAX_ATTEMPTS (3)
+  // failed resumes, so a permanently-refusing session cannot consume the
+  // queue forever. Drive past the give-up point (3 attempts each needs 3
+  // batched steps = 3 ticks; a 4th tick must add nothing).
+  await advance(16000)
   await drainAll()
-  const snapI = engineI.inspect().recovery
-  engineI.dispose()
-  CFG.conversationModeWakeBatch = 1
+  // Drive until done: the queue drains fairly across the cap, so 10
+  // candidates x 3 attempts each = EXACTLY 30 resolve calls — a 31st would
+  // mean the per-candidate bound leaked.
+  for (let tick = 0; tick < 12 && engineI.inspect().recovery.done !== true; tick += 1) {
+    await advance(16000)
+    await drainAll()
+  }
+  A('T80 a permanently-refusing candidate gives up after 3 attempts',
+    engineI.inspect().recovery.done === true && attempts === 30,
+    JSON.stringify({ attempts, done: engineI.inspect().recovery.done, wakeBatch: 5 }))
 }
 
 // T81: an EMPTY corpus latches done — a fresh host must not show a permanent
