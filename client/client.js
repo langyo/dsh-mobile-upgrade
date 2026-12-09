@@ -4134,7 +4134,9 @@ function mfxTr(hans, hant, en) {
 						return;
 					}
 					cmWakeOut.textContent = cmT("已检查 ", "已檢查 ", "Checked ") + (r.considered || 0)
-						+ cmT(" 个异常会话：降级 ", " 個異常會話：降級 ", " stuck sessions: fell back ")
+						+ cmT(" 个未完成会话（当前进程内 ", " 個未完成會話（當前進程內 ", " unfinished sessions (of ")
+						+ (r.live || 0) + cmT(" 个在线）：已投递 ", " 個在線）：已投遞 ", " live): sent ")
+						+ (r.submitted || 0) + cmT("，降级 ", "，降級 ", ", fell back ")
 						+ (r.demoted || 0) + cmT("，等待 ", "，等待 ", ", waited ")
 						+ (r.parked || 0);
 					try { cmSyncLane(); cmRefreshState(); } catch (e) {}

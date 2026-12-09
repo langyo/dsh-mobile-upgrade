@@ -442,7 +442,7 @@ function sectionListenersDrained(client) {
   A('wake-all applies the configured rule, never a third one',
     /if \(current\.mode === 'pause'\)/.test(engine)
       && /if \(demote\(id, entry, current\.lane\)\)/.test(engine)
-      && /summary\.resumed \+= 1/.test(engine),
+      && /summary\.submitted \+= 1/.test(engine),
     'rule reused')
 }
 
