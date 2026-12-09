@@ -416,6 +416,23 @@ if (failures > 0) {
   console.error('smoke-list-sync: ' + failures + ' failure(s)')
   process.exit(1)
 }
+// The editor is a settings SECTION (its own nav page), not a fixed overlay.
+// A self-drawn layer at z-index 94 sits below the host modal stack (~1100) and
+// gets clipped on a phone, which is exactly what the field report showed.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('lane editor registers a settings.section page',
+    /ctx\.slots\.register\(\{\s*name: "settings\.section"/.test(client)
+      && /id: SECTION_ID/.test(client),
+    'section registration')
+  A('lane editor is no longer a fixed overlay',
+    !/overlayMount\(cmCard\)/.test(client),
+    'card not overlay-mounted')
+  A('section component moves the card into its own node',
+    /function FallbackLaneSection[\s\S]{0,900}?appendChild\(cmCard\)/.test(client),
+    'card adopted by the section')
+}
+
 // The lane panel raced the asynchronous settings describe(): it read the lane
 // once on open, rendered the empty state over a configured lane, and never
 // repainted — a phone showed "no lane configured" above two real rows. Pin the

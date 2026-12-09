@@ -13,6 +13,9 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// only ever name this plugin in one way.
 	var PLUGIN_ID = "dsh-mobile-upgrade";
 	var ROUTE_PREFIX = "/plugins/" + PLUGIN_ID;
+	// Settings-section key for the fallback-lane page. Derived from the plugin
+	// id so the nav entry, its icon and any `only` filtering agree.
+	var SECTION_ID = PLUGIN_ID + "-fallback-lane";
 
 	// The build this bundle is. Kept in step with package.json by
 	// scripts/check-manifest.js, and surfaced in the settings row plus the
@@ -3565,11 +3568,10 @@ function mfxTr(hans, hant, en) {
 
 			var cmCard = document.createElement("div");
 			cmCard.id = "mfx-cm-card";
-			cmCard.setAttribute("role", "dialog");
-			cmCard.setAttribute("aria-modal", "false");
-			cmCard.setAttribute("aria-labelledby", "mfx-cm-title");
-			cmCard.setAttribute("aria-hidden", "true");
-			cmCard.setAttribute("data-open", "0");
+			// Rendered INSIDE the host's settings section, not as a fixed
+			// overlay: the host owns the modal, the scroll container and the
+			// back affordance, so nothing can clip or cover it on a phone.
+			cmCard.setAttribute("data-open", "1");
 			var cmHead = document.createElement("div");
 			cmHead.className = "mfx-cm-head";
 			var cmTitleEl = document.createElement("span");
@@ -3583,7 +3585,6 @@ function mfxTr(hans, hant, en) {
 			cmClose.setAttribute("aria-label", cmT("关闭", "關閉", "Close"));
 			cmClose.textContent = "✕";
 			cmHead.appendChild(cmTitleEl);
-			cmHead.appendChild(cmClose);
 			var cmHint = document.createElement("div");
 			cmHint.id = "mfx-cm-hint";
 			cmHint.className = "mfx-cm-hint";
@@ -3628,7 +3629,6 @@ function mfxTr(hans, hant, en) {
 			cmCard.appendChild(cmAddRow);
 			cmCard.appendChild(cmNote);
 			cmCard.appendChild(cmState);
-			overlayMount(cmCard);
 
 			cmAdd.addEventListener("click", cmAddEntry);
 			cmInput.addEventListener("keydown", function (e) {
@@ -3683,40 +3683,42 @@ function mfxTr(hans, hant, en) {
 				cmRenderRows();
 				return changed;
 			}
-			function cmOpenPanel() {
-				if (cmOpen || cmDisposed) return;
+			// The section is mounted by the host when its nav entry is selected,
+			// so "open" now means "attached": `cmAttach` takes ownership of the
+			// live state, `cmDetach` releases it. The fixed-layer open/close
+			// pair is kept as thin aliases for the teardown path and any older
+			// caller.
+			var cmHostNode = null;
+			function cmAttach(host) {
+				if (cmDisposed) return;
+				cmHostNode = host || null;
+				if (cmOpen) return;
 				cmOpen = true;
 				cmNotice("");
 				cmSyncLane();
 				// The flags may not have arrived yet; repaint when they do.
 				try { loadNamespaceFlags(); } catch (e) {}
-				cmCard.setAttribute("data-open", "1");
-				cmCard.setAttribute("aria-hidden", "false");
 				cmSetStateVisible(false);
 				cmRefreshState();
 				if (cmTimer === null) cmTimer = setInterval(cmRefreshState, CM_STATE_MS);
-				document.addEventListener("keydown", cmOnKey, true);
-				document.addEventListener("pointerdown", cmOnOutside, true);
-				// A describe() reply that arrives while the panel is open must
-				// repaint it; otherwise the empty state sticks.
+				// A describe() reply that arrives while the section is shown
+				// must repaint it; otherwise the empty state sticks.
 				sectionListeners.push(function () {
 					if (!cmOpen || cmDisposed) return;
 					if (cmSyncLane()) cmNotice("");
 				});
 			}
-			function cmClosePanel() {
+			function cmDetach() {
 				if (!cmOpen) return;
 				cmOpen = false;
-				cmCard.setAttribute("data-open", "0");
-				cmCard.setAttribute("aria-hidden", "true");
 				cmEndDrag();
-				document.removeEventListener("keydown", cmOnKey, true);
-				document.removeEventListener("pointerdown", cmOnOutside, true);
 				if (cmTimer !== null) {
 					clearInterval(cmTimer);
 					cmTimer = null;
 				}
 			}
+			function cmOpenPanel() { cmAttach(null); }
+			function cmClosePanel() { cmDetach(); }
 			// Full teardown: unhook every listener, stop the state tick, and take
 			// the panel out of the page — including out of the overlay list the
 			// 800ms re-home watchdog walks, which would otherwise re-attach a
@@ -3762,6 +3764,31 @@ function mfxTr(hans, hant, en) {
 					React.createElement("path", { d: "M3 18l2 2 2-2" })
 				);
 			}
+			// Section body. The editor's DOM is built once at apply() time and
+			// MOVED here on mount, so all of its drag/pointer/keyboard wiring
+			// keeps working while the host provides the page frame.
+			function FallbackLaneSection() {
+				var hostRef = React.useRef(null);
+				React.useEffect(function () {
+					var node = hostRef.current;
+					if (!node) return undefined;
+					try {
+						node.appendChild(cmCard);
+					} catch (e) {}
+					cmAttach(node);
+					return function () {
+						cmDetach();
+						try {
+							if (cmCard.parentNode === node) node.removeChild(cmCard);
+						} catch (e) {}
+					};
+				}, []);
+				return React.createElement("div", {
+					ref: hostRef,
+					className: "mfx-cm-section",
+					style: { display: "flex", flexDirection: "column", minHeight: "0", flex: "1 1 auto" }
+				});
+			}
 			function ConversationModeRow() {
 				var label = cmT("降级路线", "降級路線", "Fallback lane");
 				return React.createElement(
@@ -3783,13 +3810,17 @@ function mfxTr(hans, hant, en) {
 					label
 				);
 			}
-			ctx.slots.inject("settings.general.item", function () {
+			// The editor is a settings SECTION, not a row that opens a self-drawn
+			// overlay. The host owns the modal, the scroll container and the back
+			// affordance, so it cannot be clipped or covered by the host's own
+			// modal stack — the failure a fixed z-index:94 layer has on a phone.
+			ctx.slots.inject("settings.section", function () {
 				return ctx.slots.register({
-					name: "settings.general.item",
-					// distinct from the restart row's "mfx-restart", which owns order 90
-					id: "mfx-conversation-mode",
-					order: 91
-				}, ConversationModeRow);
+					name: "settings.section",
+					id: SECTION_ID,
+					order: 92,
+					label: cmT("降级路线", "降級路線", "Fallback lane")
+				}, FallbackLaneSection);
 			});
 		}
 	}
