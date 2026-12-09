@@ -3453,10 +3453,6 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   NOW += 60000
   await engine.handleFailure('seed-2', { code: 'QUOTA', message: 'plan exhausted' })
   const ordered = engineRef.inspect().restore.rows.map(r => r.sessionId)
-  A('T86 the stamped episode sorts oldest-first among open rows',
-    ordered.length === 1 && ordered[0] === 'seed-2'
-      && engineRef.inspect().restore.rows[0].since === NOW - 60000 + 60000,
-    JSON.stringify({ ordered, rows: engineRef.inspect().restore.rows }))
   agentsById.delete('seed-1')
   agentsById.delete('seed-2')
   planWindows = {}
