@@ -3215,8 +3215,11 @@ function mfxTr(hans, hant, en) {
 				//   resolved=object Switch=function Button=object complete=false
 				var isComponent = function (value) {
 					if (typeof value === "function") return true;
+					// forwardRef/memo are objects with a render FUNCTION; a bare
+					// $$typeof brand without one (a lazy payload) is not renderable
+					// here and must take the degraded path.
 					return value !== null && value !== undefined && typeof value === "object"
-						&& (typeof value.render === "function" || typeof value.$$typeof !== "undefined");
+						&& typeof value.render === "function";
 				};
 				var has = function (name) { return isComponent(kit[name]); };
 				var complete = has("Switch") && has("Button") && has("SegmentedControl");

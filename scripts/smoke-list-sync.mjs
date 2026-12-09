@@ -647,9 +647,12 @@ function sectionListenersDrained(client) {
   // mutation dropping the numbers kept the prefix literal and every gate
   // green (measured by a final-round reviewer).
   A('the recovery progress line renders its counts',
-    /recovery\.scanned \+ /.test(client)
-      && /recovery\.pending/.test(client)
-      && /recovery\.materialized/.test(client),
+    // Anchored to the RENDERED interpolation (the string the page shows), not
+    // to the identifiers: a prior content-blind pin stayed green when the
+    // rendered count was swapped for a different one, because the engine
+    // block mentions the same names.
+    /待恢复 " \+ recovery\.pending/.test(client)
+      && /已唤醒 " \+ recovery\.materialized \+ "/.test(client),
     'counts rendered')
   A('the state poll is torn down with the page',
     /var timer = setInterval\(read, CM_STATE_MS\)/.test(client)
