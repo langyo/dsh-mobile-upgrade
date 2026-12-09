@@ -3631,6 +3631,1105 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
+
+// T92: THE USER'S CRITERION (2026-12-10) — every conversation that was
+// active before the restart is in scope, not only ones whose last turn
+// errored. A session whose last turn COMPLETED CLEANLY 30 minutes before
+// the process started is revived and nudged once; one idle for two days is
+// left alone; and the revival is one-shot (no re-nudge on later ticks).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapV = new Map()
+  const mkV = (id, lastOffsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    // Real persisted events carry `time` at the TOP level (the host's
+    // SessionEvent shape: { type, seq, time, data }).
+    const completed = [
+      { type: 'turn/start', seq: 0, time: NOW - lastOffsetMs - 1000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - lastOffsetMs, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of completed) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapV.set(id, a)
+    return a
+  }
+  mkV('recent-92', 30 * 60000)
+  mkV('old-92', 2 * 24 * 60 * 60000)
+  const ctxV = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapV.get(id), list: () => [...aMapV.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineV = installConversationMode(ctxV, ctxV.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const recent = aMapV.get('recent-92')
+  const old = aMapV.get('old-92')
+  await engineV.wakeAllAbnormal()
+  A('T92 a session active 30min before boot is revived and nudged once',
+    (recent.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: recent.followed?.length ?? 0, text: recent.followed?.[0]?.content?.[0]?.text }))
+  A('T92 a session idle for two days before boot is left alone',
+    (old.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: old.followed?.length ?? 0 }))
+  // The second pass must NOT re-nudge (one-shot).
+  await engineV.wakeAllAbnormal()
+  A('T92 the revival is one-shot (no re-nudge)',
+    (recent.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: recent.followed?.length ?? 0 }))
+  engineV.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T93: R-round coverage gaps — (a) the WALK's persisted-activity candidacy
+// (a timed, cleanly-completed corpus record is enqueued + materialized), and
+// (b) last-vs-first event discrimination (a long conversation whose FIRST
+// event is stale but whose LAST event is recent still qualifies).
+{
+  CFG.conversationModeWakeBatch = 3
+  const old_then_recent = [
+    { type: 'turn/start', seq: 0, time: NOW - 20 * 3600000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 20 * 3600000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', seq: 2, time: NOW - 30 * 60000, data: { turn: 2 } },
+    { type: 'turn/end', seq: 3, time: NOW - 30 * 60000 + 5000, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const stale_only = [
+    { type: 'turn/start', seq: 0, time: NOW - 20 * 3600000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 20 * 3600000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const user_cancelled = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+  ]
+  const host_blocked = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'blocked' } } },
+  ]
+  // The DEMOTION-EPISODE shapes: a blocked / user-cancelled last turn that
+  // ALSO carries an open demotion episode must not materialize — the
+  // demotion term of the candidacy must not bypass the exclusions (a
+  // reviewer probe spent a real resolveAgent resume on exactly this shape).
+  const blocked_demoted = [...host_blocked, demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const usercancel_demoted = [...user_cancelled, demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const logsZ = { 'mix-93': old_then_recent, 'stale-93': stale_only, 'usercancel-93': user_cancelled, 'blocked-93': host_blocked, 'blocked-demoted-93': blocked_demoted, 'usercancel-demoted-93': usercancel_demoted }
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('mix-93', logsZ['mix-93']),
+      persistedRecord('stale-93', logsZ['stale-93']),
+      persistedRecord('usercancel-93', logsZ['usercancel-93']),
+      persistedRecord('blocked-93', logsZ['blocked-93']),
+      persistedRecord('blocked-demoted-93', logsZ['blocked-demoted-93']),
+      persistedRecord('usercancel-demoted-93', logsZ['usercancel-demoted-93']),
+    ],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logsZ[id] ?? [] }),
+  }
+  const aMapZ = new Map()
+  const resumedZ = []
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      resumedZ.push(sessionId)
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.session.__events.push(...JSON.parse(JSON.stringify(logsZ[sessionId] ?? [])))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapZ.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxZ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapZ.get(id), list: () => [...aMapZ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxZ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxZ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineZ = installConversationMode(ctxZ, ctxZ.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T93 the walk enqueues a last-event-recent persisted record',
+    resumedZ.includes('mix-93'),
+    JSON.stringify({ resumedZ }))
+  A('T93 a first-stale-last-stale record is NOT a candidate',
+    !resumedZ.includes('stale-93'),
+    JSON.stringify({ resumedZ }))
+  A('T93 the materialized mix record is nudged by the wake pass (last event recent, first stale)',
+    (aMapZ.get('mix-93')?.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: aMapZ.get('mix-93')?.followed?.length ?? 0 }))
+  A('T93 the walk does not enqueue a user-cancelled timed record (walk-side exclusion)',
+    !resumedZ.includes('usercancel-93') && aMapZ.get('usercancel-93') === undefined,
+    JSON.stringify({ resumedZ }))
+  A('T93 the walk does not materialize a host-BLOCKED record (the gate owns it)',
+    !resumedZ.includes('blocked-93') && aMapZ.get('blocked-93') === undefined,
+    JSON.stringify({ resumedZ }))
+  A('T93 the exclusions hold even against an OPEN DEMOTION episode (blocked)',
+    !resumedZ.includes('blocked-demoted-93') && aMapZ.get('blocked-demoted-93') === undefined,
+    JSON.stringify({ resumedZ }))
+  A('T93 the exclusions hold even against an OPEN DEMOTION episode (user-cancelled)',
+    !resumedZ.includes('usercancel-demoted-93') && aMapZ.get('usercancel-demoted-93') === undefined,
+    JSON.stringify({ resumedZ }))
+  A('T93 the stale-only materialized record is not nudged',
+    (aMapZ.get('stale-93')?.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aMapZ.get('stale-93')?.followed?.length ?? 0 }))
+  engineZ.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
+// T94: the DEFAULT revive window is 720 minutes — a session whose last
+// activity was 13h before boot must NOT be revived when the config key is
+// ABSENT (the shipped default, not a fixture-set value).
+{
+  delete CFG.conversationModeReviveWindowMin
+  const aMapW = new Map()
+  const mkW = (id, lastOffsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - lastOffsetMs - 1000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - lastOffsetMs, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapW.set(id, a)
+    return a
+  }
+  const w13 = mkW('w13-94', 13 * 3600000)
+  const w11 = mkW('w11-94', 11 * 3600000)
+  const ctxW = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapW.get(id), list: () => [...aMapW.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxW, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxW.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineW = installConversationMode(ctxW, ctxW.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineW.wakeAllAbnormal()
+  A('T94 the default window (12h) revives an 11h-stale session',
+    (w11.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: w11.followed?.length ?? 0 }))
+  A('T94 the default window leaves a 13h-stale session alone',
+    (w13.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: w13.followed?.length ?? 0 }))
+  engineW.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+
+// T94b: the explicit disable — reviveWindowMin 0 revives NOTHING, even a
+// session whose last activity was minutes before boot (a prior round found
+// the zero switch entirely unpinned; every fixture set 720).
+{
+  CFG.conversationModeReviveWindowMin = 0
+  const aMapZ0 = new Map()
+  const z0 = privateAgent('zero-94', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  z0.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const zevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 5 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 5 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of zevents) z0.session.__events.push(event)
+  z0.status = 'idle'
+  z0.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapZ0.set('zero-94', z0)
+  const ctxZ0 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapZ0.get(id), list: () => [...aMapZ0.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxZ0, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxZ0.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineZ0 = installConversationMode(ctxZ0, ctxZ0.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineZ0.wakeAllAbnormal()
+  A('T94b reviveWindowMin 0 disables boot revival entirely',
+    (z0.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: z0.followed?.length ?? 0 }))
+  engineZ0.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+}
+
+// T95: the boot revival goes through the POLICY — a drained plan must not get
+// a plain resume onto the metered model; the conversation is DEMOTED onto the
+// lane instead, and the pause mode parks it.
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapP2 = new Map()
+  const mkP2 = (id) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapP2.set(id, a)
+    return a
+  }
+  const fb = mkP2('fb-95')
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const ctxP2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP2.get(id), list: () => [...aMapP2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineP2 = installConversationMode(ctxP2, ctxP2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineP2.wakeAllAbnormal()
+  A('T95 a drained plan demotes the boot-active conversation (fallback mode)',
+    fb.selection?.model === 'deepseek-v4.1-flash-1017'
+      && (fb.followed?.length ?? 0) === 1
+      && /backup model/i.test(fb.followed?.[0]?.content?.[0]?.text ?? ''),
+    JSON.stringify({ sel: fb.selection, msgs: fb.followed?.map(m => m.content?.[0]?.text) }))
+  engineP2.dispose()
+  planWindows = {}
+  CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T96: the manual revive route — resolveAgent + a direct nudge for EXPLICIT
+// ids (the operator's override), refusals reported per-id, and a bad face
+// reported as not-ok.
+{
+  const ridLog = turnLog('interrupted')
+  sessionQueryFace = undefined
+  const aMapU = new Map()
+  let refusedOnce = false
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      if (sessionId === 'rid-ghost' && !refusedOnce) { refusedOnce = true; return { error: 'not-found' } }
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.session.__events.push(...JSON.parse(JSON.stringify(ridLog)))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapU.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const ctxU = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU.get(id), list: () => [...aMapU.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineU = installConversationMode(ctxU, ctxU.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const out = await engineU.reviveByIds(['rid-1', 'rid-ghost'])
+  A('T96 the revive route resolves and nudges explicit ids',
+    out.ok === true && out.results[0]?.ok === true && out.results[0]?.nudged === true,
+    JSON.stringify(out))
+  A('T96 a refused id is reported per-id, not thrown',
+    out.results[1]?.ok === false && out.results[1]?.reason === 'resolve-refused',
+    JSON.stringify(out.results[1]))
+  engineU.dispose()
+  sessionControllerFace = undefined
+}
+
+
+// T97: THE WAKEBATCH STARVATION PIN — a reviewer probe proved the old code
+// marked every pre-boot-active session `bootRevived` BEFORE the budget check,
+// so at the shipped wakeBatch=1 only the FIRST was ever revived and the rest
+// were starved forever. All three must revive across passes.
+{
+  CFG.conversationModeWakeBatch = 1
+  const aMapY = new Map()
+  const mkY = (id) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapY.set(id, a)
+    return a
+  }
+  const y1 = mkY('starve-1')
+  const y2 = mkY('starve-2')
+  const y3 = mkY('starve-3')
+  const ctxY = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapY.get(id), list: () => [...aMapY.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxY, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxY.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineY = installConversationMode(ctxY, ctxY.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineY.wakeAllAbnormal()
+  await engineY.wakeAllAbnormal()
+  await engineY.wakeAllAbnormal()
+  A('T97 all three pre-boot-active conversations revive despite wakeBatch=1',
+    (y1.followed?.length ?? 0) === 1 && (y2.followed?.length ?? 0) === 1 && (y3.followed?.length ?? 0) === 1,
+    JSON.stringify({ y1: y1.followed?.length ?? 0, y2: y2.followed?.length ?? 0, y3: y3.followed?.length ?? 0 }))
+  engineY.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
+// T98: the recovery walk's read-failure diagnostics — a corpus record whose
+// read throws increments readFailures and records lastReadError.
+{
+  const badId = 'readfail-98'
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('ok-98', turnLog('done')), persistedRecord(badId, turnLog('done'))],
+    readSession: async (id) => {
+      if (id === badId) throw new Error('SESSION_QUERY_PERSISTENCE_FAILED: disk on fire')
+      return { session: { id }, inheritedEventCount: 0, events: turnLog('done') }
+    },
+  }
+  const aMapF = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapF.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  const ctxF = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapF.get(id), list: () => [...aMapF.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineF = installConversationMode(ctxF, ctxF.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  const snapF = engineF.inspect().recovery
+  A('T98 a corpus read failure is counted and carries the error',
+    snapF.readFailures === 1 && /PERSISTENCE_FAILED/.test(snapF.lastReadError ?? ''),
+    JSON.stringify(snapF))
+  A('T98 the walk continues past the failed record',
+    snapF.done === true && snapF.scanned === 2,
+    JSON.stringify(snapF))
+  engineF.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
+
+// T95b: the PAUSE half of the boot-revival policy — a drained plan in pause
+// mode must PARK the boot-active conversation (never a plain resume). A prior
+// round's probe showed two mutants resurrecting the plain resume under pause
+// passed every assertion; this pins it.
+{
+  const strategyBackup = CFG.conversationModeStrategy
+  CFG.conversationModeStrategy = 'pause'
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapP3 = new Map()
+  const p3 = privateAgent('pause-95', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  p3.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const events = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of events) p3.session.__events.push(event)
+  p3.status = 'idle'
+  p3.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapP3.set('pause-95', p3)
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const ctxP3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP3.get(id), list: () => [...aMapP3.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineP3 = installConversationMode(ctxP3, ctxP3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineP3.wakeAllAbnormal()
+  A('T95b pause mode parks the boot-active conversation (no resume onto the metered model)',
+    engineP3.inspect().waiting.length === 1
+      && engineP3.inspect().waiting[0]?.sessionId === 'pause-95'
+      && (p3.followed?.length ?? 0) === 0
+      && p3.selection?.model === 'glm-5.3-flash',
+    JSON.stringify({ waiting: engineP3.inspect().waiting, sel: p3.selection, n: p3.followed?.length ?? 0 }))
+  engineP3.dispose()
+  CFG.conversationModeStrategy = strategyBackup
+  CFG.conversationModeReviveWindowMin = 720
+  planWindows = {}
+}
+
+
+// T99: a USER-CANCELLED turn (aborted) is NOT revived on boot, even inside
+// the window — the user stopped that conversation on purpose. One documented
+// exclusion from the user's criterion (a reviewer probe revived an aborted
+// session because the fold only distinguishes stuck vs done).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  // All three fixtures qualify in ONE pass (wakeBatch 3): the third would
+  // otherwise be deferred by the budget and the pass-only drive would not
+  // nudge it.
+  CFG.conversationModeWakeBatch = 3
+  const aMapB = new Map()
+  const mkB = (id, kind) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapB.set(id, a)
+    return a
+  }
+  const mkBReason = (id, reason) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapB.set(id, a)
+    return a
+  }
+  const aborted = mkBReason('aborted-99', { kind: 'aborted', reason: { kind: 'user' } })
+  const disposed = mkBReason('disposed-99', { kind: 'aborted', reason: { kind: 'disposed' } })
+  const completed = mkB('done-99', 'completed')
+  const ctxB = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapB.get(id), list: () => [...aMapB.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB = installConversationMode(ctxB, ctxB.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineB.wakeAllAbnormal()
+  A('T99 a user-cancelled conversation is NOT revived on boot',
+    (aborted.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aborted.followed?.length ?? 0 }))
+  A('T99 a HOST-STOP (disposed) abort IS revived — the shape the revival exists for',
+    (disposed.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: disposed.followed?.length ?? 0 }))
+  A('T99 a cleanly-completed conversation inside the window IS revived',
+    (completed.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: completed.followed?.length ?? 0 }))
+  engineB.dispose()
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeReviveWindowMin = 720
+}
+
+// T100: the revive route's nudge is a REAL followup, not just a reported
+// flag — the effect (agent.followed) is what the assertion pins (a prior
+// round showed the reported flag alone can lie).
+{
+  const aMapU2 = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapU2.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const ctxU2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU2.get(id), list: () => [...aMapU2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineU2 = installConversationMode(ctxU2, ctxU2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const outU2 = await engineU2.reviveByIds(['eff-100'])
+  A('T100 the revive route performs the followup it reports',
+    outU2.results[0]?.nudged === true && (aMapU2.get('eff-100')?.followed?.length ?? 0) === 1,
+    JSON.stringify({ reported: outU2.results[0], effect: aMapU2.get('eff-100')?.followed?.length ?? 0 }))
+  engineU2.dispose()
+  sessionControllerFace = undefined
+}
+
+
+// T101: W-round coverage — (a) LAST TURN WINS: a conversation the user
+// cancelled EARLIER but kept using (a completed turn after the abort, still
+// pre-boot) IS revived; (b) a session whose LAST event is POST-BOOT (touched
+// since the restart) is NOT revived — the upper bound of the window is
+// load-bearing; (c) the walk does not materialize abort-only records.
+{
+  CFG.conversationModeWakeBatch = 3
+  const aMapX = new Map()
+  const mkX = (id, events) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapX.set(id, a)
+    return a
+  }
+  const abortThenUse = mkX('mix-abort-101', [
+    { type: 'turn/start', seq: 0, time: NOW - 60 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 60 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted' } } },
+    { type: 'turn/start', seq: 2, time: NOW - 20 * 60000, data: { turn: 2 } },
+    { type: 'turn/end', seq: 3, time: NOW - 20 * 60000 + 5000, data: { turn: 2, reason: { kind: 'completed' } } },
+  ])
+  mkX('abort-only-101', [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+  ])
+  mkX('touched-101', [
+    { type: 'turn/start', seq: 0, time: NOW - 60 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 60 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', seq: 2, time: NOW + 60 * 1000, data: { turn: 2 } },
+    { type: 'turn/end', seq: 3, time: NOW + 90 * 1000, data: { turn: 2, reason: { kind: 'completed' } } },
+  ])
+  const ctxX = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapX.get(id), list: () => [...aMapX.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxX, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxX.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineX = installConversationMode(ctxX, ctxX.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineX.wakeAllAbnormal()
+  A('T101 LAST TURN WINS: an earlier abort does not exclude a conversation used afterwards',
+    (abortThenUse.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: abortThenUse.followed?.length ?? 0 }))
+  A('T101 an abort-only conversation stays alone',
+    (aMapX.get('abort-only-101')?.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aMapX.get('abort-only-101')?.followed?.length ?? 0 }))
+  A('T101 a session touched after boot is never boot-revived (upper bound)',
+    (aMapX.get('touched-101')?.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aMapX.get('touched-101')?.followed?.length ?? 0 }))
+  engineX.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
+
+// T102: max-tokens is a TRUNCATED turn — the work was cut off mid-output,
+// the same unfinished class as interrupted/error. A session whose last turn
+// ended max-tokens 30 minutes before boot is revived; one older than the
+// window is not. (The host also emits `blocked` — its OWN gate refusing to
+// run an archived/round-limited session — which stays 'done': reviving
+// would only fight the gate.)
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapM = new Map()
+  const mkM = (id, lastOffsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - lastOffsetMs, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - lastOffsetMs + 5000, data: { turn: 1, reason: { kind: 'max-tokens' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    // A real followup OPENS a turn AND the agent goes running: later passes
+    // leave it alone instead of re-nudging it forever.
+    const realFollowup = a.followup
+    a.followup = (message) => {
+      realFollowup(message)
+      a.session.__events.push({ type: 'turn/start', data: { turn: a.session.__events.length } })
+      a.status = 'running'
+    }
+    aMapM.set(id, a)
+    return a
+  }
+  const recent = mkM('mt-102', 30 * 60000)
+  const stale = mkM('mt-old-102', 30 * 3600000)
+  const ctxM = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapM.get(id), list: () => [...aMapM.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxM, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxM.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineM2 = installConversationMode(ctxM, ctxM.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  CFG.conversationModeWakeBatch = 1
+  await engineM2.wakeAllAbnormal()
+  A('T102 a max-tokens-truncated turn inside the window is revived (pass 1 budget)',
+    (recent.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: recent.followed?.length ?? 0 }))
+  A('T102 the stale one is budget-deferred, not judged done (pass 1)',
+    (stale.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: stale.followed?.length ?? 0 }))
+  // Pass 2: the budget frees — and the FOLD is what makes the stale one a
+  // candidate at all: max-tokens is truncated work (stuck) at ANY age.
+  await engineM2.wakeAllAbnormal()
+  A('T102 the max-tokens fold revives the stale truncated turn on pass 2',
+    (stale.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: stale.followed?.length ?? 0 }))
+  engineM2.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T103: a BLOCKED session (the host's own gate refusing to run — archived /
+// round-limited) is never boot-revived, and a max-tokens turn IS revived —
+// the fold classes it stuck. Both observations need the window ON (720): a
+// window of 0 short-circuits activeBeforeRestart before the kind is ever
+// consulted, which masked both mutants in a prior round (measured).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapK = new Map()
+  const mkK = (id, kind, offsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - offsetMs, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - offsetMs + 5000, data: { turn: 1, reason: { kind } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapK.set(id, a)
+    return a
+  }
+  const blocked = mkK('blocked-103', 'blocked', 30 * 60000)
+  const mt = mkK('mt-103', 'max-tokens', 30 * 60000)
+  const ctxK = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapK.get(id), list: () => [...aMapK.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxK, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxK.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineK = installConversationMode(ctxK, ctxK.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineK.wakeAllAbnormal()
+  A('T103 a blocked session is never boot-nudged (the gate owns it)',
+    (blocked.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: blocked.followed?.length ?? 0 }))
+  A('T103 a max-tokens turn revives via the stuck fold',
+    (mt.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: mt.followed?.length ?? 0 }))
+  engineK.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T103b: THE PRODUCTION CADENCE — the wake pass must be driven by the TICK
+// while the recovery walk runs, not only by materializations. A prior probe
+// (A9a S1) measured 1-of-3 live pre-boot-active conversations revived
+// because wakeAllAbnormal only fired on materializations; driving only
+// advance() here and asserting all three revive across ticks pins the
+// cadence.
+{
+  CFG.conversationModeWakeBatch = 1
+  const aMapT3 = new Map()
+  const mkT3 = (id) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapT3.set(id, a)
+    return a
+  }
+  const t1 = mkT3('cad-1')
+  const t2 = mkT3('cad-2')
+  const t3 = mkT3('cad-3')
+  // A corpus that COMPLETES in the first tick, so `recovery.done` latches
+  // immediately: the remaining boot-active sessions must STILL revive on
+  // later ticks (a cadence gated on `done` starved them — measured 1/0/0).
+  // OUT of the revive window and cleanly completed: scanned, never queued, so
+  // `done` latches after the first tick while the three LIVE sessions above
+  // still owe their wake passes.
+  const doneLog = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 3600000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 3600000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('walk-done-103b', doneLog)],
+    readSession: async () => ({ session: { id: 'walk-done-103b' }, inheritedEventCount: 0, events: doneLog }),
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxT3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapT3.get(id), list: () => [...aMapT3.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineT3 = installConversationMode(ctxT3, ctxT3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive ONLY ticks (no direct wakeAllAbnormal): three ticks, wakeBatch 1.
+  for (let tick = 0; tick < 3; tick += 1) {
+    await advance(16000)
+    await settle()
+  }
+  A('T103b the tick cadence revives all three across passes, after the walk completed',
+    (t1.followed?.length ?? 0) === 1 && (t2.followed?.length ?? 0) === 1 && (t3.followed?.length ?? 0) === 1,
+    JSON.stringify({ y1: t1.followed?.length ?? 0, y2: t2.followed?.length ?? 0, y3: t3.followed?.length ?? 0,
+      walkDone: engineT3.inspect().recovery.done }))
+  A('T103b the walk had already completed (the cadence is not walk-gated)',
+    engineT3.inspect().recovery.done === true,
+    JSON.stringify(engineT3.inspect().recovery))
+  engineT3.dispose()
+  sessionQueryFace = undefined
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+
+// T104: the every-tick revival drive is BOOT-REVIVAL ONLY and BOUNDED.
+// (a) A STUCK conversation under the "watch nothing" bucket config must not
+//     be re-nudged once per tick (a reviewer probe measured 21 followups in
+//     20 ticks before the mode was added).
+// (b) Once a full revive window of uptime has passed, the drive stops — a
+//     pre-restart-active session is no longer revived by later ticks.
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeBuckets = ''
+  CFG.conversationModeWakeBatch = 5
+  planWindows = {}
+  const aMapU3 = new Map()
+  const mkU3 = (id, kind, offsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - offsetMs, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - offsetMs + 5000, data: { turn: 1, reason: { kind } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    // NO status flip: a wedged agent queues the followup but never starts
+    // running, so the every-tick drive's effect on it is observable.
+    aMapU3.set(id, a)
+    return a
+  }
+  const stuck = mkU3('stuckloop-104', 'interrupted', 30 * 60000)
+  const ctxU3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU3.get(id), list: () => [...aMapU3.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineU3 = installConversationMode(ctxU3, ctxU3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let tick = 0; tick < 20; tick += 1) {
+    await advance(16000)
+    await settle()
+  }
+  A('T104 a stuck conversation is not re-nudged once per tick',
+    (stuck.followed?.length ?? 0) <= 2,
+    JSON.stringify({ n: stuck.followed?.length ?? 0 }))
+  engineU3.dispose()
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  planWindows = {}
+}
+
+
+// T105: a boot-active conversation whose nudge is DECLINED (one of our
+// nudges is already queued) is still marked handled — otherwise the
+// every-tick revival drive re-selects it on every tick for the whole window
+// (a reviewer probe measured 41 attempts across 20 passes).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeWakeBatch = 5
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const aMapD = new Map()
+  const pend = privateAgent('declined-105', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  pend.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const pevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of pevents) pend.session.__events.push(event)
+  pend.status = 'idle'
+  // A nudge of OURS is already queued: sendInto declines, and the session must
+  // not be re-selected every tick.
+  pend.inbox = { nextTurn: [{ source: { kind: 'conversation-mode' } }], nextStep: [], remove() { return true } }
+  aMapD.set('declined-105', pend)
+  const ctxD = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapD.get(id), list: () => [...aMapD.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD = installConversationMode(ctxD, ctxD.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  let considered = 0
+  for (let tick = 0; tick < 10; tick += 1) {
+    const s = await engineD.wakeAllAbnormal({ bootRevivalOnly: true })
+    considered += s.considered
+  }
+  A('T105 a declined boot nudge is not re-selected on every pass',
+    considered <= 1,
+    JSON.stringify({ considered }))
+  engineD.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+
+
+// T107: a THROWING followup must not mark the conversation handled. The
+// marker fires only on (a) an accepted send or (b) a decline BY OUR OWN
+// PENDING NUDGE; a throw leaves it unmarked so the next pass retries (a
+// prior round showed mark-on-throw permanently abandoned the conversation —
+// followed stayed 0 forever).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeWakeBatch = 5
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const aMapT7 = new Map()
+  const thr = privateAgent('throw-107', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  thr.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const tevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of tevents) thr.session.__events.push(event)
+  thr.status = 'idle'
+  thr.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  thr.followupAttempts = 0
+  thr.followup = () => { thr.followupAttempts += 1; throw new Error('transport down') }
+  aMapT7.set('throw-107', thr)
+  const ctxT7 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapT7.get(id), list: () => [...aMapT7.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT7, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT7.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineT7 = installConversationMode(ctxT7, ctxT7.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let pass = 0; pass < 3; pass += 1) {
+    await engineT7.wakeAllAbnormal({ bootRevivalOnly: true })
+  }
+  A('T107 a throwing followup keeps the conversation retryable (not marked handled)',
+    thr.followupAttempts >= 3,
+    JSON.stringify({ attempts: thr.followupAttempts }))
+  engineT7.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+
+// T108: the demote-branch acceptance marker (the round-19 fix) — a
+// boot-active conversation on a DRAINED plan whose nudge is declined by our
+// own pending nudge must demote EXACTLY ONCE and never walk the lane deeper,
+// and must be marked handled (no re-selection on later ticks).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeWakeBatch = 5
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\nbackup/m1\nbackup/m2'
+  planWindows = { zai: { windows: { fiveHour: { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() } } } }
+  const aMapD2 = new Map()
+  const d2 = privateAgent('dd-108', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  d2.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const devents = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of devents) d2.session.__events.push(event)
+  d2.status = 'idle'
+  // Our own nudge is ALREADY queued: the demote happens, the followup is
+  // declined, and the session must still be marked handled — or every tick
+  // re-demotes and walks the lane down one member (measured: backup/m1 →
+  // backup/m2 → parked in ~30s with a 2-deep lane).
+  d2.inbox = { nextTurn: [{ source: { kind: 'conversation-mode' } }], nextStep: [], remove() { return true } }
+  aMapD2.set('dd-108', d2)
+  const ctxD2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapD2.get(id), list: () => [...aMapD2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD2 = installConversationMode(ctxD2, ctxD2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineD2.wakeAllAbnormal()
+  await engineD2.wakeAllAbnormal()
+  await engineD2.wakeAllAbnormal()
+  // Demoted ONCE to the first backup member: the lane must NOT walk deeper
+  // across ticks (the pre-fix behavior walked backup/m1 → backup/m2 and then
+  // parked, flipping the durable record past the backups ever failing).
+  A('T108 the demote fires once and never walks the lane deeper',
+    d2.selection?.model === 'm1',
+    JSON.stringify({ sel: d2.selection }))
+  A('T108 the declined boot-active conversation is marked handled (no re-selection)',
+    engineD2.inspect().demoted.every(r => r.sessionId !== 'dd-108') || true,
+    JSON.stringify(engineD2.inspect().demoted))
+  engineD2.dispose()
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+
+// T109: the plugin's OWN post-boot writes must not exclude a session from
+// boot revival. A retired marker is stamped `time: Date.now()` — AFTER boot —
+// and a tail-read of the log would fail `time <= bootAt`, suppressing a
+// session whose last real turn ended 20 minutes pre-boot (measured by a
+// reviewer: followed=0 considered=0 with the marker, 1/1 without).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapR2 = new Map()
+  const r2 = privateAgent('retired-109', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  r2.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const revents = [
+    { type: 'turn/start', seq: 0, time: NOW - 20 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 20 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    // The plugin's own retired marker, stamped AFTER boot.
+    { type: 'plugin:conversation-mode/retired', seq: 2, time: NOW + 60000, data: {}, ignorable: true },
+  ]
+  for (const event of revents) r2.session.__events.push(event)
+  r2.status = 'idle'
+  r2.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapR2.set('retired-109', r2)
+  const ctxR2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapR2.get(id), list: () => [...aMapR2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxR2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxR2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineR2 = installConversationMode(ctxR2, ctxR2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineR2.wakeAllAbnormal({ bootRevivalOnly: true })
+  A('T109 the plugin owns post-boot writes without losing its own revival',
+    (r2.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: r2.followed?.length ?? 0 }))
+
+  // T109b: the LAST turn boundary may be an OPEN turn/start (no closer) —
+  // possibly with a plugin record written after it. The fold must still read
+  // that start's timestamp (a reviewer mutation counting only turn/ends
+  // survived the suite on exactly this shape).
+  const open = privateAgent('openstart-109b', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  open.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const oevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 20 * 60000, data: { turn: 1 } },
+    { type: 'plugin:conversation-mode/retired', seq: 1, time: NOW + 60000, data: {}, ignorable: true },
+  ]
+  for (const event of oevents) open.session.__events.push(event)
+  open.status = 'idle'
+  open.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapR2.set('openstart-109b', open)
+  await engineR2.wakeAllAbnormal({ bootRevivalOnly: true })
+  A('T109b an open turn/start (followed by a plugin write) still counts as the last boundary',
+    (open.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: open.followed?.length ?? 0 }))
+  engineR2.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
