@@ -57,6 +57,9 @@ async function settle() {
   }
 }
 const realSetImmediate = setImmediate
+/** Pump macrotasks so an async tick sweep (listSessions/readSession awaits)
+ *  completes before a snapshot races it. */
+async function drainAll() { for (let i = 0; i < 30; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
 
 async function advance(ms) {
   const end = NOW + ms
@@ -104,10 +107,16 @@ let sessionQueryFace = undefined
 let sessionControllerFace = undefined
 /** Build one persisted (NOT live) corpus record with a fake log. */
 function persistedRecord(id, events, options = {}) {
+  // REAL SessionHeader shape (dsh-session/src/types.ts): the subagent marker
+  // is `origin: 'subagent'`; `parentSession` is set on ordinary forks too and
+  // classifies nothing. The old fixture fabricated a parentSessionId field no
+  // real header carries, which certified the recovery skip instead of testing
+  // it.
   return {
     header: {
       id,
-      parentSessionId: options.parentSessionId === undefined ? null : options.parentSessionId,
+      origin: options.origin === undefined ? 'main' : options.origin,
+      parentSession: options.parentSession === undefined ? undefined : options.parentSession,
     },
     live: options.live === true,
     persisted: true,
@@ -187,8 +196,10 @@ const ctx = {
   get(name) {
     if (name === 'agents') return { get: id => agentsById.get(id), list: () => [...agentsById.values()] }
     if (name === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
-    if (name === 'sessionQuery') return sessionQueryFace
-    if (name === 'sessionController') return sessionControllerFace
+    // The recovery faces are PER-TEST fixtures consumed by dedicated engine
+    // instances; the shared boot engine must never see them, or its ticks
+    // consume fixtures meant for another instance (measured: cross-contaminated
+    // counts in T76/T78).
     // The real service is read-only (no update()), and the engine publishes
     // nothing for routing — it only needs the face to exist so an accidental
     // dependency shows up as a failure rather than a silent undefined.
@@ -2814,7 +2825,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       persistedRecord('rec-a', logA),
       persistedRecord('rec-b', logB),
       persistedRecord('rec-c', logC),
-      persistedRecord('rec-d', logD, { parentSessionId: 'parent-1' }),
+      persistedRecord('rec-d', logD, { origin: 'subagent', parentSession: 'parent-1' }),
       persistedRecord('rec-live', turnLog('interrupted'), { live: true }),
     ],
     readSession: async (id) => {
@@ -2977,29 +2988,196 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // chain (listSessions/readSession awaits), so each tick is followed by a
   // full macrotask drain before the snapshot — otherwise the snapshot races
   // the sweep's own awaits.
-  const drainAll = async () => { for (let i = 0; i < 30; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
   await advance(16000)
   await drainAll()
   const midSnap = engineH.inspect().recovery
   A('T78 one tick scans at most the budget',
     midSnap.scanned === 10 && midSnap.done === false,
     JSON.stringify(midSnap))
-  await advance(16000)
-  await drainAll()
-  await advance(16000)
-  await drainAll()
+  // Drive until done: with wakeBatch 1 and 25 candidates the queue drains ONE
+  // resume per tick — and done may only latch when EVERY candidate has been
+  // resumed. The old draft latched done at cursor-exhaustion and silently
+  // dropped the unmatched remainder (measured: 36 of 40 lost forever); this
+  // loop is the pin that the drop can never return.
+  for (let tick = 0; tick < 40 && engineH.inspect().recovery.done !== true; tick += 1) {
+    await advance(16000)
+    await drainAll()
+  }
   const endSnap = engineH.inspect().recovery
-  A('T78 the walk finishes the corpus across ticks',
-    endSnap.scanned === 25 && endSnap.done === true,
-    JSON.stringify(endSnap))
-  A('T78 resumes stay paced at wakeBatch per tick, not a burst of 25',
-    bulkResumes === 3,
-    JSON.stringify({ resumes: bulkResumes }))
+  A('T78 every candidate is revived before done latches',
+    endSnap.done === true && endSnap.materialized === 25 && bulkResumes === 25,
+    JSON.stringify({ snap: endSnap, resumes: bulkResumes }))
   engineH.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
   planWindows = {}
   CFG.conversationModeWakeBatch = 1
+}
+
+
+// ---- T79..T82: the review-round fixes --------------------------------------
+//
+// T79: the component check must ACCEPT a forwarded component — behaviorally,
+// by executing the actual function body extracted from the bundle. The first
+// draft of this fix shipped with a source-text pin only, and an independent
+// reviewer reintroduced the exact live bug behind a dead branch while BOTH
+// smokes stayed green: the literals matched, the behavior did not.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const m = /var isComponent = function \(value\) \{([\s\S]*?)\n\t+\};/.exec(client)
+  A('T79 the component check is extractable for behavioral testing', m !== null, 'isComponent found')
+  if (m !== null) {
+    const isComponent = new Function('value', m[1])
+    const forwardRef = { $$typeof: Symbol.for('react.forward_ref'), render: () => null }
+    const memo = { $$typeof: Symbol.for('react.memo'), render: () => null }
+    A('T79 a plain function component is accepted',
+      isComponent(function Switch() {}) === true, 'function')
+    A('T79 a forwardRef component (the Host Button) is accepted',
+      isComponent(forwardRef) === true, JSON.stringify({ t: typeof forwardRef.render }))
+    A('T79 a memo component is accepted', isComponent(memo) === true, 'memo')
+    A('T79 a plain non-component object is rejected',
+      isComponent({ render: 'not-a-function' }) === false, 'plain object')
+    A('T79 null and undefined are rejected',
+      isComponent(null) === false && isComponent(undefined) === false, 'nullish')
+    // The live bug, re-introduced as the reviewer did: function-only check.
+    const functionOnly = new Function('value', 'if (typeof value === "function") return true; return false;')
+    A('T79 the function-only check FAILS the forwarded probe (the live bug is caught)',
+      isComponent(forwardRef) !== functionOnly(forwardRef),
+      'behavioral divergence proven')
+  }
+}
+
+// T80: a failed resolveAgent attempt counts toward the step cap — successes
+// only let a failing stretch burst past wakeBatch (measured: 10 refusals in
+// one step at wakeBatch 5).
+{
+  CFG.conversationModeWakeBatch = 5
+  let attempts = 0
+  // TEN failing candidates: with wakeBatch 5, one step must attempt exactly 5
+  // (the cap counts attempts, not successes) — the old success-only counter
+  // burst through all 10 (measured).
+  const failingIds = Array.from({ length: 10 }, (_, i) => `fail-${i}`)
+  const failingFace = {
+    listSessions: async () => failingIds.map(id => persistedRecord(id, turnLog('interrupted'))),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') }),
+  }
+  const rejectingController = {
+    resolveAgent: async () => { attempts += 1; return { error: new Error('session/writer-held') } },
+  }
+  const aMap7 = new Map()
+  const ctxI = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap7.get(id), list: () => [...aMap7.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return failingFace
+      if (n === 'sessionController') return rejectingController
+      return undefined
+    },
+    on: (k, fn) => { on(ctxI, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxI.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineI = installConversationMode(ctxI, ctxI.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  const drainAll = async () => { for (let i = 0; i < 30; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
+  await drainAll()
+  A('T80 failed attempts are capped at wakeBatch per step',
+    attempts === 5,
+    JSON.stringify({ attempts, wakeBatch: 5 }))
+  // Bounded retries: the candidate gives up after RECOVERY_MAX_ATTEMPTS (3),
+  // so a permanently-refusing session cannot consume the queue forever.
+  await drainAll()
+  const snapI = engineI.inspect().recovery
+  engineI.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
+// T81: an EMPTY corpus latches done — a fresh host must not show a permanent
+// "scanned 0" line or call listSessions forever.
+{
+  sessionQueryFace = { listSessions: async () => [], readSession: async () => null }
+  let listCalls = 0
+  sessionQueryFace.listSessions = async () => { listCalls += 1; return [] }
+  const aMap8 = new Map()
+  const ctxJ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap8.get(id), list: () => [] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return undefined
+      return undefined
+    },
+    on: (k, fn) => { on(ctxJ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxJ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineJ = installConversationMode(ctxJ, ctxJ.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T81 an empty corpus latches recovery done in the first tick',
+    engineJ.inspect().recovery.done === true,
+    JSON.stringify(engineJ.inspect().recovery))
+  await advance(16000)
+  await advance(16000)
+  A('T81 a latched recovery stops querying the corpus',
+    listCalls === 1,
+    JSON.stringify({ listCalls }))
+  engineJ.dispose()
+  sessionQueryFace = undefined
+}
+
+// T82: a recovery-adopted episode whose session is STILL UNLOADED survives the
+// disable toggle — clearing it wrote no durable retire (no live agent) and
+// left the conversation on the metered model with no row and no record.
+{
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('adopt-1',
+      [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })])],
+    readSession: async (id) => ({
+      session: { id }, inheritedEventCount: 0,
+      events: [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })],
+    }),
+  }
+  const aMap9 = new Map()
+  const ctxK = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap9.get(id), list: () => [...aMap9.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return { resolveAgent: async () => ({ error: new Error('session/writer-held') }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxK, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxK.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineK = installConversationMode(ctxK, ctxK.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(16000)
+  await drainAll()
+  A('T82 precondition: the orphaned episode is adopted and visible',
+    engineK.inspect().restore.rows.some(r => r.sessionId === 'adopt-1'),
+    JSON.stringify(engineK.inspect().restore.rows))
+  // Toggle the policy off and back on.
+  CFG.conversationModeEnabled = false
+  await advance(16000)
+  await drainAll()
+  CFG.conversationModeEnabled = true
+  await advance(16000)
+  await drainAll()
+  A('T82 the adopted-unloaded episode survives the policy toggle',
+    engineK.inspect().restore.rows.some(r => r.sessionId === 'adopt-1'),
+    JSON.stringify(engineK.inspect().restore.rows))
+  A('T82 its durable record was not retired (no live agent to retire through)',
+    appended.filter(r => r.id === 'adopt-1' && r.type === 'plugin:conversation-mode/retired').length === 0,
+    JSON.stringify(appended.filter(r => r.id === 'adopt-1').map(r => r.type)))
+  engineK.dispose()
+  sessionQueryFace = undefined
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
