@@ -485,9 +485,18 @@ function sectionListenersDrained(client) {
       && /if \(cmLocalOnly \|\| raw === null\)/.test(client)
       && /function cmPersistLocal\(text\) \{[\s\S]{0,120}?cmLocalOnly = true;/.test(client),
     'mirror wins while a write is refused')
-  A('an accepted write clears the device-only flag and the mirror',
-    /if \(res && res\.ok\) \{[\s\S]{0,400}?cmLocalOnly = false;[\s\S]{0,200}?removeItem\(CM_LOCAL_KEY\)/.test(client),
-    'accepted write resyncs')
+  A('every page field writes through the Host config-form face',
+    /function cmForm\(\)/.test(client)
+      && /ctx\.get\("configForms"\)/.test(client)
+      && /function cmCommitField\(key, value\)/.test(client)
+      && /cmCommitField\("conversationModeEnabled"/.test(client)
+      && /cmCommitField\("conversationModeStrategy"/.test(client),
+    'configForms write path')
+  A('the policy shows all three behaviours on this page',
+    /id = "mfx-cm-enabled"/.test(client)
+      && /id = "mfx-cm-mode"/.test(client)
+      && /\["fallback"/.test(client) && /\["pause"/.test(client),
+    'switch + mode present')
   A('cmSyncLane repaints only when the lane changed',
     /if \(changed \|\| !cmPainted\) \{[\s\S]{0,120}?cmRenderRows\(\)/.test(client),
     'conditional repaint')
