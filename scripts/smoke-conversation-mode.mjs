@@ -1821,8 +1821,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T50 the host half also unwraps (belt and braces with the engine)',
     /Object\.entries\(config \?\? \{\}\)\.map\(\(\[key, value\]\) => \[key, toggleValue\(value\)\]\)/.test(hostSrc),
     'host unwrap')
-  A('T50 the restore sweep re-checks the switch inside its loop',
-    /for \(const \[sessionId, entry\] of demoted\) \{[\s\S]{0,600}?if \(!config\(\)\.enabled\) return/.test(engineSrc),
+  // The in-loop gate may `break` (the shared pass returns a result) or `return`
+  // (a bare sweep): either way a switch turned off mid-pass must stop it.
+  A('T50 the restore pass re-checks the switch inside its loop',
+    /for \(const \[sessionId, entry\] of demoted\) \{[\s\S]{0,700}?if \(!config\(\)\.enabled\) (?:return|break)/.test(engineSrc),
     'in-loop gate')
   A('T50 the restore sweep re-checks the switch after its await',
     /if \(!healthy\) return[\s\S]{0,300}?if \(!config\(\)\.enabled\) return/.test(engineSrc),
@@ -2333,6 +2335,392 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T61 the nudge says it moved to a backup, not that it simply continued',
     /backup/i.test(message), JSON.stringify(message))
   dEngine.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
+
+// ---- T62..T70: the restore half as an observable state machine ------------
+//
+// The bug this block exists for: the engine DID return demoted conversations
+// to their original route, but nothing on the page could see which ones were
+// sitting on a metered model, which were parked, or let a reader advance the
+// queue without waiting for the sweep. A restore that cannot be observed is a
+// restore nobody can trust — and a manual button wired to a second, drifting
+// copy of the pass would be worse than none.
+{
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+  // Two conversations parked on the metered lane, the plan drained.
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const aMap = new Map()
+  const ctxA = {
+    get: (n) => (n === 'agents' ? { get: id => aMap.get(id), list: () => [...aMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(ctxA, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxA.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineA = installConversationMode(ctxA, ctxA.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+
+  const s1 = privateAgent('sm-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const s2 = privateAgent('sm-2', { provider: 'zai-coding-cn', model: 'glm-5.4' })
+  aMap.set('sm-1', s1)
+  aMap.set('sm-2', s2)
+  for (const agent of [s1, s2]) {
+    agent.status = 'idle'
+    agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  }
+
+  // A quota failure demotes each onto the first lane member.
+  await engineA.handleFailure('sm-1', { code: 'QUOTA', message: 'plan exhausted' })
+  await engineA.handleFailure('sm-2', { code: 'QUOTA', message: 'plan exhausted' })
+
+  const snapA = engineA.inspect().restore
+  A('T62 the restore half reports one row per open episode',
+    snapA.rows.length === 2 && snapA.pending === 2 && snapA.parked === 0,
+    JSON.stringify({ rows: snapA.rows.length, pending: snapA.pending, parked: snapA.parked }))
+  A('T62 a row carries the original route and the metered route it fell to',
+    snapA.rows.every(r => typeof r.original?.provider === 'string' && typeof r.demotedTo?.model === 'string'),
+    JSON.stringify(snapA.rows[0]))
+  A('T62 a row is stamped with when the episode opened',
+    snapA.rows.every(r => typeof r.since === 'number' && r.since > 0),
+    JSON.stringify(snapA.rows.map(r => r.since)))
+  A('T62 the snapshot names the batch size the button will use',
+    snapA.batchSize === 1, String(snapA.batchSize))
+
+  // The manual batch moves exactly wakeBatch per call — not everything at once.
+  // Restore the plan so the pass observes health and may say so.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const batch1 = await engineA.restoreNow()
+  A('T63 a manual batch restores at most wakeBatch conversations',
+    batch1.ok === true && batch1.restored === 1 && batch1.pending === 1,
+    JSON.stringify(batch1))
+  A('T63 the batch reports what is still pending, so the page can say so',
+    typeof batch1.pending === 'number' && batch1.pending === 1, String(batch1.pending))
+  A('T63 exactly one conversation went back to its original model',
+    (s1.selection.provider === 'zai-coding-cn' && s1.selection.model === 'glm-5.3-flash')
+      !== (s2.selection.provider === 'zai-coding-cn' && s2.selection.model === 'glm-5.4'),
+    JSON.stringify({ s1: s1.selection, s2: s2.selection }))
+
+  // The second batch drains the queue.
+  const batch2 = await engineA.restoreNow()
+  A('T64 a second batch finishes the queue',
+    batch2.ok === true && batch2.restored === 1 && batch2.pending === 0,
+    JSON.stringify(batch2))
+  A('T64 both conversations are back on their own models',
+    s1.selection.provider === 'zai-coding-cn' && s1.selection.model === 'glm-5.3-flash'
+      && s2.selection.provider === 'zai-coding-cn' && s2.selection.model === 'glm-5.4',
+    JSON.stringify({ s1: s1.selection, s2: s2.selection }))
+  A('T64 an empty queue restores nothing and says so',
+    (await engineA.restoreNow()).restored === 0, 'empty queue')
+
+  // The master switch governs the button too: a manual pass must not move
+  // conversations the reader has switched off.
+  const s3 = privateAgent('sm-3', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  aMap.set('sm-3', s3)
+  s3.status = 'idle'
+  s3.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineA.handleFailure('sm-3', { code: 'QUOTA', message: 'plan exhausted' })
+  const demotedBefore = s3.selection.model
+  CFG.conversationModeEnabled = false
+  const offBatch = await engineA.restoreNow()
+  A('T65 the manual batch refuses while the policy is off',
+    offBatch.ok === false && offBatch.restored === 0 && offBatch.reason === 'disabled',
+    JSON.stringify(offBatch))
+  A('T65 and it did not move the conversation',
+    s3.selection.model === demotedBefore, s3.selection.model)
+  CFG.conversationModeEnabled = true
+  engineA.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+// The manual pass must be the SAME pass as the sweep, not a second copy:
+// a reader can see the shared `restoreBatch` helper and that both callers use
+// it. Text pin — the harness cannot call the sweep's internals directly, and
+// the failure mode (two implementations drifting) is a source-shape fact.
+{
+  const engineSrc = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  A('T66 the sweep and the manual batch share one restore pass',
+    /function restoreBatch\(\{ batchSize, healthSeen \}\)/.test(engineSrc)
+      // Either spelling — a bare local (`batchSize,`) or an inline read
+      // (`batchSize: config().wakeBatch`) — as long as there are exactly the
+      // two callers (the helper's own declaration line is stripped first).
+      && (engineSrc
+        .replace(/function restoreBatch\(\{[^}]*\}\)/, '')
+        .match(/restoreBatch\(\{ batchSize[, :]/g) ?? []).length === 2,
+    'one helper, two callers')
+  A('T66 the manual batch caps itself at the configured batch size',
+    // The cap is read fresh AFTER the health await and travels to the pass as
+    // `batchSize` — the same number the answer reports.
+    /const batchSize = config\(\)\.wakeBatch/.test(engineSrc)
+      && /const result = restoreBatch\(\{ batchSize, healthSeen \}\)/.test(engineSrc)
+      && /pending: after\.pending,\s*\n\s*batchSize,/.test(engineSrc),
+    'capped at wakeBatch')
+  A('T66 the manual batch observes health before it claims recovery',
+    /const healthSeen = await planHealthy\(\)/.test(engineSrc)
+      && /healthSeen\s*\n?\s*\? 'The plan is back/.test(engineSrc.replace(/\s+/g, ' ')),
+    'health observed first')
+  A('T66 a parked conversation is never restored by the batch',
+    /if \(waiting\.has\(sessionId\)\) continue/.test(engineSrc),
+    'parked carve-out kept')
+}
+
+// The state route and the batch route are separate from the wake pass: a click
+// on one must not run the other.
+{
+  const hostSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T67 the host exposes a dedicated restore-batch route',
+    /route === '\/conversation-mode\/restore-batch'/.test(hostSrc)
+      // The route must CALL restoreNow — the guard's `typeof engine.restoreNow`
+      // spelling also matches an existence pin, and a route wired to the wake
+      // pass instead would pass it.
+      && /reply\(await engine\.restoreNow\(\)\)/.test(hostSrc),
+    'route present and calling restoreNow')
+  A('T67 the restore route answers engine-unavailable instead of throwing',
+    /typeof engine\.restoreNow !== 'function'[\s\S]{0,240}?engine-unavailable/.test(hostSrc),
+    'degrades without the engine')
+}
+
+// Title enrichment: the status table shows a name, not a raw id.
+{
+  const engineSrc = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  A('T68 the status rows try the host title service first',
+    /ctx\.get\('sessionTitle'\)/.test(engineSrc)
+      && /typeof titles\.get !== 'function'/.test(engineSrc),
+    'title service, feature-detected')
+  A('T68 a missing title degrades to null rather than throwing',
+    /catch \{\s*\/\/ A title is decoration[\s\S]{0,120}?return undefined/.test(engineSrc),
+    'title failure swallowed')
+}
+
+// The page itself must be built from the host's kit, not from hand-drawn CSS.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  A('T69 the client declares the host UI kit as an external',
+    Array.isArray(pkg.dsh?.client?.external)
+      && pkg.dsh.client.external.includes('@deepseek-ai/dsh-client-ui-primitives'),
+    JSON.stringify(pkg.dsh?.client?.external))
+  A('T69 the client requires the kit and degrades when it is absent',
+    /require\("@deepseek-ai\/dsh-client-ui-primitives"\)/.test(clientSrc)
+      && /catch \(e\) \{ primitives = null; \}/.test(clientSrc),
+    'guarded require')
+  A('T69 the page renders the host Switch and SegmentedControl',
+    /h\(kit\.Switch, \{/.test(clientSrc)
+      && /h\(kit\.SegmentedControl, \{/.test(clientSrc),
+    'kit controls used')
+  A('T69 the picker is the host Menu, not a self-drawn listbox',
+    /h\(kit\.Menu, \{/.test(clientSrc)
+      && !/role", "listbox"/.test(clientSrc),
+    'host menu')
+  A('T69 the page offers a manual batch button separate from the wake button',
+    /id: "mfx-cm-restore"/.test(clientSrc)
+      && /id: "mfx-cm-wake"/.test(clientSrc),
+    'two distinct actions')
+  A('T69 the manual button posts to the restore route, not the wake route',
+    /runAction\("\/conversation-mode\/restore-batch", describeRestore\)/.test(clientSrc)
+      && /runAction\("\/conversation-mode\/wake-all", describeWake\)/.test(clientSrc),
+    'routes not crossed')
+  A('T69 the live state is read from the engine snapshot, not recomputed',
+    /engine\.restore/.test(clientSrc) && /restore\.pending/.test(clientSrc),
+    'snapshot read')
+}
+
+// The status page must not offer a switch the engine will refuse: the button is
+// disabled while nothing is pending, and while the policy is off.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('T70 the manual batch button is disabled when nothing is pending',
+    /disabled: busy \|\| !form\.enabled \|\| pending === 0/.test(clientSrc),
+    'disabled on empty queue')
+  A('T70 the state block distinguishes pending from wait-queue conversations',
+    /restore\.parked/.test(clientSrc) && /engine\.waiting/.test(clientSrc),
+    'pending vs parked')
+}
+
+
+// A conversation the USER moved while its episode was open must be left where
+// the user put it — the batch closes the episode but must not re-impose the
+// original route over the user's choice — and the answer must say so, so the
+// page can explain a count that did not move.
+{
+  CFG.conversationModeWakeBatch = 1
+  const aMap2 = new Map()
+  const ctxB = {
+    get: (n) => (n === 'agents' ? { get: id => aMap2.get(id), list: () => [...aMap2.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(ctxB, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB = installConversationMode(ctxB, ctxB.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const u1 = privateAgent('um-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  aMap2.set('um-1', u1)
+  u1.status = 'idle'
+  u1.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineB.handleFailure('um-1', { code: 'QUOTA', message: 'plan exhausted' })
+  // The conversation was ON the lane head when it failed, so the demotion
+  // correctly skipped past it to the next member instead of bouncing back
+  // onto the route that just failed.
+  A('T71 precondition: the conversation was demoted down the lane',
+    u1.selection.provider === 'celestia' && u1.selection.model === 'deepseek-v4.1-flash-1017',
+    JSON.stringify(u1.selection))
+  // The user moves it off the lane themselves, mid-episode.
+  u1.model.select({ provider: 'kimi-coding', model: 'k3.1-pro' })
+  // The plan comes back; the batch runs.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const moved = await engineB.restoreNow()
+  A('T71 the user-moved conversation is left where the user put it',
+    u1.selection.provider === 'kimi-coding' && u1.selection.model === 'k3.1-pro',
+    JSON.stringify({ selection: u1.selection, result: moved }))
+  A('T71 the answer accounts the move separately, not as a restore',
+    moved.movedByUser === 1 && moved.restored === 0,
+    JSON.stringify(moved))
+  A('T71 the episode is closed: a further batch has nothing pending',
+    moved.pending === 0 && (await engineB.restoreNow()).restored === 0,
+    JSON.stringify(moved))
+  engineB.dispose()
+  planWindows = {}
+}
+
+
+// A demoted conversation that ALSO parked (its lane ran out on a second quota
+// failure) is the wake loop's, and the snapshot must say so: counting it as
+// "pending restore" would promise a switch the manual batch will not make —
+// the batch skips parked rows on purpose.
+{
+  CFG.conversationModeWakeBatch = 1
+  const aMap3 = new Map()
+  const ctxC = {
+    get: (n) => (n === 'agents' ? { get: id => aMap3.get(id), list: () => [...aMap3.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(ctxC, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxC.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineC = installConversationMode(ctxC, ctxC.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const p1 = privateAgent('pm-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  aMap3.set('pm-1', p1)
+  p1.status = 'idle'
+  p1.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  // First failure: demoted down the lane (it was on the head).
+  await engineC.handleFailure('pm-1', { code: 'QUOTA', message: 'plan exhausted' })
+  A('T72 precondition: demoted onto the lane tail',
+    p1.selection.provider === 'celestia', JSON.stringify(p1.selection))
+  // Second failure at the tail: the lane is exhausted, so it parks.
+  await engineC.handleFailure('pm-1', { code: 'QUOTA', message: 'plan exhausted' })
+  const snapC = engineC.inspect()
+  A('T72 a twice-failed conversation is demoted AND parked',
+    snapC.restore.parked === 1 && snapC.restore.pending === 0,
+    JSON.stringify(snapC.restore))
+  A('T72 the row itself says it is waiting',
+    snapC.restore.rows.length === 1 && snapC.restore.rows[0].waiting === true,
+    JSON.stringify(snapC.restore.rows))
+  // And the manual batch genuinely cannot reach it: with the plan healthy, a
+  // batch restores nothing while the only episode is parked.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const parkedBatch = await engineC.restoreNow()
+  A('T72 the manual batch leaves the parked conversation alone',
+    parkedBatch.restored === 0 && parkedBatch.pending === 0,
+    JSON.stringify(parkedBatch))
+  A('T72 its selection is untouched by the batch',
+    p1.selection.provider === 'celestia', JSON.stringify(p1.selection))
+  engineC.dispose()
+  planWindows = {}
+}
+
+
+// T71b/T73: the two no-op/failure branches of the restore pass are distinct,
+// and each is pinned separately. T71 pins the third-route move (movedByUser);
+// these pin the move-BACK case (alreadyThere, not movedByUser) and the thrown
+// switch (failed, episode stays open).
+{
+  CFG.conversationModeWakeBatch = 5
+  const aMap4 = new Map()
+  const ctxD = {
+    get: (n) => (n === 'agents' ? { get: id => aMap4.get(id), list: () => [...aMap4.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(ctxD, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD = installConversationMode(ctxD, ctxD.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+
+  // --- T71b: the user already put it back themselves -----------------------
+  const b1 = privateAgent('tb-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  aMap4.set('tb-1', b1)
+  b1.status = 'idle'
+  b1.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineD.handleFailure('tb-1', { code: 'QUOTA', message: 'plan exhausted' })
+  b1.model.select({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }) // back to the original
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  // The one nudge so far is the demotion's own "continuing on a backup" note;
+  // the batch must add no second message to a conversation that needs nothing.
+  const nudgesBefore = b1.followed.length
+  const backBatch = await engineD.restoreNow()
+  A('T71b a conversation the user already returned counts as alreadyThere, not movedByUser',
+    backBatch.alreadyThere === 1 && backBatch.movedByUser === 0 && backBatch.restored === 0,
+    JSON.stringify(backBatch))
+  A('T71b it sits on its original model and the batch added no nudge',
+    b1.selection.provider === 'zai-coding-cn' && b1.selection.model === 'glm-5.3-flash'
+      && b1.followed.length === nudgesBefore,
+    JSON.stringify({ selection: b1.selection, nudges: [nudgesBefore, b1.followed.length] }))
+  A('T71b the episode is closed (no row left pending)',
+    backBatch.pending === 0, JSON.stringify(backBatch))
+
+  // --- T73: a thrown switch is a FAILURE, not "already there" --------------
+  const f1 = {
+    session: fakeSession('tf-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [],
+    model: {
+      current: () => ({ ...f1.selection }),
+      select(next) {
+        if (f1.model.__fail) throw new Error('select failed (test)')
+        f1.selection = { ...next }
+        f1.selected.push({ ...next })
+      },
+    },
+    followup(message) { f1.followed.push(message) },
+  }
+  aMap4.set('tf-1', f1)
+  f1.status = 'idle'
+  f1.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineD.handleFailure('tf-1', { code: 'QUOTA', message: 'plan exhausted' })
+  A('T73 precondition: the conversation was demoted despite the failing route later',
+    f1.selection.provider === 'celestia', JSON.stringify(f1.selection))
+  const appendedBefore = appended.filter(r => r.id === 'tf-1').length
+  f1.model.__fail = true
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const failBatch = await engineD.restoreNow()
+  A('T73 a thrown switch is reported as failed, never as alreadyThere',
+    failBatch.failed === 1 && failBatch.alreadyThere === 0 && failBatch.restored === 0,
+    JSON.stringify(failBatch))
+  A('T73 the episode STAYS open: the row is still pending in the snapshot',
+    failBatch.pending === 1 && engineD.inspect().restore.rows.some(r => r.sessionId === 'tf-1'),
+    JSON.stringify(engineD.inspect().restore))
+  A('T73 the durable record was not retired by the failed pass',
+    appended.filter(r => r.id === 'tf-1' && r.type === 'plugin:conversation-mode/retired').length === 0
+      && appended.filter(r => r.id === 'tf-1').length === appendedBefore,
+    JSON.stringify(appended.filter(r => r.id === 'tf-1').map(r => r.type)))
+  A('T73 it is still on the metered model, so quota keeps burning visibly',
+    f1.selection.provider === 'celestia', JSON.stringify(f1.selection))
+  engineD.dispose()
+  planWindows = {}
   CFG.conversationModeWakeBatch = 1
 }
 

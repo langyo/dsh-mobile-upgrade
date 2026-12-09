@@ -1,5 +1,16 @@
 window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	var React = require("react");
+	// The host's own UI kit, declared in package.json's `dsh.client.external`.
+	// Reusing it is what keeps this plugin's settings page looking like a
+	// settings page instead of a lookalike: Switch, Menu, Button, Input, Tag,
+	// SegmentedControl and the icon set are the SAME components the Host's own
+	// pages render, with the same measurements and the same theme tokens.
+	//
+	// Resolved defensively: a host that does not serve the module gets a
+	// degraded page (plain controls) rather than a plugin that fails to load —
+	// every other feature here is independent of this one.
+	var primitives = null;
+	try { primitives = require("@deepseek-ai/dsh-client-ui-primitives"); } catch (e) { primitives = null; }
 	var inject = ["slots", "sessions", "remote", "remote.settings", "remote.session"];
 	/* faces beyond this list are read through the optional ctx.get() lookup —
 	   never declared in `inject` and never touched as bare properties: a
@@ -23,7 +34,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// The build this bundle is. Kept in step with package.json by
 	// scripts/check-manifest.js, and surfaced in the settings row plus the
 	// self-update banner below so a device can always say what it runs.
-	var BUILD = "0.10.1";
+	var BUILD = "0.11.0";
 
 	// Most of what this plugin renders lives inside native host slots; the
 	// documented exceptions are the connection chip and card, the self-update
@@ -3131,69 +3142,161 @@ function mfxTr(hans, hant, en) {
 				}
 			} catch (e) {}
 		}
-		// ---------- 16. conversation mode — the fallback lane editor ----------
+		// ---------- 16. conversation mode — the fallback-lane page ----------
 		// The host half (lib/conversation-mode.js) applies one plan-exhaustion
-		// policy to every conversation and reads its fallback lane from the
-		// `conversationModeLane` field: `provider/model[/effort]` per line,
-		// highest priority first. The ORDER is the whole content of that field,
-		// which is exactly what a text box in the native Settings form cannot
-		// express — so the General tab row opens a lane editor: rows are
-		// draggable (HTML5 drag for a mouse, pointer events for touch, which
-		// gets no native drag) and every row also carries ↑ / ↓ buttons,
-		// because a drag is not an accessible reordering gesture: a keyboard,
-		// screen-reader or motor-impaired user needs a control that moves one
-		// entry by one position.
+		// policy to every conversation. This page owns three blocks that belong
+		// together:
 		//
-		// The panel is plain DOM for the reason the connection card is: it must
-		// keep working while the host's own React tree is frozen, and it
-		// outlives the settings row's unmount when the tab is switched.
+		//   1. the policy (on/off, fall back or pause),
+		//   2. the fallback lane, whose ORDER is the whole content of the
+		//      setting and so needs drag AND ↑/↓ (a drag is not an accessible
+		//      reordering gesture), and
+		//   3. the live state of the restore side — which conversations are
+		//      sitting on a metered model, which are parked, and a button that
+		//      returns ONE batch now instead of waiting for the next sweep.
 		//
-		// Writes go through the settings namespace the host half reads
-		// (`ctx.remote.settings.update`) carrying the revision describe() last
-		// returned, so a concurrent edit is refused by the host instead of
-		// clobbered. Only when that face is missing or refuses — an older host,
-		// or a profile whose settings document is read-only — does the lane
-		// fall back to `window.localStorage["mfx-conversation-lane"]`, which
-		// this editor reads back but the host half cannot see.
+		// Everything is rendered from the HOST'S OWN UI kit
+		// (`@deepseek-ai/dsh-client-ui-primitives`, declared in package.json's
+		// `dsh.client.external`). That is the point of this rewrite: hand-drawn
+		// controls never matched the settings page they sit in — wrong type
+		// scale, a picker with two nested borders, a popup that looked nothing
+		// like the Host's menus. Switch, SegmentedControl, Button, Input, Menu,
+		// Tag and the icon set are the very components the Host's own pages
+		// render, with the same measurements and the same theme tokens.
+		//
+		// Degrading, not failing: a Host that does not serve the kit yields
+		// `primitives === null`, and every control falls back to a plain
+		// element with the same props contract. The engine — and the twelve
+		// other features in this bundle — keep working either way.
 		if (flag("conversationmode", true)) {
 			var cmT = function (zh, hant, en) {
 				return mfxTr(zh, hant, en);
 			};
-			// Only written when the settings write face is unavailable; see the
-			// comment above and cmPersistLocal below.
+			/** Device mirror, written only when the Host refuses a lane write. */
 			var CM_LOCAL_KEY = "mfx-conversation-lane";
-			// True once a write was REFUSED: the mirror then holds entries the
-			// host does not know about, and it — not the namespace — is this
-			// device's truth until a write is accepted again.
-			var cmLocalOnly = false;
-			// While the panel is open, how often the read-only engine state is
-			// re-read. Never below 1s: this is a status block, not a dashboard.
+			/** While the page is mounted, how often the engine state is re-read. */
 			var CM_STATE_MS = 5000;
-			// One lane entry: `provider/model`, or `provider/model/effort`. No
-			// whitespace and no empty part, which is also how the host half
-			// splits it, so an entry the editor accepts is one the engine keeps.
+			/** One lane entry: `provider/model`, or `provider/model/effort`. */
 			var CM_ENTRY_RE = /^[^\s\/]+\/[^\s\/]+(?:\/[^\s\/]+)?$/;
-			var cmLane = [];
-			var cmOpen = false;
-			var cmDisposed = false;
-			var cmTimer = null;
-			var cmDragFrom = -1;
-			var cmDropAt = -1;
-			var cmPointerBound = false;
+			/** A refused lane write is outstanding: the mirror beats the poll. */
+			var cmLocalOnly = false;
 
-			// ----- storage: the field the host half parses -----
-			// Two entries are the same lane member when provider and model match:
-			// the effort modifies that member, it does not make a second one (the
-			// host half dedupes on the same pair).
+			// ---- the Host UI kit, or a same-contract stand-in ----------------
+			//
+			// One object, resolved once. `degraded` records which one we got:
+			// the real Host components when the module table serves them, or a
+			// plain-element stand-in with the same props contract when it does
+			// not. Callers never branch on it — every control works either way.
+			//
+			// NEVER null: a kit missing any of the three structural components
+			// (Switch / Button / SegmentedControl) yields the degraded kit —
+			// same-contract plain elements themed through the Host's tokens —
+			// because `degraded` is a fact to carry, not a reason to crash. A
+			// null here would take the whole settings section down with a
+			// TypeError from the first `kit.Switch` read, which is the opposite
+			// of the degradation this page promises.
+			var cmKit = (function () {
+				var h = React.createElement;
+				var kit = primitives === null || primitives === undefined ? {} : primitives;
+				var has = function (name) { return typeof kit[name] === "function"; };
+				var complete = has("Switch") && has("Button") && has("SegmentedControl");
+				// The kit resolves from the shell's static module table, not from
+				// node_modules — a node-side `require.resolve` MISSING here proves
+				// nothing about the browser. But resolution is a runtime fact the
+				// source-level gates cannot pin, so the degradation says its name:
+				// this line in the console is the observable half of that contract.
+				try {
+					console.info("[dsh-mobile-upgrade] host UI kit " + (complete ? "resolved" : "UNAVAILABLE — plain fallback controls"));
+				} catch (e) {}
+				var iconNames = [
+					"IconDragHandleOutlineRegular", "IconChevronUpOutlineRegular",
+					"IconChevronDownOutlineRegular", "IconCloseOutlineRegular",
+					"IconRefreshOutlineRegular", "IconClockOutlineRegular",
+					"IconPlanOutlineRegular",
+				];
+				if (!complete) {
+					// Degraded kit: plain elements with the same props contract
+					// (checked/onChange, disabled/onClick/children, value/options/
+					// onChange/label). Icons are null so the page's existing
+					// `=== null` fallbacks (text glyphs) kick in.
+					var icons0 = {};
+					iconNames.forEach(function (name) { icons0[name] = null; });
+					return {
+						degraded: true,
+						Switch: function (p) {
+							return h("input", {
+								type: "checkbox", checked: p.checked === true,
+								disabled: p.disabled === true, "aria-label": p.label,
+								onChange: function () { p.onChange(p.checked !== true); },
+							});
+						},
+						Button: function (p) {
+							return h("button", {
+								type: "button", disabled: p.disabled === true,
+								onClick: p.onClick, className: p.className, id: p.id,
+							}, p.children);
+						},
+						SegmentedControl: function (p) {
+							return h("select", {
+								id: p.id, value: p.value, "aria-label": p.label,
+								disabled: p.disabled === true,
+								onChange: function (e) { p.onChange(e.target.value); },
+							}, p.options.map(function (o) {
+								return h("option", { key: o.value, value: o.value }, o.label);
+							}));
+						},
+						Input: null,
+						Menu: null,
+						Tag: null,
+						icons: icons0,
+						tag: function (tone, text) {
+							return h("span", { "data-mfx-tag": tone, style: { fontSize: "11px", opacity: 0.8 } }, text);
+						},
+					};
+				}
+				var icons = {};
+				iconNames.forEach(function (name) { icons[name] = has(name) ? kit[name] : null; });
+				return {
+					degraded: false,
+					Switch: kit.Switch,
+					Button: kit.Button,
+					SegmentedControl: kit.SegmentedControl,
+					Input: has("Input") ? kit.Input : null,
+					Menu: has("Menu") ? kit.Menu : null,
+					Tag: has("Tag") ? kit.Tag : null,
+					icons: icons,
+					/** A Tag that degrades to a bare span, so callers never branch. */
+					tag: function (tone, text) {
+						return has("Tag")
+							? h(kit.Tag, { tone: tone }, text)
+							: h("span", { "data-mfx-tag": tone, style: { fontSize: "11px", opacity: 0.8 } }, text);
+					},
+				};
+			})();
+
+			// ---- storage ---------------------------------------------------
+			/** Two entries are the same route when provider and model match. */
 			function cmEntryKey(entry) {
 				var parts = String(entry).split("/");
 				return (parts[0] || "") + "/" + (parts[1] || "");
 			}
-			// The Host's own config-form controller (`ctx.configForms`). It owns
-			// the namespace snapshot (value, revision, writable) and the write
-			// path, so this plugin does not have to re-derive either — a raw
-			// `settings.update` had to carry a revision by hand and could not
-			// tell a refused write from a stale one.
+			/** The lane in the shape the host half parses. */
+			function cmParseLane(raw) {
+				var out = [];
+				var seen = {};
+				var pieces = (raw === null || raw === undefined ? "" : String(raw)).split(/[\n,]+/);
+				for (var i = 0; i < pieces.length; i++) {
+					var entry = pieces[i].trim();
+					if (entry.length === 0) continue;
+					if (!CM_ENTRY_RE.test(entry)) continue;
+					var key = cmEntryKey(entry);
+					if (seen[key] === true) continue;
+					seen[key] = true;
+					out.push(entry);
+				}
+				return out;
+			}
+			/** The config-form face, when this Host serves one (read-only here). */
 			function cmForm() {
 				try {
 					var forms = typeof ctx.get === "function" ? ctx.get("configForms") : null;
@@ -3206,25 +3309,14 @@ function mfxTr(hans, hant, en) {
 				if (form === null || typeof form.getSnapshot !== "function") return null;
 				try { return form.getSnapshot() || null; } catch (e) { return null; }
 			}
-			// Value of one field: the form snapshot first, then the namespace
-			// mirror the older path used.
+			/** One field's value: the form snapshot, then the namespace mirror. */
 			function cmField(key, fallback) {
 				var snap = cmSnapshot();
 				var value = snap && snap.value ? snap.value[key] : undefined;
 				if (value === undefined && namespaceFlags) value = namespaceFlags[key];
 				return value === undefined ? fallback : value;
 			}
-			// One write path for every field on this page.
-			function cmWrite(key, value) {
-				var form = cmForm();
-				if (form !== null && typeof form.set === "function") {
-					var pending;
-					try { pending = form.set(key, value); } catch (e) { pending = null; }
-					if (pending && typeof pending.then === "function") return pending;
-					return Promise.resolve(true);
-				}
-				return cmWriteLegacy(key, value);
-			}
+			/** The lane the host half should be using right now. */
 			function cmReadLane() {
 				var raw = null;
 				try {
@@ -3234,57 +3326,25 @@ function mfxTr(hans, hant, en) {
 				} catch (e) { raw = null; }
 				// Prefer the mirror while a refused write is outstanding: the
 				// namespace value is the OLD lane, and reading it would drop the
-				// entries the user just added (silently, every 4 s poll).
+				// entries the user just added — silently, every 4 s poll.
 				if (cmLocalOnly || raw === null) {
 					try {
 						var local = window.localStorage.getItem(CM_LOCAL_KEY);
-						if (local !== null) raw = local;
+						if (local !== null && local !== undefined) raw = local;
 					} catch (e) {}
 				}
-				var out = [];
-				var seen = {};
-				var pieces = (raw === null ? "" : String(raw)).split("\n");
-				for (var i = 0; i < pieces.length; i++) {
-					var entry = pieces[i].trim();
-					if (entry.length === 0) continue;
-					if (!CM_ENTRY_RE.test(entry)) continue;
-					var key = cmEntryKey(entry);
-					if (seen[key] === true) continue;
-					seen[key] = true;
-					out.push(entry);
-				}
-				return out;
+				return cmParseLane(raw);
 			}
-			function cmPersistLocal(text) {
-				cmLocalOnly = true;
-				try { window.localStorage.setItem(CM_LOCAL_KEY, text); } catch (e) {}
-				cmNotice(cmT(
-					"已保存在本设备：宿主设置写入不可用，服务端读不到这条降级路线。",
-					"已儲存在本裝置：宿主設定寫入不可用，服務端讀不到這條降級路線。",
-					"Saved on this device only — the host settings write is unavailable, so the host half cannot read this lane."));
-			}
-			// No config-form face (an older Host): keep the edit on this device
-			// and say so, rather than pretending it reached the server.
-			function cmWriteLegacy(key, value) {
-				if (key === "conversationModeLane" && typeof value === "string") {
-					cmPersistLocal(value);
-					return Promise.resolve(false);
-				}
-				cmNotice(cmT(
-					"宿主设置写入不可用，此项未保存。",
-					"宿主設定寫入不可用，此項未儲存。",
-					"Host settings are unavailable, so this change was not saved."));
-				return Promise.resolve(false);
-			}
-
-			// One entry point for every field on this page.
-			//
-			// The write goes through `remote.settings.update` — the path this
-			// plugin already used for the lane and which the running Host
-			// accepted. `configForms` stays a READ source only: its `set()`
-			// resolves without persisting on this deployment, so driving the
-			// UI from it left the switch snapping back.
-			function cmCommitField(key, value) {
+			/**
+			 * Write one settings field through the Host.
+			 *
+			 * `remote.settings.update` is the path this plugin already ships and
+			 * the running Host accepts; `configForms` stays a READ source (its
+			 * `set()` resolves without persisting on this deployment, which made
+			 * the switch snap back).
+			 * @returns a promise settling to whether the Host accepted it.
+			 */
+			function cmWrite(key, value) {
 				var pending = null;
 				try {
 					if (ctx.remote && ctx.remote.settings
@@ -3295,1037 +3355,688 @@ function mfxTr(hans, hant, en) {
 					}
 				} catch (e) { pending = null; }
 				if (!pending || typeof pending.then !== "function") {
-					return Promise.resolve(cmNoteRefused(key, value));
+					return Promise.resolve({ ok: false, offline: true, value: value });
 				}
-				return pending.then(function (res) {
+				return Promise.resolve(pending).then(function (res) {
 					if (res && res.ok) {
-						cmNotice("");
 						// Accepted: the namespace is the truth again.
 						cmLocalOnly = false;
 						try { window.localStorage.removeItem(CM_LOCAL_KEY); } catch (e) {}
 						try { loadNamespaceFlags(); } catch (e) {}
-						return true;
+						return { ok: true, offline: false };
 					}
-					return cmNoteRefused(key, value);
-				}, function () { return cmNoteRefused(key, value); });
-			}
-			function cmNoteRefused(key, value) {
-				if (key === "conversationModeLane" && typeof value === "string") {
-					cmPersistLocal(value);
-				} else {
-					// A switch or mode the Host would not store must not look
-					// accepted: revert the control and say why.
-					cmNotice(cmT(
-						"宿主拒绝写入，改动未保存。",
-						"宿主拒絕寫入，改動未儲存。",
-						"The Host refused the write, so nothing was saved."));
-					try { cmApplyPolicyState(); } catch (e) {}
-				}
-				return false;
-			}
-
-			// ----- the list -----
-			function cmSwap(from, to) {
-				if (from < 0 || to < 0 || from === to) return false;
-				if (from >= cmLane.length || to >= cmLane.length) return false;
-				var moved = cmLane.splice(from, 1)[0];
-				cmLane.splice(to, 0, moved);
-				return true;
-			}
-			function cmCommit() {
-				cmRenderRows();
-				cmCommitField("conversationModeLane", cmLane.join("\n"));
-			}
-			function cmNotice(text) {
-				cmNote.textContent = text || "";
-				cmNote.setAttribute("data-on", text ? "1" : "0");
-			}
-			function cmIndexAt(x, y) {
-				var el = typeof document.elementFromPoint === "function"
-					? document.elementFromPoint(x, y) : null;
-				if (!el || typeof el.closest !== "function") return -1;
-				var rowEl = el.closest("[data-mfx-cm-index]");
-				if (!rowEl || typeof cmList.contains !== "function" || !cmList.contains(rowEl)) return -1;
-				var at = parseInt(rowEl.getAttribute("data-mfx-cm-index"), 10);
-				return isNaN(at) ? -1 : at;
-			}
-			// The drag visual: the entry being moved is dimmed, the row it would
-			// land on is outlined. Painted on the existing nodes, never a
-			// re-render — an HTML5 drag dies with its source element, so the
-			// rows must survive from dragstart to dragend.
-			function cmPaintDrag(target) {
-				// Element children only (the list holds nothing else), so the
-				// index here is the lane index the buttons and the drop target
-				// already agree on.
-				var rows = cmList.children;
-				if (!rows) return;
-				for (var i = 0; i < rows.length; i++) {
-					var el = rows[i];
-					if (!el || typeof el.removeAttribute !== "function") continue;
-					el.removeAttribute("data-cm-drop");
-					if (i === cmDragFrom) el.setAttribute("data-cm-drag", "1");
-					else el.removeAttribute("data-cm-drag");
-					if (target !== null && i === target && i !== cmDragFrom) {
-						el.setAttribute("data-cm-drop", "1");
-					}
-				}
-			}
-			function cmUnbindPointer() {
-				if (!cmPointerBound) return;
-				cmPointerBound = false;
-				document.removeEventListener("pointermove", cmOnPointerMove, { passive: true });
-				document.removeEventListener("pointerup", cmOnPointerUp, true);
-				document.removeEventListener("pointercancel", cmOnPointerUp, true);
-			}
-			function cmEndDrag() {
-				cmDragFrom = -1;
-				cmDropAt = -1;
-				cmUnbindPointer();
-				cmPaintDrag(null);
-			}
-			function cmFinishDrag() {
-				if (cmDragFrom < 0) return;
-				cmEndDrag();
-				// The pointer path reorders live, so the order on screen is
-				// already the new order: persist it rather than silently
-				// reverting a move the user just watched happen.
-				cmCommit();
-			}
-			// Touch has no HTML5 drag. The pointer listeners live on the
-			// document, not on the handle, so the gesture survives the row
-			// being replaced by the live re-render; they are added on
-			// pointerdown and always removed by cmEndDrag, so a closed panel
-			// leaves nothing on the page.
-			function cmOnPointerMove(e) {
-				if (cmDragFrom < 0) return;
-				var at = cmIndexAt(e.clientX, e.clientY);
-				if (at < 0 || at === cmDragFrom) return;
-				if (!cmSwap(cmDragFrom, at)) return;
-				cmDragFrom = at;
-				cmDropAt = at;
-				cmRenderRows();
-			}
-			function cmOnPointerUp() {
-				cmFinishDrag();
-			}
-			function cmRow(index) {
-				var entry = cmLane[index];
-				var row = document.createElement("div");
-				row.className = "mfx-cm-row";
-				row.setAttribute("data-mfx-cm-index", String(index));
-				row.setAttribute("draggable", "true");
-				var handle = document.createElement("span");
-				handle.className = "mfx-cm-handle";
-				handle.setAttribute("aria-hidden", "true");
-				handle.setAttribute("title", cmT("拖动调整顺序", "拖動調整順序", "Drag to reorder"));
-				handle.textContent = "⠿";
-				var rank = document.createElement("span");
-				rank.className = "mfx-cm-rank";
-				rank.textContent = String(index + 1);
-				var route = document.createElement("span");
-				route.className = "mfx-cm-route";
-				route.textContent = entry;
-				route.setAttribute("title", entry);
-				var actions = document.createElement("span");
-				actions.className = "mfx-cm-actions";
-				var up = document.createElement("button");
-				up.type = "button";
-				up.className = "mfx-cm-btn";
-				up.textContent = "↑";
-				up.setAttribute("aria-label", cmT("上移 ", "上移 ", "Move up ") + entry);
-				if (index === 0) up.disabled = true;
-				var down = document.createElement("button");
-				down.type = "button";
-				down.className = "mfx-cm-btn";
-				down.textContent = "↓";
-				down.setAttribute("aria-label", cmT("下移 ", "下移 ", "Move down ") + entry);
-				if (index === cmLane.length - 1) down.disabled = true;
-				var del = document.createElement("button");
-				del.type = "button";
-				del.className = "mfx-cm-btn";
-				del.textContent = "✕";
-				del.setAttribute("aria-label", cmT("删除 ", "刪除 ", "Remove ") + entry);
-				up.addEventListener("click", function () {
-					if (cmSwap(index, index - 1)) cmCommit();
-				});
-				down.addEventListener("click", function () {
-					if (cmSwap(index, index + 1)) cmCommit();
-				});
-				del.addEventListener("click", function () {
-					cmLane.splice(index, 1);
-					cmCommit();
-				});
-				row.addEventListener("dragstart", function (e) {
-					cmDragFrom = index;
-					cmDropAt = index;
-					try {
-						if (e.dataTransfer) {
-							e.dataTransfer.effectAllowed = "move";
-							e.dataTransfer.setData("text/plain", String(index));
-						}
-					} catch (err) {}
-					cmPaintDrag(null);
-				});
-				row.addEventListener("dragend", function () {
-					// A cancelled drag (Esc, or dropped outside the list) lands
-					// here with the order untouched.
-					cmEndDrag();
-					cmRenderRows();
-				});
-				handle.addEventListener("pointerdown", function (e) {
-					// A mouse press also starts the browser's own HTML5 drag
-					// above; running both would move the entry twice per
-					// gesture. Touch and pen have no native drag, so only those
-					// pointer types take this path.
-					if (e.pointerType === "mouse") return;
-					if (cmDragFrom >= 0) return;
-					cmDragFrom = index;
-					cmDropAt = index;
-					if (!cmPointerBound) {
-						cmPointerBound = true;
-						// passive: the gesture must not block scrolling of the
-						// list itself; touch-action:none on the handle is what
-						// stops the page panning under a drag.
-						document.addEventListener("pointermove", cmOnPointerMove, { passive: true });
-						document.addEventListener("pointerup", cmOnPointerUp, true);
-						document.addEventListener("pointercancel", cmOnPointerUp, true);
-					}
-					cmPaintDrag(null);
-				});
-				actions.appendChild(up);
-				actions.appendChild(down);
-				actions.appendChild(del);
-				row.appendChild(handle);
-				row.appendChild(rank);
-				row.appendChild(route);
-				row.appendChild(actions);
-				return row;
-			}
-			function cmRenderRows() {
-				while (cmList.firstChild) cmList.removeChild(cmList.firstChild);
-				cmEmpty.style.display = cmLane.length === 0 ? "block" : "none";
-				for (var i = 0; i < cmLane.length; i++) cmList.appendChild(cmRow(i));
-			}
-			// ---- model catalog -> the picker ----------------------------------
-			//
-			// Routes come from the Host's own catalog, the same one the model
-			// selector reads (`remote.session.modelCatalog`). Groups expose
-			// `{id,name,models:[{id,name}]}`, so the picker can show readable
-			// names while the payload stays `provider/model`.
-			var cmCatalog = null;
-			var cmCatalogBusy = false;
-			function cmFillPick() {
-				if (cmCatalog === null) return;
-				var items = [];
-				for (var g = 0; g < cmCatalog.length; g++) {
-					var group = cmCatalog[g];
-					if (group.models.length === 0) continue;
-					for (var m = 0; m < group.models.length; m++) {
-						var model = group.models[m];
-						items.push({
-							value: group.id + "/" + model.id,
-							label: model.name || model.id,
-							group: group.name || group.id,
-						});
-					}
-				}
-				cmPick.setItems(items);
-				cmPick.root.setAttribute("data-ready", items.length > 0 ? "1" : "0");
-			}
-			function cmLoadCatalog() {
-				if (cmCatalogBusy || cmCatalog !== null) return;
-				cmCatalogBusy = true;
-				// The host half owns the LLM runtime, so it answers this; the
-				// client's `remote.session` face is one more dependency that can
-				// be absent or still connecting when the page opens.
-				fetch(ROUTE_PREFIX + "/conversation-mode/models", { credentials: "same-origin" })
-					.then(function (res) { return res.ok ? res.json() : null; })
-					.then(function (body) {
-						cmCatalogBusy = false;
-						if (!body || body.ok !== true) return;
-						var groups = body.groups;
-						if (!groups || typeof groups.length !== "number") return;
-						var out = [];
-						for (var i = 0; i < groups.length; i++) {
-							var g = groups[i];
-							if (!g || typeof g.id !== "string") continue;
-							var models = [];
-							var list = g.models || [];
-							for (var j = 0; j < list.length; j++) {
-								var m = list[j];
-								if (m && typeof m.id === "string") {
-									models.push({ id: m.id, name: typeof m.name === "string" ? m.name : m.id });
-								}
-							}
-							out.push({ id: g.id, name: typeof g.name === "string" ? g.name : g.id, models: models });
-						}
-						cmCatalog = out;
-						cmFillPick();
-					})
-					.catch(function () { cmCatalogBusy = false; });
-			}
-
-			function cmAddEntry() {
-				var entry = String(cmInput.value === undefined ? "" : cmInput.value).trim();
-				if (entry.length === 0) return;
-				if (!CM_ENTRY_RE.test(entry)) {
-					cmNotice(cmT(
-						"格式应为 provider/model 或 provider/model/effort",
-						"格式應為 provider/model 或 provider/model/effort",
-						"Use provider/model or provider/model/effort"));
-					return;
-				}
-				var key = cmEntryKey(entry);
-				for (var i = 0; i < cmLane.length; i++) {
-					if (cmEntryKey(cmLane[i]) === key) {
-						cmNotice(cmT(
-							"这条路线已经在列表里了",
-							"這條路線已經在清單裡了",
-							"That route is already in the list"));
-						return;
-					}
-				}
-				cmLane.push(entry);
-				cmInput.value = "";
-				cmNotice("");
-				cmCommit();
-			}
-
-			// ----- the read-only engine state -----
-			// The host half serves its own inspect() face at this route. A host
-			// without it answers 404, and that hides the block instead of
-			// printing zeros: a "0 waiting" that really means "not reported"
-			// would be a lie about a policy that moves conversations around.
-			function cmSetStateVisible(on) {
-				cmState.setAttribute("data-on", on ? "1" : "0");
-			}
-			function cmStateLine(text) {
-				var line = document.createElement("div");
-				line.className = "mfx-cm-stateline";
-				line.textContent = text;
-				line.setAttribute("title", text);
-				cmState.appendChild(line);
-			}
-			function cmRenderState(state) {
-				var children = cmState.childNodes;
-				while (children && children.length > 0) cmState.removeChild(children[0]);
-				var enabled = !state || state.enabled !== false;
-				var mode = state && state.mode === "pause"
-					? cmT("暂停到计划恢复", "暫停到方案恢復", "Pause until the plan resets")
-					: cmT("沿降级路线逐级下移", "沿降級路線逐級下移", "Step down the fallback lane");
-				var waiting = state && state.waiting && state.waiting.length ? state.waiting.length : 0;
-				var demoted = state && state.demoted ? state.demoted : [];
-				var routes = [];
-				for (var i = 0; i < demoted.length && i < 4; i++) {
-					var original = demoted[i] ? demoted[i].original : null;
-					routes.push(original && original.provider && original.model
-						? original.provider + "/" + original.model
-						: "?");
-				}
-				cmStateLine(cmT("策略", "策略", "Policy") + " · "
-					+ (enabled ? mode : cmT("已关闭", "已關閉", "Off")));
-				cmStateLine(cmT("等待中的会话", "等待中的會話", "Conversations waiting") + " · " + waiting);
-				cmStateLine(cmT("已降级（原路线）", "已降級（原路線）", "Demoted (original route)") + " · "
-					+ (demoted.length === 0
-						? cmT("无", "無", "none")
-						: routes.join(", ")
-							+ (demoted.length > routes.length ? " +" + (demoted.length - routes.length) : "")));
-				cmSetStateVisible(true);
-			}
-			function cmRefreshState() {
-				if (!cmOpen) return;
-				var request = null;
-				try {
-					request = fetch(ROUTE_PREFIX + "/conversation-mode/state", { cache: "no-store" });
-				} catch (e) { request = null; }
-				if (!request || typeof request.then !== "function") {
-					cmSetStateVisible(false);
-					return;
-				}
-				request.then(function (res) {
-					if (!res || !res.ok) {
-						cmSetStateVisible(false);
-						return;
-					}
-					var body = null;
-					try { body = res.json(); } catch (e) { body = null; }
-					if (!body || typeof body.then !== "function") {
-						cmSetStateVisible(false);
-						return;
-					}
-					return body.then(function (state) {
-						try { if (cmOpen) cmRenderState(state); } catch (e) {}
-					}, function () {
-						cmSetStateVisible(false);
-					});
+					return { ok: false, offline: false, value: value };
 				}, function () {
-					cmSetStateVisible(false);
-				}).then(null, function () {
-					// Nothing here may surface as an unhandled rejection: this
-					// runs on a 5s tick for as long as the panel is open.
-					cmSetStateVisible(false);
+					return { ok: false, offline: false, value: value };
 				});
 			}
 
-			// ----- the panel -----
-			var cmStyle = document.createElement("style");
-			cmStyle.id = "mfx-cm-style";
-			cmStyle.textContent = [
-				// Surfaces, borders and labels ride the host's theme tokens (the
-				// same pair the connection card uses), so the panel reads as a
-				// native menu surface on a light theme instead of a fixed dark
-				// box; the literals are the pre-theme-host fallback.
-				// In-flow, NOT fixed: the card is the body of a settings SECTION,
-				// so it must sit inside the host's own scroll container. A fixed
-				// layer escapes that container and gets clipped on a phone — the
-				// field report this page exists to fix.
-				// Matches the Host's own settings sections rather than looking
-				// like a panel dropped into a page: no card frame, rows separated
-				// by hairlines, 14px titles and 12px secondary copy (the same
-				// scale DeveloperToolsRow.module.css uses).
-				"#mfx-cm-card { position: static; width: 100%; box-sizing: border-box;",
-				"  display: flex; flex-direction: column; padding: 0; border: none;",
-				"  background: transparent; color: var(--dsw-alias-label-primary);",
-				"  font-family: inherit; font-size: 14px; line-height: 20px; }",
-				"#mfx-cm-card .mfx-cm-head { flex: none; display: flex; align-items: center; gap: 8px; }",
-				"#mfx-cm-card .mfx-cm-title { display: none; }",
-				"#mfx-cm-card .mfx-cm-hint { flex: none; margin: 0 0 4px; font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary); }",
-				"#mfx-cm-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; overflow-y: auto;",
-				"  overscroll-behavior: contain; }",
-				"#mfx-cm-list .mfx-cm-row { display: flex; align-items: center; gap: 12px;",
-				"  padding: 14px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
-				"#mfx-cm-list .mfx-cm-row[data-cm-drop=\"1\"] { box-shadow: inset 0 2px 0 0 var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6); }",
-				"#mfx-cm-list .mfx-cm-row[data-cm-drag=\"1\"] { opacity: .45; }",
-				"#mfx-cm-card .mfx-cm-handle { flex: none; width: 12px; text-align: center; cursor: grab;",
-				"  color: var(--dsw-alias-label-tertiary); touch-action: none;",
-				"  -webkit-user-select: none; user-select: none; }",
-				"#mfx-cm-card .mfx-cm-handle:active { cursor: grabbing; }",
-				"#mfx-cm-card .mfx-cm-rank { display: none; }",
-				"#mfx-cm-card .mfx-cm-route { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden;",
-				"  text-overflow: ellipsis; font-size: 16px; line-height: 24px; }",
-				"#mfx-cm-card .mfx-cm-actions { flex: none; display: inline-flex; gap: 4px; }",
-				"#mfx-cm-card .mfx-cm-btn { flex: none; min-width: 32px; height: 32px; padding: 0 10px;",
-				"  border-radius: 999px; border: none;",
-				"  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12));",
-				"  color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 14px;",
-				"  line-height: 1; cursor: pointer; transition: filter .12s ease; }",
-				"#mfx-cm-card .mfx-cm-btn:hover { filter: brightness(.96); }",
-				"#mfx-cm-card .mfx-cm-btn[disabled] { opacity: .35; cursor: default; }",
-				"#mfx-cm-card .mfx-cm-btn.mfx-cm-primary { padding: 0 18px; height: 40px;",
-				"  font-weight: 500; border-radius: 999px;",
-				"  background: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6);",
-				"  color: var(--dsw-alias-label-on-color, #fff); }",
-				"#mfx-cm-card .mfx-cm-btn.mfx-cm-primary:hover { filter: brightness(1.06); }",
-				"#mfx-cm-card .mfx-cm-empty { padding: 14px 0; font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary);",
-				"  border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
-								// Policy rows above the lane: the same title/description/control
-				// shape the Host's General section uses, so the switch and the
-				// mode read as settings rather than as part of the list.
-								// Self-drawn picker: the field is the same 40px rounded control
-				// the Host uses, and the popup is a plain surface with hairline
-				// separators instead of the un-themeable OS list.
-				"#mfx-cm-card .mfx-cm-picker { position: relative; display: inline-flex; min-width: 0; }",
-				"#mfx-cm-card .mfx-cm-field { display: flex; align-items: center; gap: 8px;",
-				"  box-sizing: border-box; height: 40px; padding: 0 12px 0 14px; width: 100%;",
-				"  border-radius: 10px; border: 0.5px solid var(--dsw-alias-border-l2);",
-				"  background: var(--dsw-alias-bg-layer-2, transparent);",
-				"  color: var(--dsw-alias-label-primary); font-family: inherit; font-size: 14px;",
-				"  cursor: pointer; text-align: left; }",
-				"#mfx-cm-card .mfx-cm-field[data-empty=\"1\"] { color: var(--dsw-alias-label-secondary); }",
-				"#mfx-cm-card .mfx-cm-fieldtext { flex: 1; min-width: 0; white-space: nowrap;",
-				"  overflow: hidden; text-overflow: ellipsis; }",
-				"#mfx-cm-card .mfx-cm-caret { flex: none; opacity: .55; font-size: 11px; line-height: 1; }",
-				"#mfx-cm-card .mfx-cm-listbox { position: absolute; left: 0; right: 0; top: calc(100% + 6px);",
-				"  z-index: 40; max-height: 264px; overflow-y: auto; overscroll-behavior: contain;",
-				"  padding: 6px; border-radius: 12px;",
-				"  border: 0.5px solid var(--dsw-alias-border-l2);",
-				"  background: var(--dsw-alias-bg-layer-2, rgba(30,30,34,.98));",
-				"  box-shadow: var(--dsw-elevation-prominent, 0 10px 30px rgba(0,0,0,.28)); }",
-				"#mfx-cm-card .mfx-cm-group { padding: 8px 8px 4px; font-size: 11px; line-height: 16px;",
-				"  letter-spacing: .02em; color: var(--dsw-alias-label-tertiary); }",
-				"#mfx-cm-card .mfx-cm-option { display: block; width: 100%; box-sizing: border-box;",
-				"  padding: 8px; border: none; border-radius: 8px; background: transparent;",
-				"  color: inherit; font-family: inherit; font-size: 14px; line-height: 20px;",
-				"  text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden;",
-				"  text-overflow: ellipsis; }",
-				"#mfx-cm-card .mfx-cm-option:hover { background: var(--dsw-alias-interactive-bg-hover); }",
-				"#mfx-cm-card #mfx-cm-pick { flex: 0 1 auto; max-width: 44%; min-width: 0; }",
-				// Hidden until the catalog actually offers routes: an empty field
-				// reads as broken, and the media query below would otherwise give
-				// it a whole row on a phone.
-				"#mfx-cm-card #mfx-cm-pick:not([data-ready=\"1\"]) { display: none; }",
-"#mfx-cm-policy { flex: none; }",
-				"#mfx-cm-policy .mfx-cm-prow { display: flex; align-items: center; gap: 16px;",
-				"  padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
-				"#mfx-cm-policy .mfx-cm-pmain { flex: 1; min-width: 0; }",
-				"#mfx-cm-policy .mfx-cm-ptitle { font-size: 16px; line-height: 24px; }",
-				"#mfx-cm-policy .mfx-cm-pdesc { margin-top: 2px; font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary); }",
-				"#mfx-cm-policy .mfx-cm-pctl { flex: none; display: flex; align-items: center; gap: 8px; }",
-				// The Host's own switch: a pill track with a travelling knob.
-				"#mfx-cm-enabled { appearance: none; -webkit-appearance: none; flex: none;",
-				"  width: 44px; height: 26px; border-radius: 999px; border: none; margin: 0;",
-				"  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.28));",
-				"  position: relative; cursor: pointer; transition: background .16s ease; }",
-				"#mfx-cm-enabled::after { content: ''; position: absolute; top: 3px; left: 3px;",
-				"  width: 20px; height: 20px; border-radius: 50%; background: #fff;",
-				"  box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .16s ease; }",
-				"#mfx-cm-enabled:checked { background: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6); }",
-				"#mfx-cm-enabled:checked::after { transform: translateX(18px); }",
-				"#mfx-cm-enabled:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6); outline-offset: 2px; }",
-				// Any select in the card takes the Host's pill shape with our own
-				// chevron: the native arrow cannot be themed and reads as default.
-				"#mfx-cm-card select { appearance: none; -webkit-appearance: none;",
-				"  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),",
-				"    linear-gradient(135deg, currentColor 50%, transparent 50%);",
-				"  background-position: calc(100% - 17px) calc(50% - 2px), calc(100% - 12px) calc(50% - 2px);",
-				"  background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;",
-				"  padding-right: 32px; cursor: pointer; }",
-				"#mfx-cm-policy .mfx-cm-pctl select { min-width: 200px; max-width: 56vw; }",
-				"#mfx-cm-policy[data-off=\"1\"] { opacity: .55; }",
-				// Narrow viewports stack the control under its label, the way the
-				// Host's own settings rows do on a phone: a 200px pill beside a
-				// three-line description clips its own option text.
-				"@media (max-width: 560px) {",
-				"  #mfx-cm-policy .mfx-cm-prow-wide { flex-direction: column; align-items: stretch; gap: 10px; }",
-				"  #mfx-cm-policy .mfx-cm-prow-wide .mfx-cm-pctl { justify-content: flex-start; }",
-				"  #mfx-cm-policy .mfx-cm-pctl select { width: 100%; max-width: none; }",
-				"  #mfx-cm-addrow { flex-wrap: wrap; }",
-				"  #mfx-cm-pick { max-width: none; width: 100%; }",
-				"  #mfx-cm-input { flex: 1 1 100%; }",
-				"}",
-				"#mfx-cm-card[data-lane-idle=\"1\"] #mfx-cm-list,",
-				"#mfx-cm-card[data-lane-idle=\"1\"] #mfx-cm-addwrap { opacity: .45; }",
-"#mfx-cm-addwrap { flex: none; padding: 16px 0 0; }",
-				"#mfx-cm-wakewrap { flex: none; display: flex; align-items: center; gap: 12px;",
-				"  flex-wrap: wrap; padding: 16px 0 0; }",
-				"#mfx-cm-wakewrap #mfx-cm-wake { height: 36px; padding: 0 16px; font-size: 14px; }",
-				"#mfx-cm-wakewrap #mfx-cm-wake[data-busy=\"1\"] { opacity: .6; }",
-				"#mfx-cm-wakeout { flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary); }",
-				"#mfx-cm-addwrap .mfx-cm-addlabel { font-size: 12px; line-height: 18px; margin: 0 0 6px;",
-				"  color: var(--dsw-alias-label-secondary); }",
-				"#mfx-cm-addrow { display: flex; align-items: center; gap: 8px; }",
-				"#mfx-cm-pick, #mfx-cm-input, #mfx-cm-card select { box-sizing: border-box; height: 40px; padding: 0 14px;",
-				"  border-radius: 10px; font-family: inherit; font-size: 14px; line-height: 20px;",
-				"  border: 0.5px solid var(--dsw-alias-border-l2);",
-				"  background: var(--dsw-alias-bg-layer-2, transparent);",
-				"  color: var(--dsw-alias-label-primary); }",
-				"#mfx-cm-pick { flex: 0 1 auto; max-width: 44%; min-width: 0; display: none; }",
-				"#mfx-cm-mode { min-width: 200px; }",
-				"#mfx-cm-pick[data-ready=\"1\"] { display: block; }",
-				"#mfx-cm-input { flex: 1 1 auto; min-width: 0; }",
-				"#mfx-cm-pick:focus-visible, #mfx-cm-input:focus-visible {",
-				"  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4f7cd6);",
-				"  outline-offset: 1px; }",
-				"#mfx-cm-note, #mfx-cm-state { flex: none; font-size: 12px; line-height: 18px;",
-				"  color: var(--dsw-alias-label-secondary); }",
-				"#mfx-cm-note { display: none; padding: 8px 0 0; }",
-				"#mfx-cm-note[data-on=\"1\"] { display: block; }",
-				"#mfx-cm-state { display: none; padding: 12px 0 0;",
-				"  border-top: 0.5px solid var(--dsw-alias-border-l2); margin-top: 14px; }",
-				"#mfx-cm-state[data-on=\"1\"] { display: block; }",
-				"#mfx-cm-state .mfx-cm-stateline { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
-			].join("\n");
-			document.head.appendChild(cmStyle);
+			// ---- the page ---------------------------------------------------
+			function FallbackLanePage() {
+				var h = React.createElement;
+				var kit = cmKit;
 
-			var cmCard = document.createElement("div");
-			cmCard.id = "mfx-cm-card";
-			// Rendered INSIDE the host's settings section, not as a fixed
-			// overlay: the host owns the modal, the scroll container and the
-			// back affordance, so nothing can clip or cover it on a phone.
-			var cmHead = document.createElement("div");
-			cmHead.className = "mfx-cm-head";
-			var cmTitleEl = document.createElement("span");
-			cmTitleEl.id = "mfx-cm-title";
-			cmTitleEl.className = "mfx-cm-title";
-			cmTitleEl.textContent = cmT("降级路线", "降級路線", "Fallback lane");
-			cmHead.appendChild(cmTitleEl);
-			var cmHint = document.createElement("div");
-			cmHint.id = "mfx-cm-hint";
-			cmHint.className = "mfx-cm-hint";
-			cmHint.textContent = cmT(
-				"自上而下即优先级：越靠上越先使用。拖动 ⠿ 或使用 ↑ ↓ 调整顺序。",
-				"由上而下即優先級：越靠上越先使用。拖動 ⠿ 或使用 ↑ ↓ 調整順序。",
-				"Top to bottom is priority — the highest entry is used first. Drag ⠿ or use ↑ ↓ to reorder.");
-			var cmList = document.createElement("div");
-			cmList.id = "mfx-cm-list";
-			var cmEmpty = document.createElement("div");
-			cmEmpty.id = "mfx-cm-empty";
-			cmEmpty.className = "mfx-cm-empty";
-			cmEmpty.textContent = cmT(
-				"还没有配置降级路线：计划用尽时不会有可切换的模型。",
-				"還沒有配置降級路線：方案用盡時不會有可切換的模型。",
-				"No lane configured yet — nothing to step down to when a plan runs out.");
-			// ---- policy rows -------------------------------------------------
-			//
-			// The switch and the mode belong on this page: leaving them in the
-			// plugin config form means a reader who finds the lane list has no
-			// way to see that the whole policy can be turned off or made to
-			// pause instead of falling back.
-			// ---- a self-drawn picker -----------------------------------------
-			//
-			// A native <select> opens an OS list that cannot be themed, which is
-			// what made this page look foreign next to the Host's own controls.
-			// This is the same shape the Host uses: a field-styled button, and a
-			// popup anchored under it with role=listbox semantics.
-			function cmPicker(spec) {
-				var root = document.createElement("div");
-				root.className = "mfx-cm-picker";
-				var field = document.createElement("button");
-				field.type = "button";
-				field.className = "mfx-cm-field";
-				field.setAttribute("aria-haspopup", "listbox");
-				field.setAttribute("aria-expanded", "false");
-				if (spec.label) field.setAttribute("aria-label", spec.label);
-				var text = document.createElement("span");
-				text.className = "mfx-cm-fieldtext";
-				var caret = document.createElement("span");
-				caret.className = "mfx-cm-caret";
-				caret.setAttribute("aria-hidden", "true");
-				caret.textContent = "\u25BE";
-				field.appendChild(text);
-				field.appendChild(caret);
-				var list = document.createElement("div");
-				list.className = "mfx-cm-listbox";
-				list.setAttribute("role", "listbox");
-				list.hidden = true;
-				root.appendChild(field);
-				root.appendChild(list);
-
-				var items = [];
-				var value = null;
-				var open = false;
-
-				function paint() {
-					var shown = null;
-					for (var i = 0; i < items.length; i++) {
-						if (items[i].value === value) shown = items[i];
-					}
-					text.textContent = shown === null ? (spec.placeholder || "") : shown.label;
-					field.setAttribute("data-empty", shown === null ? "1" : "0");
-				}
-				function close() {
-					if (!open) return;
-					open = false;
-					list.hidden = true;
-					field.setAttribute("aria-expanded", "false");
-					document.removeEventListener("pointerdown", onOut, true);
-					document.removeEventListener("keydown", onKey, true);
-				}
-				function onOut(e) {
-					if (root.contains(e.target)) return;
-					close();
-				}
-				function onKey(e) {
-					if (e.key === "Escape") { close(); field.focus(); }
-				}
-				function choose(v) {
-					value = v;
-					paint();
-					close();
-					if (spec.onPick) spec.onPick(v);
-				}
-				function openList() {
-					if (open || items.length === 0) return;
-					open = true;
-					list.hidden = false;
-					field.setAttribute("aria-expanded", "true");
-					document.addEventListener("pointerdown", onOut, true);
-					document.addEventListener("keydown", onKey, true);
-				}
-				field.addEventListener("click", function (e) {
-					e.preventDefault();
-					if (open) close();
-					else openList();
-				});
-
-				return {
-					root: root,
-					setItems: function (next) {
-						items = next.slice();
-						while (list.firstChild) list.removeChild(list.firstChild);
-						var group = null;
-						for (var i = 0; i < items.length; i++) {
-							var item = items[i];
-							if (item.group !== undefined && item.group !== group) {
-								group = item.group;
-								var head = document.createElement("div");
-								head.className = "mfx-cm-group";
-								head.textContent = String(group);
-								list.appendChild(head);
-							}
-							var row = document.createElement("button");
-							row.type = "button";
-							row.className = "mfx-cm-option";
-							row.setAttribute("role", "option");
-							row.setAttribute("data-value", item.value);
-							row.textContent = item.label;
-							row.addEventListener("click", (function (v) {
-								return function () { choose(v); };
-							})(item.value));
-							list.appendChild(row);
-						}
-						if (items.length === 0) close();
-						paint();
-					},
-					setValue: function (v) { value = v; paint(); },
-					value: function () { return value; },
-					close: close,
-					destroy: function () { close(); }
-				};
-			}
-
-			var cmPolicy = document.createElement("div");
-			cmPolicy.id = "mfx-cm-policy";
-
-			function cmPolicyRow(title, desc, control, kind) {
-				var row = document.createElement("div");
-				row.className = "mfx-cm-prow" + (kind === "wide" ? " mfx-cm-prow-wide" : "");
-				var main = document.createElement("div");
-				main.className = "mfx-cm-pmain";
-				var t = document.createElement("div");
-				t.className = "mfx-cm-ptitle";
-				t.textContent = title;
-				var d = document.createElement("div");
-				d.className = "mfx-cm-pdesc";
-				d.textContent = desc;
-				main.appendChild(t);
-				main.appendChild(d);
-				var ctl = document.createElement("div");
-				ctl.className = "mfx-cm-pctl";
-				ctl.appendChild(control);
-				row.appendChild(main);
-				row.appendChild(ctl);
-				return row;
-			}
-
-			var cmEnabled = document.createElement("input");
-			cmEnabled.id = "mfx-cm-enabled";
-			cmEnabled.type = "checkbox";
-			cmEnabled.setAttribute("role", "switch");
-			cmEnabled.setAttribute("aria-label", cmT("套餐耗尽时接管对话", "方案耗盡時接管對話", "Take over when a plan runs out"));
-
-			var cmMode = cmPicker({
-				label: cmT("处理方式", "處理方式", "What happens"),
-				placeholder: cmT("选择…", "選擇…", "Choose…"),
-				onPick: function (v) {
-					cmCommitField("conversationModeStrategy", v);
-					cmApplyPolicyState();
-				},
-			});
-			cmMode.setItems([
-				{ value: "fallback", label: cmT("降级到备份模型", "降級到備份模型", "Fall back to backup") },
-				{ value: "pause", label: cmT("暂停，等待套餐恢复", "暫停，等待方案恢復", "Pause until the plan returns") },
-			]);
-
-			cmPolicy.appendChild(cmPolicyRow(
-				cmT("套餐耗尽时接管对话", "方案耗盡時接管對話", "Take over when a plan runs out"),
-				cmT("关闭后此页的所有规则都不生效。", "關閉後此頁的所有規則都不生效。", "Turned off, nothing on this page applies."),
-				cmEnabled));
-			cmPolicy.appendChild(cmPolicyRow(
-				cmT("处理方式", "處理方式", "What happens"),
-				cmT("降级沿下面路线下滑；暂停则等待套餐恢复。", "降級沿下面路線下滑；暫停則等待方案恢復。", "Fall back down the lane, or wait for the plan."),
-				cmMode.root, "wide"));
-
-			cmEnabled.addEventListener("change", function () {
-				cmCommitField("conversationModeEnabled", cmEnabled.checked === true);
-				cmApplyPolicyState();
-			});
-
-			// Reflect the stored policy, and dim the lane when it cannot apply.
-			function cmApplyPolicyState() {
-				var on = cmField("conversationModeEnabled", true) === true;
-				var mode = cmField("conversationModeStrategy", "fallback");
-				cmEnabled.checked = on;
-				cmMode.setValue(mode === "pause" ? "pause" : "fallback");
-				cmPolicy.setAttribute("data-off", on ? "0" : "1");
-				// A pause-mode policy never reads the lane, so the list is shown
-				// dimmed rather than hidden: its order still matters the moment
-				// the mode is switched back.
-				cmCard.setAttribute("data-lane-idle", on ? "0" : "1");
-			}
-
-			var cmAddWrap = document.createElement("div");
-			cmAddWrap.id = "mfx-cm-addwrap";
-			var cmAddLabel = document.createElement("div");
-			cmAddLabel.className = "mfx-cm-addlabel";
-			cmAddLabel.textContent = cmT("添加降级路线", "新增降級路線", "Add a fallback route");
-			var cmAddRow = document.createElement("div");
-			cmAddRow.id = "mfx-cm-addrow";
-			// The route is picked from the Host's own model catalog rather than
-			// typed: a hand-typed `provider/model` is unverifiable, and one
-			// typo silently becomes a lane entry that can never be selected.
-			// The free-text input stays as a fallback for a route the catalog
-			// does not advertise (a provider that is temporarily unreachable).
-			var cmPick = cmPicker({
-				label: cmT("选择模型", "選擇模型", "Choose a model"),
-				placeholder: cmT("从列表选择模型…", "從清單選擇模型…", "Pick a model…"),
-				onPick: function (v) {
-					if (v === "") return;
-					cmInput.value = v;
-					cmNotice("");
-					cmInput.focus();
-				},
-			});
-			cmPick.root.id = "mfx-cm-pick";
-			var cmInput = document.createElement("input");
-			cmInput.id = "mfx-cm-input";
-			cmInput.type = "text";
-			cmInput.setAttribute("autocomplete", "off");
-			cmInput.setAttribute("spellcheck", "false");
-			cmInput.setAttribute("placeholder", "provider/model");
-			var cmAdd = document.createElement("button");
-			cmAdd.type = "button";
-			cmAdd.id = "mfx-cm-add";
-			cmAdd.className = "mfx-cm-btn mfx-cm-primary";
-			cmAdd.textContent = cmT("添加", "新增", "Add");
-			cmAddWrap.appendChild(cmAddLabel);
-			cmAddRow.appendChild(cmPick.root);
-			cmAddRow.appendChild(cmInput);
-			cmAddRow.appendChild(cmAdd);
-			cmAddWrap.appendChild(cmAddRow);
-			var cmNote = document.createElement("div");
-			cmNote.id = "mfx-cm-notice";
-			cmNote.setAttribute("data-on", "0");
-			var cmState = document.createElement("div");
-			cmState.id = "mfx-cm-state";
-			cmState.setAttribute("data-on", "0");
-			cmCard.appendChild(cmPolicy);
-			cmCard.appendChild(cmHead);
-			cmCard.appendChild(cmHint);
-			cmCard.appendChild(cmList);
-			cmCard.appendChild(cmEmpty);
-			cmCard.appendChild(cmAddWrap);
-			cmCard.appendChild(cmNote);
-			// A stuck conversation whose failure predates this page load is not
-			// something the event-driven path can see, so offer the rule on
-			// demand: whichever mode is configured, applied to every session
-			// whose last turn ended in an error.
-			var cmWakeWrap = document.createElement("div");
-			cmWakeWrap.id = "mfx-cm-wakewrap";
-			var cmWake = document.createElement("button");
-			cmWake.type = "button";
-			cmWake.id = "mfx-cm-wake";
-			cmWake.className = "mfx-cm-btn mfx-cm-primary";
-			cmWake.textContent = cmT("唤醒异常会话", "喚醒異常會話", "Wake stuck sessions");
-			var cmWakeOut = document.createElement("div");
-			cmWakeOut.id = "mfx-cm-wakeout";
-			cmWakeWrap.appendChild(cmWake);
-			cmWakeWrap.appendChild(cmWakeOut);
-			cmWake.addEventListener("click", function () {
-				if (cmWake.getAttribute("data-busy") === "1") return;
-				cmWake.setAttribute("data-busy", "1");
-				cmWakeOut.textContent = cmT("正在处理…", "正在處理…", "Working…");
-				fetch(ROUTE_PREFIX + "/conversation-mode/wake-all", {
-					method: "POST",
-					credentials: "same-origin",
-				}).then(function (res) { return res.ok ? res.json() : null; }).then(function (body) {
-					cmWake.setAttribute("data-busy", "0");
-					if (!body || body.ok !== true) {
-						cmWakeOut.textContent = cmT("处理失败。", "處理失敗。", "That did not work.");
-						return;
-					}
-					var r = body.summary || {};
-					if (r.enabled === false) {
-						cmWakeOut.textContent = cmT("策略已关闭，未处理。", "策略已關閉，未處理。", "The policy is off, so nothing was done.");
-						return;
-					}
-					cmWakeOut.textContent = cmT("已检查 ", "已檢查 ", "Checked ") + (r.considered || 0)
-						+ cmT(" 个未完成会话（当前进程内 ", " 個未完成會話（當前進程內 ", " unfinished sessions (of ")
-						+ (r.live || 0) + cmT(" 个在线）：已投递 ", " 個在線）：已投遞 ", " live): sent ")
-						+ (r.submitted || 0) + cmT("，降级 ", "，降級 ", ", fell back ")
-						+ (r.demoted || 0) + cmT("，等待 ", "，等待 ", ", waited ")
-						+ (r.parked || 0);
-					try { cmSyncLane(); cmRefreshState(); } catch (e) {}
-				}).catch(function () {
-					cmWake.setAttribute("data-busy", "0");
-					cmWakeOut.textContent = cmT("处理失败。", "處理失敗。", "That did not work.");
-				});
-			});
-			cmCard.appendChild(cmWakeWrap);
-			cmCard.appendChild(cmState);
-
-			cmAdd.addEventListener("click", cmAddEntry);
-			cmInput.addEventListener("keydown", function (e) {
-				if (e.key === "Enter") {
-					e.preventDefault();
-					cmAddEntry();
-				}
-			});
-			cmList.addEventListener("dragover", function (e) {
-				if (cmDragFrom < 0) return;
-				e.preventDefault();
-				try { if (e.dataTransfer) e.dataTransfer.dropEffect = "move"; } catch (err) {}
-				var at = cmIndexAt(e.clientX, e.clientY);
-				if (at < 0) at = cmLane.length - 1;
-				cmDropAt = at;
-				cmPaintDrag(at);
-			});
-			cmList.addEventListener("drop", function (e) {
-				if (cmDragFrom < 0) return;
-				e.preventDefault();
-				var from = cmDragFrom;
-				var at = cmDropAt;
-				cmEndDrag();
-				if (cmSwap(from, at)) cmCommit();
-				else cmRenderRows();
-			});
-			// Re-read the lane and repaint. Called on open AND whenever the
-			// namespace flags land, because describe() is asynchronous: reading
-			// once on open raced it, rendered the empty state over a configured
-			// lane, and never repainted (a phone opened the panel and saw "no
-			// lane configured" above two real rows).
-			// Repaints ONLY when the lane actually differs (or on the first
-			// paint). The namespace poll fires every 4 s, and an unconditional
-			// rebuild replaces every row node: focus drops off the buttons the
-			// user is on, and an in-flight HTML5 drag dies with its source.
-			var cmPainted = false;
-			function cmSyncLane() {
-				var next = cmReadLane();
-				var changed = next.length !== cmLane.length;
-				if (!changed) {
-					for (var i = 0; i < next.length; i++) {
-						if (next[i] !== cmLane[i]) { changed = true; break; }
-					}
-				}
-				cmLane = next;
-				if (changed || !cmPainted) {
-					cmPainted = true;
-					cmRenderRows();
-				}
-				return changed;
-			}
-			// The section is mounted by the host when its nav entry is selected,
-			// so "open" now means "attached": `cmAttach` takes ownership of the
-			// live state, `cmDetach` releases it. The fixed-layer open/close
-			// pair is kept as thin aliases for the teardown path and any older
-			// caller.
-			// The repaint hook, kept so detach can drop it again.
-			var cmRepaint = null;
-			function cmAttach(host) {
-				if (cmDisposed) return;
-				if (cmOpen) return;
-				cmOpen = true;
-				cmNotice("");
-				cmSyncLane();
-				try { cmApplyPolicyState(); } catch (e) {}
-				// The flags may not have arrived yet; repaint when they do.
-				try { loadNamespaceFlags(); } catch (e) {}
-				// Routes for the picker, from the Host's own catalog.
-				try { cmLoadCatalog(); } catch (e) {}
-				cmSetStateVisible(false);
-				cmRefreshState();
-				if (cmTimer === null) cmTimer = setInterval(cmRefreshState, CM_STATE_MS);
-				// A describe() reply that arrives while the section is shown
-				// must repaint it; otherwise the empty state sticks.
-				if (cmRepaint === null) {
-					cmRepaint = function () {
-						if (!cmOpen || cmDisposed) return;
-						if (cmSyncLane()) cmNotice("");
-						try { cmApplyPolicyState(); } catch (e) {}
+				var statePair = React.useState(function () {
+					return {
+						lane: cmReadLane(),
+						enabled: cmField("conversationModeEnabled", true) !== false,
+						mode: cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback",
 					};
-						sectionListeners.push(cmRepaint);
-				}
-			}
-			function cmDetach() {
-				if (!cmOpen) return;
-				cmOpen = false;
-				cmEndDrag();
-				if (cmRepaint !== null) {
-					var at = sectionListeners.indexOf(cmRepaint);
-					if (at >= 0) sectionListeners.splice(at, 1);
-					cmRepaint = null;
-				}
-				if (cmTimer !== null) {
-					clearInterval(cmTimer);
-					cmTimer = null;
-				}
-			}
-			function cmOpenPanel() { cmAttach(null); }
-			function cmClosePanel() { cmDetach(); }
-			// Full teardown: unhook every listener, stop the state tick, and take
-			// the panel out of the page — including out of the overlay list the
-			// 800ms re-home watchdog walks, which would otherwise re-attach a
-			// detached card.
-			function cmDispose() {
-				cmClosePanel();
-				cmUnbindPointer();
-				if (cmTimer !== null) {
-					clearInterval(cmTimer);
-					cmTimer = null;
-				}
-				if (cmCard.parentNode) cmCard.parentNode.removeChild(cmCard);
-				if (cmStyle.parentNode) cmStyle.parentNode.removeChild(cmStyle);
-				cmDisposed = true;
-			}
-			// The face a manual check (or a future smoke test) needs: the panel
-			// is otherwise only reachable through the settings row.
-			try {
-				// The editor is a settings section now: the host mounts it and
-				// there is no "open a floating panel" action to expose, so the
-				// old open() would report a state the user cannot see. `attached`
-				// says whether a section is currently mounted instead.
-				window.__mfxConversationMode = {
-					probe: function () {
-						var f = cmForm();
-						var snap = cmSnapshot();
-						return {
-							form: f === null ? "null" : "ok",
-							methods: f ? ["getSnapshot", "set"].filter(function (k) { return typeof f[k] === "function"; }) : [],
-							snapKeys: snap ? Object.keys(snap) : null,
-							status: snap ? snap.status : null,
-							writable: snap ? snap.writable : null,
-							revision: snap ? snap.revision : null,
-							valueKeys: snap && snap.value ? Object.keys(snap.value).slice(0, 10) : null,
-						};
-					},
-					open: function () { return cmOpen; },
-					close: cmClosePanel,
-					dispose: cmDispose,
-					lane: function () { return cmLane.slice(); }
-				};
-			} catch (e) {}
+				});
+				var form = statePair[0];
+				var setForm = statePair[1];
+				var noticePair = React.useState(function () { return { text: "", warn: false }; });
+				var notice = noticePair[0];
+				var setNotice = noticePair[1];
 
-			// Section body. The editor's DOM is built once at apply() time and
-			// MOVED here on mount, so all of its drag/pointer/keyboard wiring
-			// keeps working while the host provides the page frame.
-			function FallbackLaneSection() {
-				var hostRef = React.useRef(null);
+				// The namespace mirror lands a few seconds after mount (the first
+				// describe() is async). Re-read on every arrival so a page opened
+				// before the data cannot stay stuck on the empty lane — the field
+				// report this page exists to fix.
 				React.useEffect(function () {
-					var node = hostRef.current;
-					if (!node) return undefined;
-					try {
-						node.appendChild(cmCard);
-					} catch (e) {}
-					cmAttach(node);
+					var sync = function () {
+						var lane = cmReadLane();
+						var enabled = cmField("conversationModeEnabled", true) !== false;
+						var mode = cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback";
+						setForm(function (prev) {
+							var sameLane = lane.length === prev.lane.length
+								&& lane.every(function (entry, i) { return entry === prev.lane[i]; });
+							if (sameLane && enabled === prev.enabled && mode === prev.mode) return prev;
+							return { lane: lane, enabled: enabled, mode: mode };
+						});
+					};
+					sectionListeners.push(sync);
+					sync();
 					return function () {
-						cmDetach();
-						try {
-							if (cmCard.parentNode === node) node.removeChild(cmCard);
-						} catch (e) {}
+						var at = sectionListeners.indexOf(sync);
+						if (at >= 0) sectionListeners.splice(at, 1);
 					};
 				}, []);
-				return React.createElement("div", {
-					ref: hostRef,
-					className: "mfx-cm-section",
-					style: { display: "flex", flexDirection: "column", minHeight: "0", flex: "1 1 auto" }
+
+				// ---- engine state (the restore half) -----------------------
+				var enginePair = React.useState(function () { return null; });
+				var engine = enginePair[0];
+				var setEngine = enginePair[1];
+				var busyPair = React.useState(function () { return false; });
+				var busy = busyPair[0];
+				var setBusy = busyPair[1];
+				React.useEffect(function () {
+					var live = true;
+					var read = function () {
+						if (!live) return;
+						var request;
+						try {
+							request = fetch(ROUTE_PREFIX + "/conversation-mode/state", {
+								cache: "no-store", credentials: "same-origin",
+							});
+						} catch (e) { return; }
+						if (!request || typeof request.then !== "function") return;
+						void request.then(function (res) {
+							return res && res.ok ? res.json() : null;
+						}).then(function (body) {
+							if (live && body) setEngine(body);
+						}, function () { /* a 5 s tick must not surface rejections */ });
+					};
+					read();
+					var timer = setInterval(read, CM_STATE_MS);
+					return function () {
+						live = false;
+						clearInterval(timer);
+					};
+				}, []);
+
+				// ---- the model catalog (for the picker) --------------------
+				var catalogPair = React.useState(function () { return null; });
+				var catalog = catalogPair[0];
+				var setCatalog = catalogPair[1];
+				React.useEffect(function () {
+					var live = true;
+					var request;
+					try {
+						request = fetch(ROUTE_PREFIX + "/conversation-mode/models", { credentials: "same-origin" });
+					} catch (e) { return; }
+					if (!request || typeof request.then !== "function") return;
+					void request.then(function (res) {
+						return res && res.ok ? res.json() : null;
+					}).then(function (body) {
+						if (!live || !body || body.ok !== true) return;
+						var groups = [];
+						var list = Array.isArray(body.groups) ? body.groups : [];
+						for (var i = 0; i < list.length; i++) {
+							var group = list[i];
+							if (!group || typeof group.id !== "string") continue;
+							var models = [];
+							var entries = Array.isArray(group.models) ? group.models : [];
+							for (var j = 0; j < entries.length; j++) {
+								var model = entries[j];
+								if (!model || typeof model.id !== "string") continue;
+								models.push({
+									id: model.id,
+									name: typeof model.name === "string" ? model.name : model.id,
+								});
+							}
+							if (models.length === 0) continue;
+							groups.push({
+								id: group.id,
+								name: typeof group.name === "string" ? group.name : group.id,
+								models: models,
+							});
+						}
+						setCatalog(groups);
+					}, function () {});
+					return function () { live = false; };
+				}, []);
+
+				/** Persist the lane and reflect what the Host said. */
+				function commitLane(next) {
+					setForm(function (prev) {
+						return { lane: next, enabled: prev.enabled, mode: prev.mode };
+					});
+					setNotice({ text: "", warn: false });
+					void cmWrite("conversationModeLane", next.join("\n")).then(function (result) {
+						if (result.ok) return;
+						if (result.offline) {
+							// No settings face at all: keep the edit on this device
+							// and say so, rather than pretending it reached the Host.
+							cmLocalOnly = true;
+							try { window.localStorage.setItem(CM_LOCAL_KEY, next.join("\n")); } catch (e) {}
+							setNotice({
+								text: cmT(
+									"已保存在本设备：宿主设置写入不可用，服务端读不到这条降级路线。",
+									"已儲存在本裝置：宿主設定寫入不可用，服務端讀不到這條降級路線。",
+									"Saved on this device only — the Host settings write is unavailable, so the engine cannot see this lane."),
+								warn: true,
+							});
+							return;
+						}
+						// Refused: the lane stays on screen (dropping it would undo
+						// what the user just did) and the mirror keeps it here.
+						cmLocalOnly = true;
+						try { window.localStorage.setItem(CM_LOCAL_KEY, next.join("\n")); } catch (e) {}
+						setNotice({
+							text: cmT("宿主拒绝写入，改动只保存在本设备。", "宿主拒絕寫入，改動只儲存在本裝置。",
+								"The Host refused the write, so this lane is saved on this device only."),
+							warn: true,
+						});
+					});
+				}
+				/** Persist one policy field, reverting the control when refused. */
+				function commitField(key, value) {
+					setNotice({ text: "", warn: false });
+					var previous = key === "conversationModeEnabled" ? form.enabled : form.mode;
+					setForm(function (prev) {
+						if (key === "conversationModeEnabled") {
+							return { lane: prev.lane, enabled: value, mode: prev.mode };
+						}
+						return { lane: prev.lane, enabled: prev.enabled, mode: value };
+					});
+					void cmWrite(key, value).then(function (result) {
+						if (result.ok) return;
+						// A switch the Host would not store must not LOOK accepted.
+						setForm(function (prev) {
+							if (key === "conversationModeEnabled") {
+								return { lane: prev.lane, enabled: previous, mode: prev.mode };
+							}
+							return { lane: prev.lane, enabled: prev.enabled, mode: previous };
+						});
+						setNotice({
+							text: cmT("宿主拒绝写入，改动未保存。", "宿主拒絕寫入，改動未儲存。",
+								"The Host refused the write, so nothing was saved."),
+							warn: true,
+						});
+					});
+				}
+
+				// The busy state renders on the NEXT React tick; two clicks inside
+				// the same frame (double-tap, keyboard repeat) would both pass a
+				// state-only guard, so the latch is synchronous and lives beside
+				// the fetch it guards.
+				var runLatch = false;
+				/** Run one engine action and report what it actually did. */
+				function runAction(path, describe) {
+					if (busy || runLatch) return;
+					runLatch = true;
+					setBusy(true);
+					setNotice({ text: "", warn: false });
+					var request;
+					try {
+						request = fetch(ROUTE_PREFIX + path, {
+							method: "POST", credentials: "same-origin", cache: "no-store",
+						});
+					} catch (e) { request = null; }
+					if (!request || typeof request.then !== "function") {
+						runLatch = false;
+						setBusy(false);
+						setNotice({ text: cmT("请求没能发出。", "請求沒能發出。", "The request could not be sent."), warn: true });
+						return;
+					}
+					void request.then(function (res) {
+						return res && res.ok ? res.json() : null;
+					}).then(function (body) {
+						runLatch = false;
+						setBusy(false);
+						if (!body) {
+							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
+							return;
+						}
+						setNotice({ text: describe(body), warn: body.ok !== true });
+						// Refresh the snapshot at once, so the table reflects the batch
+						// without waiting for the 5 s tick.
+						var refresh;
+						try {
+							refresh = fetch(ROUTE_PREFIX + "/conversation-mode/state", {
+								cache: "no-store", credentials: "same-origin",
+							});
+						} catch (e) { refresh = null; }
+						if (refresh && typeof refresh.then === "function") {
+							void refresh.then(function (res) { return res && res.ok ? res.json() : null; })
+								.then(function (next) { if (next) setEngine(next); }, function () {});
+						}
+					}, function () {
+						runLatch = false;
+						setBusy(false);
+						setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
+					});
+				}
+
+				// ---- row scaffolding ---------------------------------------
+				//
+				// The Host's own settings row: title + description left, control
+				// hard right, 16px above and below, closed by a hairline. Copied as
+				// MEASUREMENTS, not as a component — the Host keeps this shape in
+				// each feature package's own module.css, so there is no shared
+				// component to import.
+				var rowStyle = {
+					display: "flex", alignItems: "center", justifyContent: "space-between",
+					gap: "24px", padding: "16px 0",
+					borderBottom: "0.5px solid var(--dsw-alias-border-l2)",
+				};
+				var titleStyle = { fontSize: "14px", lineHeight: "20px", color: "var(--dsw-alias-label-primary)" };
+				var descStyle = {
+					marginTop: "4px", fontSize: "12px", lineHeight: "18px",
+					color: "var(--dsw-alias-label-secondary)",
+				};
+				function row(name, title, description, control) {
+					return h("div", { style: rowStyle, "data-mfx-cm-row": name },
+						h("div", { style: { flex: "1 1 auto", minWidth: "0" } },
+							h("div", { style: titleStyle }, title),
+							description === null ? null : h("div", { style: descStyle }, description)),
+						h("div", { style: { flex: "none", display: "flex", alignItems: "center", gap: "8px" } }, control));
+				}
+				function text(style, value) {
+					return h("div", { style: Object.assign({}, descStyle, style || {}) }, value);
+				}
+
+				// ---- lane rows ---------------------------------------------
+				var dragPair = React.useState(function () { return null; });
+				var drag = dragPair[0];
+				var setDrag = dragPair[1];
+				function move(from, to) {
+					if (from === to || from < 0 || to < 0) return;
+					if (from >= form.lane.length || to >= form.lane.length) return;
+					var next = form.lane.slice();
+					var moved = next.splice(from, 1)[0];
+					next.splice(to, 0, moved);
+					commitLane(next);
+				}
+				function removeAt(at) {
+					var next = form.lane.slice();
+					next.splice(at, 1);
+					commitLane(next);
+				}
+				function LaneRow(props) {
+					var index = props.index;
+					var entry = props.entry;
+					var canUp = index > 0;
+					var canDown = index < form.lane.length - 1;
+					var Draggable = kit.icons.IconDragHandleOutlineRegular;
+					var UpIcon = kit.icons.IconChevronUpOutlineRegular;
+					var DownIcon = kit.icons.IconChevronDownOutlineRegular;
+					var CloseIcon = kit.icons.IconCloseOutlineRegular;
+					var isDragging = drag !== null && drag.index === index;
+					var isTarget = drag !== null && drag.over === index && drag.index !== index;
+					return h("div", {
+						"data-mfx-cm-index": String(index),
+						draggable: true,
+						onDragStart: function (e) {
+							try {
+								if (e.dataTransfer) {
+									e.dataTransfer.effectAllowed = "move";
+									e.dataTransfer.setData("text/plain", String(index));
+								}
+							} catch (err) {}
+							setDrag({ index: index, over: index });
+						},
+						onDragOver: function (e) {
+							if (drag === null) return;
+							e.preventDefault();
+							try { if (e.dataTransfer) e.dataTransfer.dropEffect = "move"; } catch (err) {}
+							if (drag.over !== index) setDrag({ index: drag.index, over: index });
+						},
+						onDrop: function (e) {
+							e.preventDefault();
+							if (drag === null) return;
+							var from = drag.index;
+							setDrag(null);
+							move(from, index);
+						},
+						onDragEnd: function () { setDrag(null); },
+						style: {
+							display: "flex", alignItems: "center", gap: "12px",
+							padding: "14px 0",
+							borderBottom: "0.5px solid var(--dsw-alias-border-l2)",
+							opacity: isDragging ? "0.45" : "1",
+							boxShadow: isTarget ? "inset 0 2px 0 0 var(--dsw-alias-state-business-primary)" : "none",
+						},
+					},
+						h("span", {
+							"aria-hidden": "true",
+							title: cmT("拖动调整顺序", "拖動調整順序", "Drag to reorder"),
+							style: {
+								flex: "none", width: "12px", textAlign: "center",
+								color: "var(--dsw-alias-label-tertiary)", cursor: "grab",
+								userSelect: "none", touchAction: "none",
+								display: "inline-flex", alignItems: "center", justifyContent: "center",
+							},
+						}, Draggable === null ? "\u283f" : h(Draggable, { size: 12 })),
+						h("span", {
+							title: entry,
+							style: {
+								flex: "1 1 auto", minWidth: "0", fontSize: "14px", lineHeight: "20px",
+								whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
+							},
+						}, entry),
+						h("span", { style: { flex: "none", display: "inline-flex", gap: "4px" } },
+							h(kit.Button, {
+								variant: "ghost", size: "sm", disabled: !canUp,
+								"aria-label": cmT("上移 ", "上移 ", "Move up ") + entry,
+								onClick: function () { move(index, index - 1); },
+							}, UpIcon === null ? "\u2191" : h(UpIcon)),
+							h(kit.Button, {
+								variant: "ghost", size: "sm", disabled: !canDown,
+								"aria-label": cmT("下移 ", "下移 ", "Move down ") + entry,
+								onClick: function () { move(index, index + 1); },
+							}, DownIcon === null ? "\u2193" : h(DownIcon)),
+							h(kit.Button, {
+								variant: "ghost", size: "sm",
+								"aria-label": cmT("删除 ", "刪除 ", "Remove ") + entry,
+								onClick: function () { removeAt(index); },
+							}, CloseIcon === null ? "\u2715" : h(CloseIcon))));
+				}
+
+				// ---- add a route -------------------------------------------
+				// Routes come from the Host's own model catalog: a hand-typed
+				// `provider/model` is unverifiable, and one typo becomes a lane
+				// entry that can never be selected. Free text stays for a provider
+				// the catalog does not advertise right now.
+				var textPair = React.useState("");
+				var input = textPair[0];
+				var setInput = textPair[1];
+				var pickPair = React.useState(false);
+				var pickOpen = pickPair[0];
+				var setPickOpen = pickPair[1];
+				var localPair = React.useState("");
+				var localNote = localPair[0];
+				var setLocalNote = localPair[1];
+
+				function add(entry) {
+					var value = String(entry === undefined ? "" : entry).trim();
+					if (value.length === 0) return;
+					if (!CM_ENTRY_RE.test(value)) {
+						setLocalNote(cmT("格式应为 provider/model 或 provider/model/effort",
+							"格式應為 provider/model 或 provider/model/effort",
+							"Use provider/model or provider/model/effort"));
+						return;
+					}
+					var key = cmEntryKey(value);
+					for (var i = 0; i < form.lane.length; i++) {
+						if (cmEntryKey(form.lane[i]) === key) {
+							setLocalNote(cmT("这条路线已经在列表里了", "這條路線已經在清單裡了", "That route is already in the list"));
+							return;
+						}
+					}
+					setLocalNote("");
+					setInput("");
+					commitLane(form.lane.concat([value]));
+				}
+
+				// The Host's Menu takes data rows; headings are MenuLabel entries.
+				var pickItems = React.useMemo(function () {
+					var items = [];
+					if (!catalog) return items;
+					for (var i = 0; i < catalog.length; i++) {
+						var group = catalog[i];
+						items.push({ type: "label", id: "g:" + group.id, text: group.name });
+						for (var j = 0; j < group.models.length; j++) {
+							items.push({
+								id: group.id + "/" + group.models[j].id,
+								label: group.models[j].name + "  " + group.id + "/" + group.models[j].id,
+							});
+						}
+					}
+					return items;
+				}, [catalog]);
+
+				// ---- the restore state -------------------------------------
+				var restore = engine && engine.restore ? engine.restore : null;
+				var rows = restore && Array.isArray(restore.rows) ? restore.rows : [];
+				var pending = restore && typeof restore.pending === "number" ? restore.pending : 0;
+				var parked = restore && typeof restore.parked === "number" ? restore.parked : 0;
+				var waiting = engine && Array.isArray(engine.waiting) ? engine.waiting : [];
+
+				function routeLabel(route) {
+					if (!route || typeof route.provider !== "string" || typeof route.model !== "string") return "?";
+					return route.provider + "/" + route.model;
+				}
+				function shortId(id) {
+					var value = String(id || "");
+					return value.length > 22 ? value.slice(0, 22) + "\u2026" : value;
+				}
+				function sinceLabel(at) {
+					if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return null;
+					var minutes = Math.max(0, Math.round((Date.now() - at) / 60000));
+					if (minutes < 1) return cmT("刚刚", "剛剛", "just now");
+					if (minutes < 60) return minutes + cmT(" 分钟前", " 分鐘前", " min ago");
+					var hours = Math.round(minutes / 60);
+					if (hours < 24) return hours + cmT(" 小时前", " 小時前", " h ago");
+					return Math.round(hours / 24) + cmT(" 天前", " 天前", " d ago");
+				}
+				function describeRestore(body) {
+					if (body.ok !== true) {
+						return cmT("策略已关闭，没有切换。", "策略已關閉，沒有切換。", "The policy is off; nothing was switched.");
+					}
+					var moved = typeof body.restored === "number" ? body.restored : 0;
+					var left = typeof body.pending === "number" ? body.pending : 0;
+					var extra = "";
+					if (typeof body.movedByUser === "number" && body.movedByUser > 0) {
+						extra = cmT("（另有 " + body.movedByUser + " 个已被你手动改过，未动）",
+							"（另有 " + body.movedByUser + " 個已被你手動改過，未動）",
+							" (" + body.movedByUser + " left alone — you had moved them)");
+					}
+					var failedCount = typeof body.failed === "number" ? body.failed : 0;
+					var failedNote = failedCount > 0
+						? cmT("（另有 " + failedCount + " 个切换失败，保持原状等待下批）",
+							"（另有 " + failedCount + " 個切換失敗，保持原狀等待下批）",
+							" (" + failedCount + " failed to switch and stay as they are for the next batch)")
+						: "";
+					return moved + cmT(" 个已切回原模型，还有 ", " 個已切回原模型，還有 ", " switched back; ")
+						+ left + cmT(" 个待切回。", " 個待切回。", " still pending.") + failedNote + extra;
+				}
+				function describeWake(body) {
+					var s = body && body.summary ? body.summary : null;
+					if (!s) return cmT("引擎没有给出结果。", "引擎沒有給出結果。", "The engine returned no summary.");
+					return cmT("检查 ", "檢查 ", "checked ") + (s.considered || 0)
+						+ cmT(" 个异常对话：续跑 ", " 個異常對話：續跑 ", " stuck: resumed ")
+						+ (s.submitted || 0)
+						+ cmT("，降级 ", "，降級 ", ", demoted ") + (s.demoted || 0)
+						+ cmT("，挂起 ", "，掛起 ", ", parked ") + (s.parked || 0) + "。";
+				}
+
+				var laneRows = form.lane.map(function (entry, index) {
+					return h(LaneRow, { key: cmEntryKey(entry) + "@" + index, entry: entry, index: index });
 				});
+
+				var policyBlock = h("div", null,
+					row("enabled",
+						cmT("套餐耗尽时接管对话", "方案耗盡時接管對話", "Take over when a plan runs out"),
+						cmT("关闭后此页的所有规则都不生效。", "關閉後此頁的所有規則都不生效。",
+							"Turned off, nothing on this page applies."),
+						h(kit.Switch, {
+							checked: form.enabled,
+							label: cmT("套餐耗尽时接管对话", "方案耗盡時接管對話", "Take over when a plan runs out"),
+							onChange: function (next) { commitField("conversationModeEnabled", next); },
+						})),
+					row("mode",
+						cmT("处理方式", "處理方式", "What happens"),
+						cmT("降级沿下面路线下滑；暂停则等待套餐恢复。", "降級沿下面路線下滑；暫停則等待方案恢復。",
+							"Fall back down the lane, or wait for the plan."),
+						h(kit.SegmentedControl, {
+							id: "mfx-cm-mode",
+							value: form.mode,
+							label: cmT("处理方式", "處理方式", "What happens"),
+							disabled: !form.enabled,
+							onChange: function (next) { commitField("conversationModeStrategy", next); },
+							options: [
+								{ value: "fallback", label: cmT("降级到备份模型", "降級到備份模型", "Fall back") },
+								{ value: "pause", label: cmT("暂停等待", "暫停等待", "Pause") },
+							],
+						})));
+
+				var laneBlock = h("div", null,
+					text({ marginTop: "16px" },
+						cmT("自上而下即优先级：越靠上越先使用。拖动 \u283f 或使用 \u2191 \u2193 调整顺序。",
+							"由上而下即優先級：越靠上越先使用。拖動 \u283f 或使用 \u2191 \u2193 調整順序。",
+							"Top to bottom is priority \u2014 the highest entry is used first. Drag \u283f or use \u2191 \u2193 to reorder.")),
+					h("div", {
+						id: "mfx-cm-list",
+						style: { opacity: form.enabled ? "1" : "0.45" },
+					},
+						form.lane.length === 0
+							? h("div", {
+								style: Object.assign({}, descStyle, {
+									padding: "14px 0",
+									borderBottom: "0.5px solid var(--dsw-alias-border-l2)",
+								}),
+							}, cmT("还没有配置降级路线：计划用尽时不会有可切换的模型。",
+								"還沒有配置降級路線：方案用盡時不會有可切換的模型。",
+								"No lane configured yet \u2014 nothing to step down to when a plan runs out."))
+							: laneRows),
+					h("div", {
+						id: "mfx-cm-addwrap",
+						style: { paddingTop: "16px", opacity: form.enabled ? "1" : "0.45" },
+					},
+						text({ marginTop: "0", marginBottom: "6px" },
+							cmT("添加降级路线", "新增降級路線", "Add a fallback route")),
+						h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+							kit.Menu !== null && pickItems.length > 0
+								? h(kit.Menu, {
+									open: pickOpen,
+									items: pickItems,
+									portal: true,
+									minWidthFromAnchor: true,
+									onSelect: function (id) { setPickOpen(false); add(String(id)); },
+									onClose: function () { setPickOpen(false); },
+									anchor: h(kit.Button, {
+										variant: "outline",
+										size: "sm",
+										onClick: function () { setPickOpen(function (open) { return !open; }); },
+									}, cmT("从列表选择模型\u2026", "從清單選擇模型\u2026", "Pick a model\u2026")),
+								})
+								: null,
+							kit.Input === null
+								? h("input", {
+									value: input,
+									placeholder: "provider/model",
+									"aria-label": cmT("手动输入路线", "手動輸入路線", "Type a route"),
+									onChange: function (e) { setInput(e.target.value); },
+								})
+								: h(kit.Input, {
+									value: input,
+									placeholder: "provider/model",
+									"aria-label": cmT("手动输入路线", "手動輸入路線", "Type a route"),
+									style: { width: "200px", maxWidth: "100%" },
+									onChange: function (e) { setInput(e.target.value); },
+									onKeyDown: function (e) {
+										if (e.key === "Enter") { e.preventDefault(); add(input); }
+									},
+								}),
+							h(kit.Button, {
+								variant: "primary", size: "sm",
+								onClick: function () { add(input); },
+							}, cmT("添加", "新增", "Add"))),
+						localNote.length > 0
+							? h("div", { role: "status", style: Object.assign({}, descStyle, { marginTop: "6px" }) }, localNote)
+							: null));
+
+				var stateBlock = h("div", { id: "mfx-cm-state", style: { paddingTop: "16px" } },
+					h("div", { style: Object.assign({}, titleStyle, { fontWeight: "500" }) },
+						cmT("当前状态", "目前狀態", "Live state")),
+					text({ marginTop: "4px" },
+						engine === null
+							? cmT("正在读取引擎状态\u2026", "正在讀取引擎狀態\u2026", "Reading the engine state\u2026")
+							: (engine.enabled === false
+								? cmT("策略已关闭。", "策略已關閉。", "The policy is off.")
+								: cmT("已降级待切回 ", "已降級待切回 ", "Demoted, pending restore: ") + pending
+									+ cmT("，等待套餐恢复 ", "，等待方案恢復 ", ", waiting on the plan: ") + parked)),
+					rows.length === 0
+						? null
+						: h("div", { id: "mfx-cm-rows", style: { marginTop: "8px" } },
+							rows.map(function (item) {
+								var since = sinceLabel(item.since);
+								return h("div", {
+									key: item.sessionId,
+									style: {
+										display: "flex", alignItems: "center", gap: "10px",
+										padding: "10px 0",
+										borderBottom: "0.5px solid var(--dsw-alias-border-l2)",
+									},
+								},
+									h("div", { style: { flex: "1 1 auto", minWidth: "0" } },
+										h("div", {
+											title: item.sessionId,
+											style: {
+												fontSize: "13px", lineHeight: "18px",
+												overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+											},
+										}, typeof item.title === "string" && item.title.length > 0
+											? item.title
+											: shortId(item.sessionId)),
+										text({ marginTop: "0" },
+											routeLabel(item.original)
+												+ (item.demotedTo ? " \u2192 " + routeLabel(item.demotedTo) : "")
+												+ (since ? " \u00b7 " + since : ""))),
+									kit.tag(item.waiting ? "warning" : "info",
+										item.waiting
+											? cmT("等待套餐", "等待方案", "waiting on plan")
+											: cmT("待切回", "待切回", "pending")));
+							})),
+					// A parked conversation is the wake loop's; showing it in the
+					// pending count would promise a switch the batch will not make.
+					waiting.length > 0
+						? text({ marginTop: "8px" },
+							cmT("另有 " + waiting.length + " 个对话在等待队列里（按唤醒节奏逐个放行）。",
+								"另有 " + waiting.length + " 個對話在等待隊列裡（按喚醒節奏逐個放行）。",
+								"Plus " + waiting.length + " in the wake queue, released one batch at a time."))
+						: null,
+					h("div", {
+						style: {
+							display: "flex", alignItems: "center", gap: "12px",
+							flexWrap: "wrap", paddingTop: "16px",
+						},
+					},
+						h(kit.Button, {
+							id: "mfx-cm-restore",
+							variant: "primary", size: "md",
+							disabled: busy || !form.enabled || pending === 0,
+							icon: kit.icons.IconRefreshOutlineRegular === null
+								? undefined
+								: h(kit.icons.IconRefreshOutlineRegular),
+							onClick: function () { runAction("/conversation-mode/restore-batch", describeRestore); },
+						}, cmT("手动切回一批", "手動切回一批", "Switch back one batch")),
+						h(kit.Button, {
+							id: "mfx-cm-wake",
+							variant: "ghost", size: "md",
+							disabled: busy || !form.enabled,
+							onClick: function () { runAction("/conversation-mode/wake-all", describeWake); },
+						}, cmT("唤醒异常对话", "喚醒異常對話", "Resume stuck conversations")),
+						text({ marginTop: "0", display: notice.text.length > 0 || pending === 0 ? "none" : undefined },
+							restore === null || pending === 0
+								? ""
+								: cmT("每批至多 " + (restore.batchSize || 1) + " 个（自动巡检另算）",
+									"每批至多 " + (restore.batchSize || 1) + " 個（自動巡檢另算）",
+									"At most " + (restore.batchSize || 1) + " per batch; the automatic sweep is separate"))),
+					// The action's own verdict renders where the action lives: a
+					// warning that appears under the add-route box instead of next
+					// to the buttons that raised it reads as someone else's error.
+					notice.text.length > 0
+						? h("div", {
+							role: notice.warn ? "alert" : "status",
+							style: Object.assign({}, descStyle, {
+								marginTop: "6px",
+								color: notice.warn ? "var(--dsw-alias-state-error-primary)" : undefined,
+							}),
+						}, notice.text)
+						: null);
+
+				return h("div", {
+					id: "mfx-cm-card",
+					style: {
+						display: "flex", flexDirection: "column",
+						width: "100%", color: "var(--dsw-alias-label-primary)",
+					},
+				}, policyBlock, laneBlock, stateBlock);
 			}
 
 			// The editor is a settings SECTION, not a row that opens a self-drawn
-			// overlay. The host owns the modal, the scroll container and the back
-			// affordance, so it cannot be clipped or covered by the host's own
-			// modal stack — the failure a fixed z-index:94 layer has on a phone.
+			// overlay: the Host owns the modal, its scroll container and the back
+			// affordance, so nothing can clip or cover it on a phone.
 			ctx.slots.inject("settings.section", function () {
 				return ctx.slots.register({
 					name: "settings.section",
 					id: SECTION_ID,
 					order: 92,
 					label: cmT("降级路线", "降級路線", "Fallback lane")
-				}, FallbackLaneSection);
+				}, FallbackLanePage);
 			});
 		}
 	}
