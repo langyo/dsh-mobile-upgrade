@@ -3709,12 +3709,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
     { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
   ]
-  const logsZ = { 'mix-93': old_then_recent, 'stale-93': stale_only, 'usercancel-93': user_cancelled }
+  const host_blocked = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'blocked' } } },
+  ]
+  const logsZ = { 'mix-93': old_then_recent, 'stale-93': stale_only, 'usercancel-93': user_cancelled, 'blocked-93': host_blocked }
   sessionQueryFace = {
     listSessions: async () => [
       persistedRecord('mix-93', logsZ['mix-93']),
       persistedRecord('stale-93', logsZ['stale-93']),
       persistedRecord('usercancel-93', logsZ['usercancel-93']),
+      persistedRecord('blocked-93', logsZ['blocked-93']),
     ],
     readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logsZ[id] ?? [] }),
   }
@@ -3760,6 +3765,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify({ n: aMapZ.get('mix-93')?.followed?.length ?? 0 }))
   A('T93 the walk does not enqueue a user-cancelled timed record (walk-side exclusion)',
     !resumedZ.includes('usercancel-93') && aMapZ.get('usercancel-93') === undefined,
+    JSON.stringify({ resumedZ }))
+  A('T93 the walk does not materialize a host-BLOCKED record (the gate owns it)',
+    !resumedZ.includes('blocked-93') && aMapZ.get('blocked-93') === undefined,
     JSON.stringify({ resumedZ }))
   A('T93 the stale-only materialized record is not nudged',
     (aMapZ.get('stale-93')?.followed?.length ?? 0) === 0,
