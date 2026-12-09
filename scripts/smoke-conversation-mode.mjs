@@ -4306,11 +4306,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 
 
 // T103: a BLOCKED session (the host's own gate refusing to run — archived /
-// round-limited) is never boot-revived, and a max-tokens session revives via
-// the fold even with the revive window DISABLED (the fold, not the window,
-// is what carries max-tokens).
+// round-limited) is never boot-revived, and a max-tokens turn IS revived —
+// the fold classes it stuck. Both observations need the window ON (720): a
+// window of 0 short-circuits activeBeforeRestart before the kind is ever
+// consulted, which masked both mutants in a prior round (measured).
 {
-  CFG.conversationModeReviveWindowMin = 0
+  CFG.conversationModeReviveWindowMin = 720
   const aMapK = new Map()
   const mkK = (id, kind, offsetMs) => {
     const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
@@ -4344,7 +4345,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T103 a blocked session is never boot-nudged (the gate owns it)',
     (blocked.followed?.length ?? 0) === 0,
     JSON.stringify({ n: blocked.followed?.length ?? 0 }))
-  A('T103 a max-tokens turn revives via the fold even with the window disabled',
+  A('T103 a max-tokens turn revives via the stuck fold',
     (mt.followed?.length ?? 0) === 1,
     JSON.stringify({ n: mt.followed?.length ?? 0 }))
   engineK.dispose()
