@@ -138,6 +138,46 @@ if (!files.includes(host) || !files.includes(client)) {
   ok(`host half derives its identity from package.json and the client half matches "${name}"`)
 }
 
+// --- the client's host-kit request must be DECLARED ------------------------
+//
+// The settings page renders the Host's own UI components, which the browser
+// module table only hands out when the package asks for them through
+// `dsh.client.external`. Both halves of that contract can go wrong silently:
+//
+//   * a require with no declaration misses the module table at runtime, and
+//     the whole settings page dies inside a try/catch that reports "no kit";
+//   * a declaration with no require is dead weight a reviewer cannot see is
+//     unused.
+//
+// So the two must agree, and the request must be guarded: the plugin has to
+// keep working on a Host that does not serve the kit.
+
+const HOST_KIT = '@deepseek-ai/dsh-client-ui-primitives'
+{
+  const declared = Array.isArray(pkg.dsh?.client?.external) ? pkg.dsh.client.external : []
+  if (!declared.includes(HOST_KIT)) {
+    fail('package.json', `dsh.client.external does not declare ${HOST_KIT} — the settings page's components would not resolve`)
+  } else {
+    ok(`dsh.client.external declares ${HOST_KIT}`)
+  }
+  if (files.includes(client)) {
+    const body = text(client)
+    const requireAt = body.indexOf(`require("${HOST_KIT}")`)
+    if (requireAt < 0 && body.indexOf(`require('${HOST_KIT}')`) < 0) {
+      fail(client, `never requires ${HOST_KIT} — the declaration is dead weight`)
+    } else {
+      // The require must sit inside a try/catch: a Host without the kit is a
+      // degradation, never a plugin that fails to load.
+      const window = body.slice(Math.max(0, requireAt - 400), requireAt + 200)
+      if (!/try\s*\{/.test(window) || !/catch\s*\(/.test(window)) {
+        fail(client, `requires ${HOST_KIT} outside a try/catch — a Host without it would lose the whole plugin`)
+      } else {
+        ok(`${HOST_KIT} is required behind a guard`)
+      }
+    }
+  }
+}
+
 // --- the client's build constant must equal the package version ------------
 //
 // The client bundle is a plain script with no build step, so its BUILD literal
