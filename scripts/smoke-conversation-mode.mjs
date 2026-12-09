@@ -2289,8 +2289,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeEnabled = true
   CFG.conversationModeStrategy = 'fallback'
   CFG.conversationModeBuckets = 'zai:fiveHour'
-  CFG.conversationModeWakeBatch = 1
-  // percent is the USED share: 0 is healthy, which is what the resume branch needs.
+  // wakeBatch 5: all five agents are EVALUATED in one pass (the aborted/done
+  // exclusions would otherwise be masked by the budget consuming the pass on
+  // the first stuck agent — measured).
+  CFG.conversationModeWakeBatch = 5
+  // percent is the USED share: 0 is healthy, which is what the resume branch
+  // needs. Pinned explicitly (inherited state happens to be healthy too, but
+  // this test must not depend on an earlier test's plan).
   setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
 
   const mk = (id, events) => {
@@ -2311,7 +2316,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     { type: 'turn/start', data: { turn: 1 } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA' } } } },
   ])
+  // GENUINELY streaming: the agent's live status is what distinguishes an
+  // actively-streaming turn from an orphaned one — the log shape is identical
+  // for both (turn/start, no end), so the fixture must carry the status.
   const running = mk('run-60', [{ type: 'turn/start', data: { turn: 1 } }])
+  running.status = 'running'
   const done = mk('done-60', [
     { type: 'turn/start', data: { turn: 1 } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
@@ -2338,8 +2347,15 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T60 an aborted or completed conversation is left alone',
     aborted.followed.length === 0 && done.followed.length === 0,
     JSON.stringify({ aborted: aborted.followed.length, done: done.followed.length }))
-  A('T60 the pass is paced by wakeBatch, not the whole fleet at once',
-    summary.submitted <= 1, 'submitted=' + summary.submitted)
+  // At wakeBatch 5 every agent is EVALUATED in one pass: only the two stuck
+  // ones submit — running/aborted/done are excluded by judgment. (The
+  // wakeBatch=1 pacing is pinned separately by the resumesLeft source pins
+  // and the recovery materialization pacing in T74/T78.)
+  A('T60 exactly the stuck conversations submit',
+    summary.submitted === 2, 'SUMMARY ' + JSON.stringify({ ...summary,
+      cut: cutOff.followed.length, failed: failed.followed.length,
+      statusCut: cutOff.status, statusFailed: failed.status,
+      plan: JSON.stringify(planWindows) }))
   wEngine.dispose()
   CFG.conversationModeWakeBatch = 1
 }
@@ -2906,9 +2922,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // user's original model — the durable contract for a healthy plan).
   A('T75 the batch restores the orphaned episodes to their originals',
     bBatch.restored === 2 && bBatch.pending === 0
-      && aMap5.get('rec-b').selection.model === 'glm-5.4'
-      && aMap5.get('rec-a').selection.model === 'glm-5.3-flash',
-    JSON.stringify({ batch: bBatch, b: aMap5.get('rec-b').selection, a: aMap5.get('rec-a').selection }))
+      && aMap5.get('rec-b')?.selection?.model === 'glm-5.4'
+      && aMap5.get('rec-a')?.selection?.model === 'glm-5.3-flash',
+    JSON.stringify({ batch: bBatch, b: aMap5.get('rec-b')?.selection, a: aMap5.get('rec-a')?.selection }))
 
   // Policy off: recovery must not materialize anything.
   sessionQueryFace = {
@@ -2969,12 +2985,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       agent.session.__events.push(...JSON.parse(JSON.stringify(logs[sessionId] ?? [])))
       agent.status = 'idle'
       agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
-      // A real followup OPENS a turn: the conversation goes running, so later
-      // passes correctly leave it alone instead of re-nudging it forever.
+      // A real followup OPENS a turn AND the agent goes RUNNING: later passes
+      // correctly leave it alone instead of re-nudging it forever.
       const realFollowup = agent.followup
       agent.followup = (message) => {
         realFollowup(message)
         agent.session.__events.push({ type: 'turn/start', data: { turn: agent.session.__events.length } })
+        agent.status = 'running'
       }
       aMap6.set(sessionId, agent)
       return { agent }
@@ -3052,12 +3069,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   if (m !== null) {
     const isComponent = new Function('value', m[1])
     const forwardRef = { $$typeof: Symbol.for('react.forward_ref'), render: () => null }
-    const memo = { $$typeof: Symbol.for('react.memo'), render: () => null }
     A('T79 a plain function component is accepted',
       isComponent(function Switch() {}) === true, 'function')
     A('T79 a forwardRef component (the Host Button) is accepted',
       isComponent(forwardRef) === true, JSON.stringify({ t: typeof forwardRef.render }))
-    A('T79 a memo component is accepted', isComponent(memo) === true, 'memo')
+    // A REAL React.memo(fn) is {$$typeof, type, compare} — no top-level
+    // render — so the render-only isComponent REJECTS it. The kit uses no
+    // memo components today; if a future kit ships one, isComponent must
+    // learn the memo shape deliberately rather than by accident.
+    const realMemo = { $$typeof: Symbol.for('react.memo'), type: function () {}, compare: null }
+    A('T79 a real memo component is rejected by the render-only check (documented)',
+      isComponent(realMemo) === false, 'memo')
     A('T79 a plain non-component object is rejected',
       isComponent({ render: 'not-a-function' }) === false, 'plain object')
     A('T79 null and undefined are rejected',
@@ -3350,9 +3372,19 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   await engineM.handleFailure('ord-1', { code: 'QUOTA', message: 'plan exhausted' })
   NOW += 60000
   await engineM.handleFailure('ord-2', { code: 'QUOTA', message: 'plan exhausted' })
+  // The THIRD episode enters the map LAST but carries the EARLIEST stamp:
+  // Map iteration order would put it after ord-2, so this fixture makes the
+  // sort LOAD-BEARING (a prior fixture demoted in ascending stamp order and
+  // the sort was a silent no-op — an independent mutation deleted it green).
+  NOW -= 120000
+  const o3 = privateAgent('ord-3', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  aMapO.set('ord-3', o3)
+  o3.status = 'idle'
+  o3.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  await engineM.handleFailure('ord-3', { code: 'QUOTA', message: 'plan exhausted' })
   const rowsNow = engineM.inspect().restore.rows.map(r => r.sessionId)
-  A('T84 the two episodes are stamped and sorted oldest-first',
-    rowsNow[0] === 'ord-1' && rowsNow[1] === 'ord-2',
+  A('T84 episodes sort oldest-first even against insertion order',
+    rowsNow[0] === 'ord-3' && rowsNow[1] === 'ord-1' && rowsNow[2] === 'ord-2',
     JSON.stringify({ rows: rowsNow, stamps: engineM.inspect().restore.rows.map(r => r.since) }))
   engineM.dispose()
   planWindows = {}
@@ -3420,16 +3452,34 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 }
 
 
-// T86: a cold-seeded episode's stamp is UNKNOWN (null) — never invented from
-// the adopting process's clock. The reachable reset lives in seedFromRecords
-// (the live-path adoption of a durable record); a prior round removed the
-// recovery-walk's own stamp citing unreachability, and the seed path's reset
-// was left unpinned (a reviewer deleted it with the whole suite green).
+// T86: the cold-seed path adopts an orphaned episode and restores it to its
+// recorded original in ONE pass (the sweep's own tick), closing the episode —
+// the row disappears and the stamp is never observable, which is why no
+// stamp assertion belongs here (T84 owns ordering).
 {
+  // A DEDICATED engine + map: the shared instance accumulates entries from
+  // every earlier test, which polluted this scenario's adoption (measured:
+  // the sweep never even visited the seed agent under the shared instance).
+  CFG.conversationModeWakeBatch = 1
   const seedLog = [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const aMapS = new Map()
   const agent = privateAgent('seed-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  agentsById.delete('seed-1')
+  aMapS.set('seed-1', agent)
   agent.session.__events.push(...JSON.parse(JSON.stringify(seedLog)))
-  agentsById.set('seed-1', agent)
+  const ctxS = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapS.get(id), list: () => [...aMapS.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxS, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxS.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineS = installConversationMode(ctxS, ctxS.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
   // The plan is HEALTHY (percent is the USED share): the sweep adopts the
   // orphaned episode and returns it to the recorded original in one pass.
   planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
@@ -3439,23 +3489,146 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     agent.selection.provider === 'zai-coding-cn' && agent.selection.model === 'glm-5.4',
     JSON.stringify(agent.selection))
   A('T86 the episode is closed after the restore (no lingering row)',
-    engineRef.inspect().restore.rows.every(r => r.sessionId !== 'seed-1'),
-    JSON.stringify(engineRef.inspect().restore.rows))
-  // The ordering pin: a NEW episode (stamped now) must sort AFTER any older
-  // stamped episode. Re-demote seed-1 (stamped at this later time) and assert
-  // it lands after... — with only seed-2 open, add seed-2 with its own stamp
-  // and compare.
-  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+    engineS.inspect().restore.rows.every(r => r.sessionId !== 'seed-1'),
+    JSON.stringify(engineS.inspect().restore.rows))
   const late = privateAgent('seed-2', { provider: 'zai-coding-cn', model: 'glm-5.4' })
-  agentsById.set('seed-2', late)
+  aMapS.set('seed-2', late)
   late.status = 'idle'
   late.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
   NOW += 60000
-  await engine.handleFailure('seed-2', { code: 'QUOTA', message: 'plan exhausted' })
-  const ordered = engineRef.inspect().restore.rows.map(r => r.sessionId)
-  agentsById.delete('seed-1')
-  agentsById.delete('seed-2')
+  await engineS.handleFailure('seed-2', { code: 'QUOTA', message: 'plan exhausted' })
+  const ordered = engineS.inspect().restore.rows.map(r => r.sessionId)
+  aMapS.delete('seed-1')
+  aMapS.delete('seed-2')
   planWindows = {}
+}
+
+
+// T87: an OPEN turn on an IDLE agent is an ORPHANED turn — the Host process
+// died mid-turn and the conversation has been dead since. The real restarted
+// host measured dozens of sessions in exactly this shape (open turn, idle
+// agent) while the wake pass reported zero candidates, because the log shape
+// of "orphaned" and "actively streaming" is identical (turn/start, no end)
+// and the discriminator is the agent's live status.
+{
+  // A DEDICATED engine with wakeBatch 5 and NO other candidates: the budget
+  // cannot mask the streaming exclusion, and sendInto's own guard cannot
+  // pre-decline a candidate that is judged first (both masked the assertion
+  // in an earlier mutation round — measured).
+  CFG.conversationModeWakeBatch = 5
+  const aMapQ = new Map()
+  const mkQ = (id, status) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.status = status
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    a.session.__events.push({ type: 'turn/start', data: { turn: 1 } })
+    aMapQ.set(id, a)
+    return a
+  }
+  const orphan = mkQ('orph-1', 'idle')
+  const streaming = mkQ('orph-2', 'running')
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxQ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapQ.get(id), list: () => [...aMapQ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxQ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxQ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineQ = installConversationMode(ctxQ, ctxQ.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const summary = await engineQ.wakeAllAbnormal()
+  // EXACT counts: exactly the orphan is considered (the streaming agent is
+  // excluded by the discriminator), and the skipped count proves the
+  // exclusion is what protected the streaming agent.
+  A('T87 an orphaned open turn (idle agent) is considered stuck',
+    summary.considered === 1 && summary.skipped === 1,
+    JSON.stringify(summary))
+  const orphanNudge = orphan.followed?.[0]?.content?.[0]?.text ?? ''
+  A('T87 the orphaned conversation is nudged exactly once, with resume text',
+    (orphan.followed?.length ?? 0) === 1 && orphanNudge.length > 0,
+    JSON.stringify({ n: orphan.followed?.length ?? 0, text: orphanNudge }))
+  A('T87 a genuinely streaming agent is never nudged',
+    (streaming.followed?.length ?? 0) === 0 && streaming.status === 'running',
+    JSON.stringify({ n: streaming.followed?.length ?? 0, status: streaming.status }))
+  engineQ.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
+
+// T89: NO corpus cap — the interrupted conversation may be an OLD creation
+// (listSessions orders by CREATED date; the real host's walk at cap 300
+// queued ZERO candidates while 34 interrupted sessions sat in the corpus,
+// several of them days-old creations). A candidate at the very END of a
+// large corpus must still be revived.
+{
+  CFG.conversationModeWakeBatch = 3
+  const many = []
+  const logs2 = {}
+  for (let i = 0; i < 25; i += 1) {
+    const id = 'tail-' + i
+    logs2[id] = [{ type: 'turn/start', data: { turn: 1 } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }]
+    many.push(persistedRecord(id, logs2[id]))
+  }
+  // The candidate is the LAST record of a 26-record corpus.
+  const tailId = 'tail-interrupted'
+  logs2[tailId] = turnLog('interrupted')
+  many.push(persistedRecord(tailId, logs2[tailId]))
+  sessionQueryFace = {
+    listSessions: async () => many.slice(),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logs2[id] ?? [] }),
+  }
+  const aMapP = new Map()
+  let tailResumed = 0
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      tailResumed += 1
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.session.__events.push(...JSON.parse(JSON.stringify(logs2[sessionId] ?? [])))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapP.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxP = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP.get(id), list: () => [...aMapP.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineP = installConversationMode(ctxP, ctxP.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive until done (26 candidates, wakeBatch 3 → ~9 ticks; headroom 20).
+  for (let tick = 0; tick < 20 && engineP.inspect().recovery.done !== true; tick += 1) {
+    await advance(16000)
+    await drainAll()
+  }
+  const snapP = engineP.inspect().recovery
+  A('T89 the walk covers the whole corpus without a cap',
+    snapP.done === true && snapP.scanned === 26,
+    JSON.stringify(snapP))
+  A('T89 the tail candidate is revived (only it qualifies — the rest are done)',
+    tailResumed === 1 && aMapP.has(tailId),
+    JSON.stringify({ tailResumed }))
+  engineP.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
