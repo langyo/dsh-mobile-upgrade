@@ -4283,6 +4283,14 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     for (const event of events) a.session.__events.push(event)
     a.status = 'idle'
     a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    // A real followup OPENS a turn AND the agent goes running: later passes
+    // leave it alone instead of re-nudging it forever.
+    const realFollowup = a.followup
+    a.followup = (message) => {
+      realFollowup(message)
+      a.session.__events.push({ type: 'turn/start', data: { turn: a.session.__events.length } })
+      a.status = 'running'
+    }
     aMapM.set(id, a)
     return a
   }
@@ -4301,12 +4309,19 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   }
   const engineM2 = installConversationMode(ctxM, ctxM.logger(), () => CFG,
     { appendPluginRecord: hostAppendPluginRecord })
+  CFG.conversationModeWakeBatch = 1
   await engineM2.wakeAllAbnormal()
-  A('T102 a max-tokens-truncated turn inside the window is revived',
+  A('T102 a max-tokens-truncated turn inside the window is revived (pass 1 budget)',
     (recent.followed?.length ?? 0) === 1,
     JSON.stringify({ n: recent.followed?.length ?? 0 }))
-  A('T102 a max-tokens turn beyond the window stays alone',
+  A('T102 the stale one is budget-deferred, not judged done (pass 1)',
     (stale.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: stale.followed?.length ?? 0 }))
+  // Pass 2: the budget frees — and the FOLD is what makes the stale one a
+  // candidate at all: max-tokens is truncated work (stuck) at ANY age.
+  await engineM2.wakeAllAbnormal()
+  A('T102 the max-tokens fold revives the stale truncated turn on pass 2',
+    (stale.followed?.length ?? 0) === 1,
     JSON.stringify({ n: stale.followed?.length ?? 0 }))
   engineM2.dispose()
   CFG.conversationModeReviveWindowMin = 720
@@ -4358,6 +4373,59 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify({ n: mt.followed?.length ?? 0 }))
   engineK.dispose()
   CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T103b: THE PRODUCTION CADENCE — the wake pass must be driven by the TICK
+// while the recovery walk runs, not only by materializations. A prior probe
+// (A9a S1) measured 1-of-3 live pre-boot-active conversations revived
+// because wakeAllAbnormal only fired on materializations; driving only
+// advance() here and asserting all three revive across ticks pins the
+// cadence.
+{
+  CFG.conversationModeWakeBatch = 1
+  const aMapT3 = new Map()
+  const mkT3 = (id) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapT3.set(id, a)
+    return a
+  }
+  const t1 = mkT3('cad-1')
+  const t2 = mkT3('cad-2')
+  const t3 = mkT3('cad-3')
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxT3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapT3.get(id), list: () => [...aMapT3.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineT3 = installConversationMode(ctxT3, ctxT3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive ONLY ticks (no direct wakeAllAbnormal): three ticks, wakeBatch 1.
+  for (let tick = 0; tick < 3; tick += 1) {
+    await advance(16000)
+    await settle()
+  }
+  A('T103b the tick cadence revives all three across passes',
+    (t1.followed?.length ?? 0) === 1 && (t2.followed?.length ?? 0) === 1 && (t3.followed?.length ?? 0) === 1,
+    JSON.stringify({ y1: t1.followed?.length ?? 0, y2: t2.followed?.length ?? 0, y3: t3.followed?.length ?? 0 }))
+  engineT3.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
