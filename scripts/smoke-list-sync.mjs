@@ -433,11 +433,17 @@ function sectionListenersDrained(client) {
     /route === '\/conversation-mode\/wake-all'/.test(host)
       && /wakeAllAbnormal/.test(host),
     'route present')
-  A('wake-all reuses handleFailure, so the configured rule decides',
-    /async function wakeAllAbnormal\(\)/.test(engine)
-      && /await handleFailure\(id,/.test(engine)
-      && /reason\?\.kind !== 'error'/.test(engine),
-    'policy reused')
+  A('wake-all judges a session by whether its last turn closed',
+    /function lastTurnState\(session\)/.test(engine)
+      && /event\?\.type === 'turn\/start'/.test(engine)
+      && /if \(open\) return 'open'/.test(engine)
+      && /endReason\.kind === 'error' \? 'failed' : 'done'/.test(engine),
+    'turn-open detection')
+  A('wake-all applies the configured rule, never a third one',
+    /if \(current\.mode === 'pause'\)/.test(engine)
+      && /if \(demote\(id, entry, current\.lane\)\)/.test(engine)
+      && /summary\.resumed \+= 1/.test(engine),
+    'rule reused')
 }
 
 // The update banner must be a singleton. A re-apply used to build another
