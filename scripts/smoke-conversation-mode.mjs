@@ -718,12 +718,9 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   // assertion above green while the policy went inert in production; this
   // stage fails instead.
   {
-    // The outer guard already proved this resolves, so re-probing here would
-    // be dead code that reads like coverage. Reuse the handle it resolved.
-    const { createRequire: cr } = await import('node:module')
-    const req2 = cr((process.env.DSH_INSTALL_ROOT ?? '/mnt/work/dsh') + '/package.json')
+    // The outer guard already proved this resolves; reuse the handle.
     {
-    const sm = await import(req2.resolve('@deepseek-ai/schemastery'))
+    const sm = await import(dshRequire.resolve('@deepseek-ai/schemastery'))
     const zz = sm.default ?? sm
     const realSchema = zz.object({
       conversationModeEnabled: zz.boolean().default(true).volatile(),
