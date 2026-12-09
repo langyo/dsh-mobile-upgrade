@@ -4415,11 +4415,26 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const t1 = mkT3('cad-1')
   const t2 = mkT3('cad-2')
   const t3 = mkT3('cad-3')
+  // A corpus that COMPLETES in the first tick, so `recovery.done` latches
+  // immediately: the remaining boot-active sessions must STILL revive on
+  // later ticks (a cadence gated on `done` starved them — measured 1/0/0).
+  // OUT of the revive window and cleanly completed: scanned, never queued, so
+  // `done` latches after the first tick while the three LIVE sessions above
+  // still owe their wake passes.
+  const doneLog = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 3600000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 3600000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('walk-done-103b', doneLog)],
+    readSession: async () => ({ session: { id: 'walk-done-103b' }, inheritedEventCount: 0, events: doneLog }),
+  }
   planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
   const ctxT3 = {
     get: (n) => {
       if (n === 'agents') return { get: id => aMapT3.get(id), list: () => [...aMapT3.values()] }
       if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
       return undefined
     },
     on: (k, fn) => { on(ctxT3, k, fn); return () => {} },
@@ -4434,10 +4449,15 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     await advance(16000)
     await settle()
   }
-  A('T103b the tick cadence revives all three across passes',
+  A('T103b the tick cadence revives all three across passes, after the walk completed',
     (t1.followed?.length ?? 0) === 1 && (t2.followed?.length ?? 0) === 1 && (t3.followed?.length ?? 0) === 1,
-    JSON.stringify({ y1: t1.followed?.length ?? 0, y2: t2.followed?.length ?? 0, y3: t3.followed?.length ?? 0 }))
+    JSON.stringify({ y1: t1.followed?.length ?? 0, y2: t2.followed?.length ?? 0, y3: t3.followed?.length ?? 0,
+      walkDone: engineT3.inspect().recovery.done }))
+  A('T103b the walk had already completed (the cadence is not walk-gated)',
+    engineT3.inspect().recovery.done === true,
+    JSON.stringify(engineT3.inspect().recovery))
   engineT3.dispose()
+  sessionQueryFace = undefined
   CFG.conversationModeWakeBatch = 1
   planWindows = {}
 }
