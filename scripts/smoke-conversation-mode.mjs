@@ -2071,6 +2071,39 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   grownEngine.dispose()
 }
 
+// 57. The restore sweep's ANNOUNCEMENT needs a positive assertion. Every
+//     existing check on that string is negative ("must not claim"), so making
+//     the sweep always say "Continuing." left the suite green while the
+//     headline restore never told the user it happened.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeResumeText = ''
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const pos = privateAgent('positive-57', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const posMap = new Map([['positive-57', pos]])
+  const posCtx = {
+    get: (n) => (n === 'agents' ? { get: id => posMap.get(id), list: () => [...posMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(posCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: posCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const posEngine = installConversationMode(posCtx, posCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await posEngine.handleFailure('positive-57', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  for (let round = 0; round < 4; round += 1) { await advance(16000); await settle() }
+  const msgs = pos.followed.map(m => m.content?.[0]?.text ?? '')
+  A('T57 a restore driven by observed health DOES announce it',
+    msgs.some(t => /plan is back/i.test(t)), JSON.stringify(msgs))
+  posEngine.dispose()
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
