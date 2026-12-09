@@ -664,7 +664,17 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
 //     that let the defect through, so it is pinned against the real schema.
 {
   const { createRequire } = await import('node:module')
-  const dshRequire = createRequire('/mnt/work/dsh/package.json')
+  // The live dsh tree is not present on a bare checkout (CI/publish), so these
+  // stages skip rather than crash the gate.
+  const dshRoot = process.env.DSH_INSTALL_ROOT ?? '/mnt/work/dsh'
+  let dshRequire = null
+  try {
+    dshRequire = createRequire(dshRoot + '/package.json')
+    dshRequire.resolve('@deepseek-ai/schemastery')
+  } catch { dshRequire = null }
+  if (dshRequire === null) {
+    A('T11 host tree unavailable here — volatile-ref stage skipped', true)
+  } else {
   const schemasteryMod = await import(dshRequire.resolve('@deepseek-ai/schemastery'))
   const z = schemasteryMod.default ?? schemasteryMod
   // Same nesting the plugin config uses: plain fields beside a volatile one.
@@ -704,7 +714,14 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   // stage fails instead.
   {
     const { createRequire: cr } = await import('node:module')
-    const req2 = cr('/mnt/work/dsh/package.json')
+    let req2 = null
+    try {
+      req2 = cr((process.env.DSH_INSTALL_ROOT ?? '/mnt/work/dsh') + '/package.json')
+      req2.resolve('@deepseek-ai/schemastery')
+    } catch { req2 = null }
+    if (req2 === null) {
+      A('T11 second stage skipped — host tree unavailable', true)
+    } else {
     const sm = await import(req2.resolve('@deepseek-ai/schemastery'))
     const zz = sm.default ?? sm
     const realSchema = zz.object({
@@ -728,7 +745,9 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
       refEngine.inspect().mode === 'fallback')
     refEngine.dispose?.()
   }
-  A('T11 an unwrapped lane string survives parseLane',
+}
+
+A('T11 an unwrapped lane string survives parseLane',
     (() => {
       const probe = installConversationMode(ctx, ctx.logger(), () => ({
         conversationModeEnabled: unwrap(resolved.plain) === 'p',
@@ -737,6 +756,7 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
       }))
       return probe.inspect().lane.length === 2
     })())
+  }
 }
 
 // 12. RESTART DURABILITY: after a host restart the in-memory map is empty,
