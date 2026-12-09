@@ -3503,9 +3503,7 @@ function mfxTr(hans, hant, en) {
 				// Surfaces, borders and labels ride the host's theme tokens (the
 				// same pair the connection card uses), so the panel reads as a
 				// native menu surface on a light theme instead of a fixed dark
-				// box; the literals are the pre-theme-host fallback. z-index 94
-				// sits above the connection card (93) and below the update
-				// banner (200).
+				// box; the literals are the pre-theme-host fallback.
 				// In-flow, NOT fixed: the card is the body of a settings SECTION,
 				// so it must sit inside the host's own scroll container. A fixed
 				// layer escapes that container and gets clipped on a phone — the
@@ -3572,7 +3570,6 @@ function mfxTr(hans, hant, en) {
 			// Rendered INSIDE the host's settings section, not as a fixed
 			// overlay: the host owns the modal, the scroll container and the
 			// back affordance, so nothing can clip or cover it on a phone.
-			cmCard.setAttribute("data-open", "1");
 			var cmHead = document.createElement("div");
 			cmHead.className = "mfx-cm-head";
 			var cmTitleEl = document.createElement("span");
