@@ -4566,6 +4566,53 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 }
 
 
+
+// T107: a THROWING followup must not mark the conversation handled. The
+// marker fires only on (a) an accepted send or (b) a decline BY OUR OWN
+// PENDING NUDGE; a throw leaves it unmarked so the next pass retries (a
+// prior round showed mark-on-throw permanently abandoned the conversation —
+// followed stayed 0 forever).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeWakeBatch = 5
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const aMapT7 = new Map()
+  const thr = privateAgent('throw-107', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  thr.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const tevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of tevents) thr.session.__events.push(event)
+  thr.status = 'idle'
+  thr.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  thr.followupAttempts = 0
+  thr.followup = () => { thr.followupAttempts += 1; throw new Error('transport down') }
+  aMapT7.set('throw-107', thr)
+  const ctxT7 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapT7.get(id), list: () => [...aMapT7.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT7, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT7.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineT7 = installConversationMode(ctxT7, ctxT7.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let pass = 0; pass < 3; pass += 1) {
+    await engineT7.wakeAllAbnormal({ bootRevivalOnly: true })
+  }
+  A('T107 a throwing followup keeps the conversation retryable (not marked handled)',
+    thr.followupAttempts >= 3,
+    JSON.stringify({ attempts: thr.followupAttempts }))
+  engineT7.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
