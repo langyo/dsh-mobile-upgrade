@@ -418,6 +418,25 @@ function sectionListenersDrained(client) {
   return /sectionListeners\.splice\(0\)/.test(client)
 }
 
+// The update banner must be a singleton. A re-apply used to build another
+// banner with the same id and leave the previous one on screen, so a page that
+// had been edited a few times accumulated a stack of them.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('the update banner removes any earlier one before showing',
+    /function clearBanners\(\) \{[\s\S]{0,400}?querySelectorAll\("#mfx-update-banner"\)/.test(client)
+      && /clearBanners\(\);\s*\n\s*var offerReload/.test(client.replace(/\t/g, '  '))
+      || /clearBanners\(\);/.test(client) && /querySelectorAll\("#mfx-update-banner"\)/.test(client),
+    'singleton banner')
+  A('a re-apply clears stale banners at startup',
+    /var clearBanners = function \(\) \{/.test(client)
+      && /clearBanners\(\);\n\t+var offerReload/.test(client),
+    'startup cleanup')
+  A('the banner does not nag again for the same build',
+    /BANNER_SEEN_KEY/.test(client) && /sessionStorage\.setItem\(BANNER_SEEN_KEY, BUILD\)/.test(client),
+    'per-build dedupe')
+}
+
 // The editor is a settings SECTION (its own nav page), not a fixed overlay.
 // A self-drawn layer at z-index 94 sits below the host modal stack and gets
 // clipped on a phone — the field report. These pins are text-based because the

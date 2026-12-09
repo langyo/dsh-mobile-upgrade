@@ -11,6 +11,9 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// Identity shared with the host half: the settings section key and the
 	// route prefix both derive from the package name, so the two halves can
 	// only ever name this plugin in one way.
+	// Session-scoped memory of which build the update banner already named, so
+	// a re-apply cannot re-nag about the same version.
+	var BANNER_SEEN_KEY = "mfx-update-banner-seen";
 	var PLUGIN_ID = "dsh-mobile-upgrade";
 	var ROUTE_PREFIX = "/plugins/" + PLUGIN_ID;
 	// Settings-section key for the fallback-lane page. Derived from the plugin
@@ -448,20 +451,57 @@ function mfxTr(hans, hant, en) {
 				var banner = null;
 				var bannerShown = false;
 				var reloading = false;
+				// One banner for the whole page, whatever ran before. A re-apply
+				// (config change, module reload) used to build a second banner
+				// with the same id and leave the first in place, so a page that
+				// was edited a few times accumulated a stack of them.
+				var clearBanners = function () {
+					var stale = document.querySelectorAll("#mfx-update-banner");
+					for (var i = 0; i < stale.length; i++) {
+						if (stale[i].parentNode) stale[i].parentNode.removeChild(stale[i]);
+					}
+					for (var j = overlayEls.length - 1; j >= 0; j--) {
+						if (overlayEls[j] && overlayEls[j].id === "mfx-update-banner") overlayEls.splice(j, 1);
+					}
+				};
+				clearBanners();
 				var offerReload = function () {
 					if (bannerShown) return;
 					bannerShown = true;
-					banner = document.createElement("button");
-					banner.type = "button";
-					banner.id = "mfx-update-banner";
-					banner.textContent = mfxTr("插件已更新到 v", "外掛已更新到 v", "Plugin updated to v") + BUILD
-					+ mfxTr(" · 点此刷新", " · 點此重新整理", " · click to reload");
-					banner.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:96px;" +
-						"z-index:200;max-width:88vw;padding:10px 16px;border:none;border-radius:12px;" +
+					// Already told about this exact build: do not nag again.
+					try {
+						if (window.sessionStorage.getItem(BANNER_SEEN_KEY) === BUILD) return;
+						window.sessionStorage.setItem(BANNER_SEEN_KEY, BUILD);
+					} catch (e) {}
+					clearBanners();
+					var box = document.createElement("div");
+					box.id = "mfx-update-banner";
+					box.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:96px;" +
+						"z-index:200;display:flex;align-items:center;gap:10px;max-width:88vw;" +
+						"padding:8px 10px 8px 14px;border-radius:12px;" +
 						"font-size:13px;line-height:18px;color:#fff;background:#3355dd;" +
-						"box-shadow:0 6px 20px rgba(0,0,0,.35);cursor:pointer";
-					banner.addEventListener("click", function () { reloading = true; location.reload(); });
-					overlayMount(banner);
+						"box-shadow:0 6px 20px rgba(0,0,0,.35)";
+					var go = document.createElement("button");
+					go.type = "button";
+					go.textContent = mfxTr("插件已更新到 v", "外掛已更新到 v", "Plugin updated to v") + BUILD
+						+ mfxTr(" · 点此刷新", " · 點此重新整理", " · click to reload");
+					go.style.cssText = "border:none;background:transparent;color:inherit;font:inherit;" +
+						"cursor:pointer;padding:2px 0";
+					go.addEventListener("click", function () { reloading = true; location.reload(); });
+					var no = document.createElement("button");
+					no.type = "button";
+					no.setAttribute("aria-label", mfxTr("关闭提示", "關閉提示", "Dismiss"));
+					no.textContent = "✕";
+					no.style.cssText = "flex:none;border:none;background:transparent;color:inherit;" +
+						"font-size:14px;line-height:1;cursor:pointer;opacity:.8;padding:4px";
+					no.addEventListener("click", function () {
+						bannerShown = true;
+						if (box.parentNode) box.parentNode.removeChild(box);
+					});
+					box.appendChild(go);
+					box.appendChild(no);
+					banner = box;
+					overlayMount(box);
 				};
 				var checkBuild = function () {
 					if (reloading) return;
