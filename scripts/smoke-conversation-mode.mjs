@@ -2881,7 +2881,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify(resumed))
   const recSnap = engineE.inspect().recovery
   A('T74 the recovery progress is observable',
-    recSnap.scanned === 5 && recSnap.matched === 2 && recSnap.done === true,
+    recSnap.scanned === 5 && recSnap.queued === 2 && recSnap.pending === 0 && recSnap.done === true,
     JSON.stringify(recSnap))
   A('T74 the resumed conversation got its policy nudge',
     (aMap5.get('rec-a')?.followed?.length ?? 0) >= 1,
@@ -3002,7 +3002,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   await drainAll()
   const midSnap = engineH.inspect().recovery
   A('T78 one tick scans at most the budget',
-    midSnap.scanned === 10 && midSnap.done === false,
+    midSnap.scanned === 10 && midSnap.done === false
+      && midSnap.pending === 9,
     JSON.stringify(midSnap))
   // Drive until done: with wakeBatch 1 and 25 candidates the queue drains ONE
   // resume per tick — and done may only latch when EVERY candidate has been
@@ -3015,7 +3016,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   }
   const endSnap = engineH.inspect().recovery
   A('T78 every candidate is revived before done latches',
-    endSnap.done === true && endSnap.materialized === 25 && bulkResumes === 25,
+    endSnap.done === true && endSnap.materialized === 25 && bulkResumes === 25
+      && endSnap.pending === 0,
     JSON.stringify({ snap: endSnap, resumes: bulkResumes }))
   // The wake pass must run in EVERY materializing step: gating it on the
   // lifetime counter skipped the pass on all later ticks (the same class of

@@ -647,8 +647,8 @@ function sectionListenersDrained(client) {
   // mutation dropping the numbers kept the prefix literal and every gate
   // green (measured by a final-round reviewer).
   A('the recovery progress line renders its counts',
-    /recovery\.scanned \+ "[^"]*"个国家会話|recovery\.scanned \+ "[^"]*"/.test(client)
-      && /recovery\.matched/.test(client)
+    /recovery\.scanned \+ /.test(client)
+      && /recovery\.pending/.test(client)
       && /recovery\.materialized/.test(client),
     'counts rendered')
   A('the state poll is torn down with the page',

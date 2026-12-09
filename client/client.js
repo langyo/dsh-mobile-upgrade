@@ -3968,12 +3968,12 @@ function mfxTr(hans, hant, en) {
 									+ cmT("，等待套餐恢复 ", "，等待方案恢復 ", ", waiting on the plan: ") + parked)),
 					recovery !== null && !recovery.done
 						? text({ marginTop: "4px" },
-							cmT("重启恢复：已扫描 " + recovery.scanned + " 个会话，发现 " + recovery.matched
-								+ " 个中断，已唤醒 " + recovery.materialized + "。",
-								"重啟恢復：已掃描 " + recovery.scanned + " 個會話，發現 " + recovery.matched
-								+ " 個中斷，已喚醒 " + recovery.materialized + "。",
-								"Restart recovery: scanned " + recovery.scanned + ", found " + recovery.matched
-								+ " interrupted, woke " + recovery.materialized + "."))
+							cmT("重启恢复：已扫描 " + recovery.scanned + " 个会话，待恢复 " + recovery.pending
+								+ " 个，已唤醒 " + recovery.materialized + "。",
+								"重啟恢復：已掃描 " + recovery.scanned + " 個會話，待恢復 " + recovery.pending
+								+ " 個，已喚醒 " + recovery.materialized + "。",
+								"Restart recovery: scanned " + recovery.scanned + ", " + recovery.pending
+								+ " pending, woke " + recovery.materialized + "."))
 						: null,
 					rows.length === 0
 						? null
