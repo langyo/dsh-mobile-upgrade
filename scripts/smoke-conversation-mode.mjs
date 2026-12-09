@@ -4127,6 +4127,67 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+
+// T101: W-round coverage — (a) LAST TURN WINS: a conversation the user
+// cancelled EARLIER but kept using (a completed turn after the abort, still
+// pre-boot) IS revived; (b) a session whose LAST event is POST-BOOT (touched
+// since the restart) is NOT revived — the upper bound of the window is
+// load-bearing; (c) the walk does not materialize abort-only records.
+{
+  CFG.conversationModeWakeBatch = 3
+  const aMapX = new Map()
+  const mkX = (id, events) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapX.set(id, a)
+    return a
+  }
+  const abortThenUse = mkX('mix-abort-101', [
+    { type: 'turn/start', seq: 0, time: NOW - 60 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 60 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted' } } },
+    { type: 'turn/start', seq: 2, time: NOW - 20 * 60000, data: { turn: 2 } },
+    { type: 'turn/end', seq: 3, time: NOW - 20 * 60000 + 5000, data: { turn: 2, reason: { kind: 'completed' } } },
+  ])
+  mkX('abort-only-101', [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted' } } },
+  ])
+  mkX('touched-101', [
+    { type: 'turn/start', seq: 0, time: NOW - 60 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 60 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', seq: 2, time: NOW + 60 * 1000, data: { turn: 2 } },
+    { type: 'turn/end', seq: 3, time: NOW + 90 * 1000, data: { turn: 2, reason: { kind: 'completed' } } },
+  ])
+  const ctxX = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapX.get(id), list: () => [...aMapX.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxX, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxX.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineX = installConversationMode(ctxX, ctxX.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineX.wakeAllAbnormal()
+  A('T101 LAST TURN WINS: an earlier abort does not exclude a conversation used afterwards',
+    (abortThenUse.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: abortThenUse.followed?.length ?? 0 }))
+  A('T101 an abort-only conversation stays alone',
+    (aMapX.get('abort-only-101')?.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aMapX.get('abort-only-101')?.followed?.length ?? 0 }))
+  A('T101 a session touched after boot is never boot-revived (upper bound)',
+    (aMapX.get('touched-101')?.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aMapX.get('touched-101')?.followed?.length ?? 0 }))
+  engineX.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
