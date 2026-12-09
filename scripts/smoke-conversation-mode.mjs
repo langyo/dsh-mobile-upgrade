@@ -2561,8 +2561,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // component check must accept both shapes or the page degrades itself on
   // the real host (measured in the live console before this fix).
   A('T69 the component check accepts forwarded components',
-    /typeof value === "function" ? true : true/.test(clientSrc) === false
-      && /typeof value\.render === "function" \|\| typeof value\.\$\$typeof !== "undefined"/.test(clientSrc),
+    // The acceptance clause is the render-function test alone: a bare
+    // $$typeof brand (a lazy payload) is not renderable here. (A prior
+    // revision accepted any $$typeof-carrying object; W1 noted the
+    // over-acceptance and the clause was tightened to render-only.)
+    /typeof value\.render === "function";/.test(clientSrc)
+      && !/\|\| typeof value\.\$\$typeof/.test(clientSrc),
     'forwardRef accepted')
   A('T69 the page renders the host Switch and SegmentedControl',
     /h\(kit\.Switch, \{/.test(clientSrc)
@@ -3412,6 +3416,49 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   engineN.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
+  planWindows = {}
+}
+
+
+// T86: a cold-seeded episode's stamp is UNKNOWN (null) — never invented from
+// the adopting process's clock. The reachable reset lives in seedFromRecords
+// (the live-path adoption of a durable record); a prior round removed the
+// recovery-walk's own stamp citing unreachability, and the seed path's reset
+// was left unpinned (a reviewer deleted it with the whole suite green).
+{
+  const seedLog = [...turnLog('done'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.4' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
+  const agent = privateAgent('seed-1', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  agent.session.__events.push(...JSON.parse(JSON.stringify(seedLog)))
+  agentsById.set('seed-1', agent)
+  // The plan is HEALTHY (percent is the USED share): the sweep adopts the
+  // orphaned episode and returns it to the recorded original in one pass.
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  await advance(16000)
+  await settle()
+  A('T86 the cold-seeded episode is adopted and restored to its recorded original',
+    agent.selection.provider === 'zai-coding-cn' && agent.selection.model === 'glm-5.4',
+    JSON.stringify(agent.selection))
+  A('T86 the episode is closed after the restore (no lingering row)',
+    engineRef.inspect().restore.rows.every(r => r.sessionId !== 'seed-1'),
+    JSON.stringify(engineRef.inspect().restore.rows))
+  // The ordering pin: a NEW episode (stamped now) must sort AFTER any older
+  // stamped episode. Re-demote seed-1 (stamped at this later time) and assert
+  // it lands after... — with only seed-2 open, add seed-2 with its own stamp
+  // and compare.
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  const late = privateAgent('seed-2', { provider: 'zai-coding-cn', model: 'glm-5.4' })
+  agentsById.set('seed-2', late)
+  late.status = 'idle'
+  late.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  NOW += 60000
+  await engine.handleFailure('seed-2', { code: 'QUOTA', message: 'plan exhausted' })
+  const ordered = engineRef.inspect().restore.rows.map(r => r.sessionId)
+  A('T86 the stamped episode sorts oldest-first among open rows',
+    ordered.length === 1 && ordered[0] === 'seed-2'
+      && engineRef.inspect().restore.rows[0].since === NOW - 60000 + 60000,
+    JSON.stringify({ ordered, rows: engineRef.inspect().restore.rows }))
+  agentsById.delete('seed-1')
+  agentsById.delete('seed-2')
   planWindows = {}
 }
 
