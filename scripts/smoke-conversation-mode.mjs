@@ -2927,6 +2927,81 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
+
+// T78: the recovery walk is BUDGETED — a big corpus advances a batch per tick
+// instead of replay-validating hundreds of logs in one pass.
+{
+  CFG.conversationModeWakeBatch = 1
+  const many = []
+  const logs = {}
+  for (let i = 0; i < 25; i += 1) {
+    const id = 'bulk-' + i
+    logs[id] = turnLog('interrupted')
+    many.push(persistedRecord(id, logs[id]))
+  }
+  sessionQueryFace = {
+    listSessions: async () => many.slice(),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logs[id] ?? [] }),
+  }
+  const aMap6 = new Map()
+  let bulkResumes = 0
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      bulkResumes += 1
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMap6.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  // A DEDICATED engine: the shared instance's ticks would consume the same
+  // fixtures and cross-contaminate both counts.
+  const ctxH = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap6.get(id), list: () => [...aMap6.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxH, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxH.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineH = installConversationMode(ctxH, ctxH.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive three ticks: 10 + 10 + 5. The tick schedules its sweep as an async
+  // chain (listSessions/readSession awaits), so each tick is followed by a
+  // full macrotask drain before the snapshot — otherwise the snapshot races
+  // the sweep's own awaits.
+  const drainAll = async () => { for (let i = 0; i < 30; i += 1) await new Promise(r2 => realSetImmediate(r2)) }
+  await advance(16000)
+  await drainAll()
+  const midSnap = engineH.inspect().recovery
+  A('T78 one tick scans at most the budget',
+    midSnap.scanned === 10 && midSnap.done === false,
+    JSON.stringify(midSnap))
+  await advance(16000)
+  await drainAll()
+  await advance(16000)
+  await drainAll()
+  const endSnap = engineH.inspect().recovery
+  A('T78 the walk finishes the corpus across ticks',
+    endSnap.scanned === 25 && endSnap.done === true,
+    JSON.stringify(endSnap))
+  A('T78 resumes stay paced at wakeBatch per tick, not a burst of 25',
+    bulkResumes === 3,
+    JSON.stringify({ resumes: bulkResumes }))
+  engineH.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
