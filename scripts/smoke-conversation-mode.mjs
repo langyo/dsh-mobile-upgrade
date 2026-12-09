@@ -4044,6 +4044,89 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T99: a USER-CANCELLED turn (aborted) is NOT revived on boot, even inside
+// the window — the user stopped that conversation on purpose. One documented
+// exclusion from the user's criterion (a reviewer probe revived an aborted
+// session because the fold only distinguishes stuck vs done).
+{
+  CFG.conversationModeReviveWindowMin = 720
+  const aMapB = new Map()
+  const mkB = (id, kind) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapB.set(id, a)
+    return a
+  }
+  const aborted = mkB('aborted-99', 'aborted')
+  const completed = mkB('done-99', 'completed')
+  const ctxB = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapB.get(id), list: () => [...aMapB.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB = installConversationMode(ctxB, ctxB.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineB.wakeAllAbnormal()
+  A('T99 a user-cancelled conversation is NOT revived on boot',
+    (aborted.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: aborted.followed?.length ?? 0 }))
+  A('T99 a cleanly-completed conversation inside the window IS revived',
+    (completed.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: completed.followed?.length ?? 0 }))
+  engineB.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
+// T100: the revive route's nudge is a REAL followup, not just a reported
+// flag — the effect (agent.followed) is what the assertion pins (a prior
+// round showed the reported flag alone can lie).
+{
+  const aMapU2 = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapU2.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const ctxU2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU2.get(id), list: () => [...aMapU2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineU2 = installConversationMode(ctxU2, ctxU2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const outU2 = await engineU2.reviveByIds(['eff-100'])
+  A('T100 the revive route performs the followup it reports',
+    outU2.results[0]?.nudged === true && (aMapU2.get('eff-100')?.followed?.length ?? 0) === 1,
+    JSON.stringify({ reported: outU2.results[0], effect: aMapU2.get('eff-100')?.followed?.length ?? 0 }))
+  engineU2.dispose()
+  sessionControllerFace = undefined
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
