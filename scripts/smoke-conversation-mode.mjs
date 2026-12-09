@@ -4707,6 +4707,25 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T109 the plugin owns post-boot writes without losing its own revival',
     (r2.followed?.length ?? 0) === 1,
     JSON.stringify({ n: r2.followed?.length ?? 0 }))
+
+  // T109b: the LAST turn boundary may be an OPEN turn/start (no closer) —
+  // possibly with a plugin record written after it. The fold must still read
+  // that start's timestamp (a reviewer mutation counting only turn/ends
+  // survived the suite on exactly this shape).
+  const open = privateAgent('openstart-109b', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  open.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const oevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 20 * 60000, data: { turn: 1 } },
+    { type: 'plugin:conversation-mode/retired', seq: 1, time: NOW + 60000, data: {}, ignorable: true },
+  ]
+  for (const event of oevents) open.session.__events.push(event)
+  open.status = 'idle'
+  open.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapR2.set('openstart-109b', open)
+  await engineR2.wakeAllAbnormal({ bootRevivalOnly: true })
+  A('T109b an open turn/start (followed by a plugin write) still counts as the last boundary',
+    (open.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: open.followed?.length ?? 0 }))
   engineR2.dispose()
   CFG.conversationModeReviveWindowMin = 720
 }
