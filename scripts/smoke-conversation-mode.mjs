@@ -3218,20 +3218,29 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   let listCalled = 0
   const deferredList = () => new Promise(resolve => { releaseList = resolve })
   const wireResume = []
+  const midLog = [...turnLog('interrupted'), demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })]
   sessionQueryFace = {
     listSessions: async () => {
       listCalled += 1
       if (listCalled === 1) {
         // First call: hold the sweep in its discovery phase.
         await deferredList()
-        return [persistedRecord('mid-1', turnLog('interrupted'))]
+        return [persistedRecord('mid-1', midLog)]
       }
       return []
     },
-    readSession: async () => ({ session: { id: 'mid-1' }, inheritedEventCount: 0, events: turnLog('interrupted') }),
+    readSession: async () => ({ session: { id: 'mid-1' }, inheritedEventCount: 0, events: midLog }),
   }
   sessionControllerFace = {
-    resolveAgent: async (sessionId) => { wireResume.push(sessionId); return { agent: null } },
+    resolveAgent: async (sessionId) => {
+      wireResume.push(sessionId)
+      const agent = privateAgent(sessionId, { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+      agent.session.__events.push(...JSON.parse(JSON.stringify(midLog)))
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapA.set(sessionId, agent)
+      return { agent }
+    },
   }
   const aMapA = new Map()
   const ctxL = {
@@ -3240,6 +3249,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
       if (n === 'sessionQuery') return sessionQueryFace
       if (n === 'sessionController') return sessionControllerFace
+      if (n === 'sessionTitle') return {
+        get: (session) => ({ title: '标题-' + session.id, source: { kind: 'user' }, messageSeqs: [], eventSeq: 1, updatedAt: 1 }),
+      }
       return undefined
     },
     on: (k, fn) => { on(ctxL, k, fn); return () => {} },
@@ -3269,20 +3281,76 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T83 a mid-sweep policy flip stops recovery before any resume',
     wireResume.length === 0,
     JSON.stringify({ resumes: wireResume }))
-  // Re-enable: the next tick re-reads the corpus and resumes normally.
+  // Re-enable with the plan DRAINED: the materialized conversation is handed
+  // to the policy, which demotes it onto the lane and parks it — the row
+  // STAYS, so its title is observable after materialization. (With a healthy
+  // plan the row is transient: adopted, restored, gone — also correct.)
   CFG.conversationModeEnabled = true
   releaseList = null
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
   await drainAll()
   await advance(16000)
   await drainAll()
-  A('T83 recovery resumes normally after re-enable',
+  A('T83 recovery hands the materialized conversation to the policy',
     wireResume.length === 1 && wireResume[0] === 'mid-1',
     JSON.stringify(wireResume))
+  const titleRows = engineL.inspect().restore.rows
+  const titleRow = titleRows.find(r => r.sessionId === 'mid-1')
+  A('T83 a recovered row carries the host title through the title service',
+    titleRow !== undefined && titleRow.title === '标题-mid-1'
+      && titleRow.original?.model === 'glm-5.3-flash',
+    JSON.stringify(titleRows))
+  A('T83 the demoted route of the recovered conversation is the lane tail',
+    aMapA.get('mid-1')?.selection?.provider === 'celestia',
+    JSON.stringify(aMapA.get('mid-1')?.selection))
+
   engineL.dispose()
   CFG.conversationModeEnabled = true
   sessionQueryFace = undefined
   sessionControllerFace = undefined
   planWindows = {}
+}
+
+
+// T84: the status rows are OLDEST-FIRST by episode stamp, and a recovery
+// adoption RESETS a stale stamp to unknown (null) instead of keeping the
+// previous episode's time — a reviewer measured the stale stamp surviving
+// adoption and flipping this order.
+{
+  CFG.conversationModeWakeBatch = 5
+  const aMapO = new Map()
+  const ctxM = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapO.get(id), list: () => [...aMapO.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxM, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxM.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineM = installConversationMode(ctxM, ctxM.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Two live conversations demoted at different times (stamps: t, t+60s).
+  const o1 = privateAgent('ord-1', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const o2 = privateAgent('ord-2', { provider: 'zai-coding-cn', model: 'glm-5.4' })
+  aMapO.set('ord-1', o1)
+  aMapO.set('ord-2', o2)
+  for (const a of [o1, o2]) { a.status = 'idle'; a.inbox = { nextTurn: [], nextStep: [], remove() { return true } } }
+  planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+  await engineM.handleFailure('ord-1', { code: 'QUOTA', message: 'plan exhausted' })
+  NOW += 60000
+  await engineM.handleFailure('ord-2', { code: 'QUOTA', message: 'plan exhausted' })
+  const rowsNow = engineM.inspect().restore.rows.map(r => r.sessionId)
+  A('T84 the two episodes are stamped and sorted oldest-first',
+    rowsNow[0] === 'ord-1' && rowsNow[1] === 'ord-2',
+    JSON.stringify({ rows: rowsNow, stamps: engineM.inspect().restore.rows.map(r => r.since) }))
+  engineM.dispose()
+  planWindows = {}
+  CFG.conversationModeWakeBatch = 1
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }

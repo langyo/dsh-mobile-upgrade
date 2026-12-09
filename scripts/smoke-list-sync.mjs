@@ -643,6 +643,14 @@ function sectionListenersDrained(client) {
       && /recovery !== null && !recovery\.done/.test(client)
       && /restart recovery|重啟恢復|重启恢复/i.test(client),
     'recovery progress shown')
+  // The progress line's COUNTS must be rendered, not just its prefix: a
+  // mutation dropping the numbers kept the prefix literal and every gate
+  // green (measured by a final-round reviewer).
+  A('the recovery progress line renders its counts',
+    /recovery\.scanned \+ "[^"]*"个国家会話|recovery\.scanned \+ "[^"]*"/.test(client)
+      && /recovery\.matched/.test(client)
+      && /recovery\.materialized/.test(client),
+    'counts rendered')
   A('the state poll is torn down with the page',
     /var timer = setInterval\(read, CM_STATE_MS\)/.test(client)
       && /clearInterval\(timer\)/.test(client),
