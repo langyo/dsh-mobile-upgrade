@@ -4304,6 +4304,53 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeReviveWindowMin = 720
 }
 
+
+// T103: a BLOCKED session (the host's own gate refusing to run — archived /
+// round-limited) is never boot-revived, and a max-tokens session revives via
+// the fold even with the revive window DISABLED (the fold, not the window,
+// is what carries max-tokens).
+{
+  CFG.conversationModeReviveWindowMin = 0
+  const aMapK = new Map()
+  const mkK = (id, kind, offsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - offsetMs, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - offsetMs + 5000, data: { turn: 1, reason: { kind } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapK.set(id, a)
+    return a
+  }
+  const blocked = mkK('blocked-103', 'blocked', 30 * 60000)
+  const mt = mkK('mt-103', 'max-tokens', 30 * 60000)
+  const ctxK = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapK.get(id), list: () => [...aMapK.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxK, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxK.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineK = installConversationMode(ctxK, ctxK.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineK.wakeAllAbnormal()
+  A('T103 a blocked session is never boot-nudged (the gate owns it)',
+    (blocked.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: blocked.followed?.length ?? 0 }))
+  A('T103 a max-tokens turn revives via the fold even with the window disabled',
+    (mt.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: mt.followed?.length ?? 0 }))
+  engineK.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
