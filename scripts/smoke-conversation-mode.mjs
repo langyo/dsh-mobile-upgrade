@@ -2122,6 +2122,220 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   posEngine.dispose()
 }
 
+// 58. The effort a conversation runs at must survive a demotion. A lane entry
+//     names one only when the user wrote `provider/model/effort`; otherwise the
+//     step down used to drop it entirely and the Host fell back to that model's
+//     default, so a demotion quietly changed how hard the conversation thought.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const eff = privateAgent('effort-58', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  eff.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'max' }
+  const effMap = new Map([['effort-58', eff]])
+  const effCtx = {
+    get: (n) => (n === 'agents' ? { get: id => effMap.get(id), list: () => [...effMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(effCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: effCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const effEngine = installConversationMode(effCtx, effCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await effEngine.handleFailure('effort-58', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T58 a demotion carries the reasoning effort onto the backup route',
+    eff.selection.provider === 'celestia' && eff.selection.reasoningEffort === 'max',
+    JSON.stringify(eff.selection))
+  effEngine.dispose()
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+}
+
+// 59. A nudge must never be queued. `followup` stacks on a busy conversation,
+//     and two wake passes left "Continuing." and "Continuing on a backup model."
+//     sitting in the inbox of one that was already working.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const busy = privateAgent('busy-59', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  busy.status = 'running'
+  const inbox = { nextTurn: [], nextStep: [], removed: [], remove(id) { this.removed.push(id); return true } }
+  busy.inbox = inbox
+  const busyMap = new Map([['busy-59', busy]])
+  const busyCtx = {
+    get: (n) => (n === 'agents' ? { get: id => busyMap.get(id), list: () => [...busyMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(busyCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: busyCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const busyEngine = installConversationMode(busyCtx, busyCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await busyEngine.handleFailure('busy-59', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T59 a running conversation is never handed a queued nudge',
+    busy.followed.length === 0, 'followed=' + busy.followed.length)
+
+  // A stale nudge of ours must be dropped rather than left to fire.
+  const stale = privateAgent('stale-59', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  stale.status = 'running'
+  const staleInbox = { nextTurn: [{ id: 'm-1', source: { kind: 'conversation-mode' } }], nextStep: [], removed: [], remove(id) { this.removed.push(id); return true } }
+  stale.inbox = staleInbox
+  const staleMap = new Map([['stale-59', stale]])
+  const staleCtx = {
+    get: (n) => (n === 'agents' ? { get: id => staleMap.get(id), list: () => [...staleMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(staleCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: staleCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const staleEngine = installConversationMode(staleCtx, staleCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await staleEngine.handleFailure('stale-59', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T59 a stale nudge of ours is removed, not left to fire later',
+    staleInbox.removed.indexOf('m-1') >= 0 && stale.followed.length === 0,
+    'removed=' + JSON.stringify(staleInbox.removed))
+
+  // Idle with one of ours still queued: do not add a second copy.
+  const queued = privateAgent('queued-59', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  queued.status = 'idle'
+  queued.inbox = { nextTurn: [{ id: 'm-2', source: { kind: 'conversation-mode' } }], nextStep: [], remove() { return true } }
+  const queuedMap = new Map([['queued-59', queued]])
+  const queuedCtx = {
+    get: (n) => (n === 'agents' ? { get: id => queuedMap.get(id), list: () => [...queuedMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(queuedCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: queuedCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const queuedEngine = installConversationMode(queuedCtx, queuedCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await queuedEngine.handleFailure('queued-59', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  A('T59 an idle conversation with our nudge pending gets no duplicate',
+    queued.followed.length === 0, 'followed=' + queued.followed.length)
+
+  busyEngine.dispose()
+  staleEngine.dispose()
+  queuedEngine.dispose()
+}
+
+// 60. wake-all must wake the CUT-OFF conversations and leave the running ones
+//     alone. The Host closes an interrupted turn with
+//     `turn/end reason.kind='interrupted'`, and an *open* turn means the driver
+//     is running right now — so the markers are the reverse of the obvious
+//     guess, and getting them backwards queues a spurious turn into every live
+//     conversation.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeWakeBatch = 1
+  // percent is the USED share: 0 is healthy, which is what the resume branch needs.
+  setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toISOString() })
+
+  const mk = (id, events) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    // The fake's `seq`/`eventAt` close over its own array, so push rather than
+    // reassigning `__events`.
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    return a
+  }
+  const cutOff = mk('cut-60', [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
+  ])
+  const failed = mk('fail-60', [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA' } } } },
+  ])
+  const running = mk('run-60', [{ type: 'turn/start', data: { turn: 1 } }])
+  const done = mk('done-60', [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ])
+  const aborted = mk('abort-60', [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } },
+  ])
+  const all = new Map([running, cutOff, failed, done, aborted].map(a => [a.session.id, a]))
+  const wCtx = {
+    get: (n) => (n === 'agents' ? { get: id => all.get(id), list: () => [...all.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(wCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: wCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const wEngine = installConversationMode(wCtx, wCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const summary = await wEngine.wakeAllAbnormal()
+  A('T60 a cut-off conversation is woken, a running one is not',
+    cutOff.followed.length === 1 && running.followed.length === 0,
+    JSON.stringify({ cut: cutOff.followed.length, running: running.followed.length }))
+  A('T60 an aborted or completed conversation is left alone',
+    aborted.followed.length === 0 && done.followed.length === 0,
+    JSON.stringify({ aborted: aborted.followed.length, done: done.followed.length }))
+  A('T60 the pass is paced by wakeBatch, not the whole fleet at once',
+    summary.submitted <= 1, 'submitted=' + summary.submitted)
+  wEngine.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
+// 61. With the watched plan drained, the wake pass must APPLY THE RULE, not
+//     just resume. Resuming would leave the conversation on the exhausted plan
+//     and burn it again — the shape the mutant "always resume regardless of
+//     plan" produces.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeBatch = 5
+  // percent is the USED share: 100 means the plan is exhausted.
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const drainedAgent = privateAgent('drain-61', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  drainedAgent.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  for (const event of [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
+  ]) drainedAgent.session.__events.push(event)
+  drainedAgent.status = 'idle'
+  drainedAgent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  const dMap = new Map([['drain-61', drainedAgent]])
+  const dCtx = {
+    get: (n) => (n === 'agents' ? { get: id => dMap.get(id), list: () => [...dMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(dCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: dCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const dEngine = installConversationMode(dCtx, dCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const dSummary = await dEngine.wakeAllAbnormal()
+  A('T61 a drained plan demotes the conversation instead of resuming it',
+    drainedAgent.selection.provider === 'celestia' && dSummary.demoted >= 1,
+    JSON.stringify({ route: drainedAgent.selection, summary: dSummary }))
+  const message = drainedAgent.followed[0]?.content?.[0]?.text ?? ''
+  A('T61 the nudge says it moved to a backup, not that it simply continued',
+    /backup/i.test(message), JSON.stringify(message))
+  dEngine.dispose()
+  CFG.conversationModeWakeBatch = 1
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 

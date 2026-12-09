@@ -412,6 +412,207 @@ const d13 = dbg()
 A('T13 debug face exposes fetch state', d13.fetch && typeof d13.fetch.everSeen === 'boolean')
 
 Date.now = realDateNow
+// A drain (`splice(0)`) throws the subscriber list away, so a later describe
+// reply reaches nobody — the one-shot bug this page exists to prevent.
+function sectionListenersDrained(client) {
+  return /sectionListeners\.splice\(0\)/.test(client)
+}
+
+// The page offers a manual pass over already-stuck conversations, because the
+// event-driven path cannot see a failure that happened while it was not
+// watching. It must reuse the configured rule rather than add a third mode.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const host = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const engine = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  A('the page has a wake-stuck-sessions action',
+    /id = "mfx-cm-wake"/.test(client)
+      && /conversation-mode\/wake-all/.test(client),
+    'wake button wired')
+  A('the host exposes the wake-all route',
+    /route === '\/conversation-mode\/wake-all'/.test(host)
+      && /wakeAllAbnormal/.test(host),
+    'route present')
+  A('wake-all judges a session by HOW its last turn ended',
+    /function lastTurnState\(session\)/.test(engine)
+      && /if \(open\) return 'running'/.test(engine)
+      && /endReason\.kind === 'interrupted' \|\| endReason\.kind === 'error'\) return 'stuck'/.test(engine),
+    'interrupted/failed detection')
+  A('a running conversation is never treated as stuck',
+    /if \(lastTurnState\(session\) !== 'stuck'\)/.test(engine),
+    'running excluded')
+  A('the resume branch honours the configured pace',
+    /let resumesLeft = Math\.max\(1, current\.wakeBatch\)/.test(engine)
+      && /if \(resumesLeft <= 0\)/.test(engine)
+      && /resumesLeft -= 1/.test(engine),
+    'wakeBatch pacing')
+  A('wake-all applies the configured rule, never a third one',
+    /if \(current\.mode === 'pause'\)/.test(engine)
+      && /if \(demote\(id, entry, current\.lane\)\)/.test(engine)
+      && /summary\.submitted \+= 1/.test(engine),
+    'rule reused')
+}
+
+// The update banner must be a singleton. A re-apply used to build another
+// banner with the same id and leave the previous one on screen, so a page that
+// had been edited a few times accumulated a stack of them.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('the update banner removes any earlier one before showing',
+    /var clearBanners = function \(\) \{[\s\S]{0,400}?querySelectorAll\("#mfx-update-banner"\)/.test(client)
+      // BOTH clears matter: the startup sweep handles a previous instance, the
+      // creation-path clear handles a sibling whose banner is still mounted.
+      // `overlayEls` and the re-home watchdog are per-apply, so dropping either
+      // lets two applies re-append each other's node and stack banners again.
+      && /clearBanners\(\);/.test(client.slice(0, client.indexOf('var offerReload')))
+      && /if \(bannerShown\) return;[\s\S]{0,700}?clearBanners\(\);/.test(client),
+    'startup AND pre-show clears')
+  A('a re-apply clears stale banners at startup',
+    /var clearBanners = function \(\) \{/.test(client)
+      && /clearBanners\(\);\n\t+var offerReload/.test(client),
+    'startup cleanup')
+  A('the banner does not nag again for the same build',
+    /BANNER_SEEN_KEY/.test(client) && /sessionStorage\.setItem\(BANNER_SEEN_KEY, BUILD\)/.test(client),
+    'per-build dedupe')
+}
+
+// The editor is a settings SECTION (its own nav page), not a fixed overlay.
+// A self-drawn layer at z-index 94 sits below the host modal stack and gets
+// clipped on a phone — the field report. These pins are text-based because the
+// harness stubs `ctx.slots` and React, so each is written to survive the
+// spelling variations a mutation could use (spaces, aliases, direct array
+// pushes) rather than one literal call site.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const css = client
+
+  // P5: the slot is injected at all.
+  A('lane editor injects the settings.section slot',
+    /ctx\.slots\.inject\(\s*"settings\.section"/.test(client),
+    'section slot injected')
+
+  // P4: the registration wires the section COMPONENT, not the old row.
+  A('lane editor registers its section component',
+    /name:\s*"settings\.section"[\s\S]{0,240}?\},\s*FallbackLaneSection\s*\)/.test(client)
+      && !/\},\s*ConversationModeRow\s*\)/.test(client),
+    'component wired')
+
+  // P3: the card must not be overlay-mounted under ANY spelling, and must not
+  // ride the overlay list either.
+  A('lane editor card is never overlay-mounted',
+    !/overlayMount\(\s*cmCard\s*\)/.test(client)
+      && !/=\s*overlayMount\b/.test(client)
+      && !/overlayEls\s*\.\s*push\(\s*cmCard\s*\)/.test(client),
+    'no overlay mount, no alias, no direct list push')
+
+  // The card must be in-flow: a fixed card escapes the host's scroll container
+  // even when it is mounted inside the section.
+  A('lane editor card is styled in-flow, not fixed',
+    /#mfx-cm-card\s*\{[^}]*position:\s*static/.test(css)
+      && !/#mfx-cm-card\s*\{[^}]*position:\s*fixed/.test(css),
+    'card is static')
+
+  // P6: the section really adopts the card and attaches its state.
+  A('section component adopts the card and attaches state',
+    /function FallbackLaneSection[\s\S]{0,900}?appendChild\(\s*cmCard\s*\)/.test(client)
+      && /function FallbackLaneSection[\s\S]{0,900}?cmAttach\(\s*node\s*\)/.test(client),
+    'card adopted + attached')
+  // Unmount cleanup: without it a remount stacks DOM nodes and timers.
+  A('section unmount detaches and removes the card',
+    /function FallbackLaneSection[\s\S]{0,1200}?return function \(\) \{[\s\S]{0,400}?cmDetach\(\)[\s\S]{0,400}?removeChild\(\s*cmCard\s*\)/.test(client),
+    'cleanup wired')
+}
+
+// The lane panel raced the asynchronous settings describe(): it read the lane
+// once, rendered the empty state over a configured lane, and never repainted.
+// P1 pins the ORDER inside cmSyncLane (read → paint), which a rename or a guard
+// reorder cannot defeat; P2 pins that every subscriber is invoked.
+{
+  const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('cmSyncLane reads the lane BEFORE it paints',
+    /function cmSyncLane\(\)\s*\{[\s\S]{0,600}?cmReadLane\(\)[\s\S]{0,420}?cmRenderRows\(\)/.test(client),
+    'read-then-render')
+  // The namespace poll repaints every 4 s; an unconditional rebuild replaces
+  // every row node, dropping focus and killing an in-flight drag with its
+  // source. Repaint only when the lane actually differs (plus the first paint).
+  // A refused write leaves entries only the device knows. The 4 s namespace
+  // poll must not read them back from the host (which never had them) and
+  // silently drop them, so the mirror wins while a refusal is outstanding.
+  A('a device-only lane survives the namespace poll',
+    /var cmLocalOnly = false;/.test(client)
+      && /if \(cmLocalOnly \|\| raw === null\)/.test(client)
+      && /function cmPersistLocal\(text\) \{[\s\S]{0,120}?cmLocalOnly = true;/.test(client),
+    'mirror wins while a write is refused')
+  A('every page field writes through one commit path, reading the config-form snapshot',
+    /function cmForm\(\)/.test(client)
+      && /ctx\.get\("configForms"\)/.test(client)
+      && /function cmCommitField\(key, value\)/.test(client)
+      && /cmCommitField\("conversationModeEnabled"/.test(client)
+      && /cmCommitField\("conversationModeStrategy"/.test(client),
+    'one write path, configForms read-only')
+  A('the policy shows all three behaviours on this page',
+    /id = "mfx-cm-enabled"/.test(client)
+      && /var cmMode = cmPicker\(/.test(client)
+      && /value: "fallback"/.test(client) && /value: "pause"/.test(client),
+    'switch + mode present')
+  A('the picker clears its list before rebuilding it',
+    /setItems: function \(next\) \{[\s\S]{0,400}?while \(list\.firstChild\) list\.removeChild\(list\.firstChild\)/.test(client),
+    'list cleared before fill')
+  A('the pickers are self-drawn, not native selects',
+    /function cmPicker\(spec\)/.test(client)
+      && /role", "listbox"/.test(client)
+      && !/document\.createElement\("select"\)/.test(client),
+    'no native select remains')
+  A('cmSyncLane repaints only when the lane changed',
+    /if \(changed \|\| !cmPainted\) \{[\s\S]{0,120}?cmRenderRows\(\)/.test(client),
+    'conditional repaint')
+  A('lane panel subscribes a repaint hook and drops it on detach',
+    /cmRepaint = function \(\) \{[\s\S]{0,200}?cmSyncLane\(\)/.test(client)
+      && /sectionListeners\.push\(\s*cmRepaint\s*\)/.test(client)
+      && /sectionListeners\.splice\(\s*at\s*,\s*1\s*\)/.test(client),
+    'hook added and removed')
+  A('namespace-flag refresh invokes every subscriber',
+    /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
+      && !sectionListenersDrained(client),
+    'persistent subscribers invoked')
+  // `changed` drives whether the status line is cleared; a literal `false`
+  // makes the hook permanently inert while the repaint text still matches.
+  // Hygiene: no paint may precede the read inside cmSyncLane. Painting first
+  // commits an intermediate frame of the stale lane (the empty state over real
+  // rows); it is invisible only because a second paint follows the read.
+  A('cmSyncLane does not paint before it reads',
+    (function () {
+      const m = /function cmSyncLane\(\)\s*\{([\s\S]*?)\n\t{3}\}/.exec(client)
+      if (m === null) return false
+      const at = m[1].indexOf('cmReadLane()')
+      return at >= 0 && m[1].slice(0, at).indexOf('cmRenderRows()') < 0
+    })(),
+    'no paint before the read')
+  A('cmSyncLane derives changed by comparing the entries',
+    /var changed = next\.length !== cmLane\.length/.test(client)
+      && /next\[i\] !== cmLane\[i\]/.test(client),
+    'changed derived from a comparison')
+  // `indexOf(cmRepaint) + 1` keeps the splice text but removes the NEIGHBOUR
+  // and leaks this hook — measured at +16 DOM nodes per open/close cycle.
+  A('detach splices out the hook at its own index',
+    /var at = sectionListeners\.indexOf\(cmRepaint\);/.test(client)
+      && !/sectionListeners\.indexOf\(cmRepaint\)\s*\+/.test(client),
+    'own index, no offset')
+  // Re-entrancy: a second attach must not restart the tick, and the hook must
+  // bail out once the section is gone.
+  // The slot must be RESET after the splice. Without it the second mount's
+  // `cmRepaint === null` guard is false, so no hook is registered and a lane
+  // that changes after the section is shown stays stale — the exact defect this
+  // page exists to fix, returning on the second visit.
+  A('detach resets the hook slot so a remount can subscribe again',
+    /sectionListeners\.splice\(at, 1\);\s*cmRepaint = null;/.test(client),
+    'slot reset after splice')
+  A('cmAttach is single-entry and the hook bails when closed',
+    /function cmAttach\(host\) \{[\s\S]{0,400}?if \(cmOpen\) return/.test(client)
+      && /cmRepaint = function \(\) \{[\s\S]{0,120}?if \(!cmOpen \|\| cmDisposed\) return/.test(client),
+    'single entry + closed bail')
+}
+
 if (failures > 0) {
   console.error('smoke-list-sync: ' + failures + ' failure(s)')
   process.exit(1)
