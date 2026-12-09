@@ -472,8 +472,14 @@ function sectionListenersDrained(client) {
 {
   const client = readFileSync(join(root, 'client', 'client.js'), 'utf8')
   A('cmSyncLane reads the lane BEFORE it paints',
-    /function cmSyncLane\(\)\s*\{[\s\S]{0,320}?cmReadLane\(\)[\s\S]{0,260}?cmRenderRows\(\)/.test(client),
+    /function cmSyncLane\(\)\s*\{[\s\S]{0,600}?cmReadLane\(\)[\s\S]{0,420}?cmRenderRows\(\)/.test(client),
     'read-then-render')
+  // The namespace poll repaints every 4 s; an unconditional rebuild replaces
+  // every row node, dropping focus and killing an in-flight drag with its
+  // source. Repaint only when the lane actually differs (plus the first paint).
+  A('cmSyncLane repaints only when the lane changed',
+    /if \(changed \|\| !cmPainted\) \{[\s\S]{0,120}?cmRenderRows\(\)/.test(client),
+    'conditional repaint')
   A('lane panel subscribes a repaint hook and drops it on detach',
     /cmRepaint = function \(\) \{[\s\S]{0,200}?cmSyncLane\(\)/.test(client)
       && /sectionListeners\.push\(\s*cmRepaint\s*\)/.test(client)
@@ -508,6 +514,13 @@ function sectionListenersDrained(client) {
     'own index, no offset')
   // Re-entrancy: a second attach must not restart the tick, and the hook must
   // bail out once the section is gone.
+  // The slot must be RESET after the splice. Without it the second mount's
+  // `cmRepaint === null` guard is false, so no hook is registered and a lane
+  // that changes after the section is shown stays stale — the exact defect this
+  // page exists to fix, returning on the second visit.
+  A('detach resets the hook slot so a remount can subscribe again',
+    /sectionListeners\.splice\(at, 1\);\s*cmRepaint = null;/.test(client),
+    'slot reset after splice')
   A('cmAttach is single-entry and the hook bails when closed',
     /function cmAttach\(host\) \{[\s\S]{0,400}?if \(cmOpen\) return/.test(client)
       && /cmRepaint = function \(\) \{[\s\S]{0,120}?if \(!cmOpen \|\| cmDisposed\) return/.test(client),

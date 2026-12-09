@@ -3652,6 +3652,11 @@ function mfxTr(hans, hant, en) {
 			// once on open raced it, rendered the empty state over a configured
 			// lane, and never repainted (a phone opened the panel and saw "no
 			// lane configured" above two real rows).
+			// Repaints ONLY when the lane actually differs (or on the first
+			// paint). The namespace poll fires every 4 s, and an unconditional
+			// rebuild replaces every row node: focus drops off the buttons the
+			// user is on, and an in-flight HTML5 drag dies with its source.
+			var cmPainted = false;
 			function cmSyncLane() {
 				var next = cmReadLane();
 				var changed = next.length !== cmLane.length;
@@ -3661,7 +3666,10 @@ function mfxTr(hans, hant, en) {
 					}
 				}
 				cmLane = next;
-				cmRenderRows();
+				if (changed || !cmPainted) {
+					cmPainted = true;
+					cmRenderRows();
+				}
 				return changed;
 			}
 			// The section is mounted by the host when its nav entry is selected,
