@@ -4051,6 +4051,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 // session because the fold only distinguishes stuck vs done).
 {
   CFG.conversationModeReviveWindowMin = 720
+  // All three fixtures qualify in ONE pass (wakeBatch 3): the third would
+  // otherwise be deferred by the budget and the pass-only drive would not
+  // nudge it.
+  CFG.conversationModeWakeBatch = 3
   const aMapB = new Map()
   const mkB = (id, kind) => {
     const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
@@ -4065,7 +4069,21 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     aMapB.set(id, a)
     return a
   }
-  const aborted = mkB('aborted-99', 'aborted')
+  const mkBReason = (id, reason) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapB.set(id, a)
+    return a
+  }
+  const aborted = mkBReason('aborted-99', { kind: 'aborted', reason: { kind: 'user' } })
+  const disposed = mkBReason('disposed-99', { kind: 'aborted', reason: { kind: 'disposed' } })
   const completed = mkB('done-99', 'completed')
   const ctxB = {
     get: (n) => {
@@ -4084,10 +4102,14 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T99 a user-cancelled conversation is NOT revived on boot',
     (aborted.followed?.length ?? 0) === 0,
     JSON.stringify({ n: aborted.followed?.length ?? 0 }))
+  A('T99 a HOST-STOP (disposed) abort IS revived — the shape the revival exists for',
+    (disposed.followed?.length ?? 0) === 1,
+    JSON.stringify({ n: disposed.followed?.length ?? 0 }))
   A('T99 a cleanly-completed conversation inside the window IS revived',
     (completed.followed?.length ?? 0) === 1,
     JSON.stringify({ n: completed.followed?.length ?? 0 }))
   engineB.dispose()
+  CFG.conversationModeWakeBatch = 1
   CFG.conversationModeReviveWindowMin = 720
 }
 
@@ -4153,7 +4175,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   ])
   mkX('abort-only-101', [
     { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
-    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted' } } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
   ])
   mkX('touched-101', [
     { type: 'turn/start', seq: 0, time: NOW - 60 * 60000, data: { turn: 1 } },
