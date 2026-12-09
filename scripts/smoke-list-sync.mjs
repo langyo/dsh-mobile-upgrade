@@ -477,6 +477,17 @@ function sectionListenersDrained(client) {
   // The namespace poll repaints every 4 s; an unconditional rebuild replaces
   // every row node, dropping focus and killing an in-flight drag with its
   // source. Repaint only when the lane actually differs (plus the first paint).
+  // A refused write leaves entries only the device knows. The 4 s namespace
+  // poll must not read them back from the host (which never had them) and
+  // silently drop them, so the mirror wins while a refusal is outstanding.
+  A('a device-only lane survives the namespace poll',
+    /var cmLocalOnly = false;/.test(client)
+      && /if \(cmLocalOnly \|\| raw === null\)/.test(client)
+      && /function cmPersistLocal\(text\) \{[\s\S]{0,120}?cmLocalOnly = true;/.test(client),
+    'mirror wins while a write is refused')
+  A('an accepted write clears the device-only flag and the mirror',
+    /if \(res && res\.ok\) \{[\s\S]{0,400}?cmLocalOnly = false;[\s\S]{0,200}?removeItem\(CM_LOCAL_KEY\)/.test(client),
+    'accepted write resyncs')
   A('cmSyncLane repaints only when the lane changed',
     /if \(changed \|\| !cmPainted\) \{[\s\S]{0,120}?cmRenderRows\(\)/.test(client),
     'conditional repaint')

@@ -3122,6 +3122,10 @@ function mfxTr(hans, hant, en) {
 			// Only written when the settings write face is unavailable; see the
 			// comment above and cmPersistLocal below.
 			var CM_LOCAL_KEY = "mfx-conversation-lane";
+			// True once a write was REFUSED: the mirror then holds entries the
+			// host does not know about, and it — not the namespace — is this
+			// device's truth until a write is accepted again.
+			var cmLocalOnly = false;
 			// While the panel is open, how often the read-only engine state is
 			// re-read. Never below 1s: this is a status block, not a dashboard.
 			var CM_STATE_MS = 5000;
@@ -3152,9 +3156,10 @@ function mfxTr(hans, hant, en) {
 						raw = namespaceFlags.conversationModeLane;
 					}
 				} catch (e) { raw = null; }
-				// The local mirror only exists when a write was refused, so it is
-				// this editor's own last save rather than a second source of truth.
-				if (raw === null) {
+				// Prefer the mirror while a refused write is outstanding: the
+				// namespace value is the OLD lane, and reading it would drop the
+				// entries the user just added (silently, every 4 s poll).
+				if (cmLocalOnly || raw === null) {
 					try {
 						var local = window.localStorage.getItem(CM_LOCAL_KEY);
 						if (local !== null) raw = local;
@@ -3175,6 +3180,7 @@ function mfxTr(hans, hant, en) {
 				return out;
 			}
 			function cmPersistLocal(text) {
+				cmLocalOnly = true;
 				try { window.localStorage.setItem(CM_LOCAL_KEY, text); } catch (e) {}
 				cmNotice(cmT(
 					"已保存在本设备：宿主设置写入不可用，服务端读不到这条降级路线。",
@@ -3202,6 +3208,11 @@ function mfxTr(hans, hant, en) {
 					// transport error to retry blindly.
 					if (res && res.ok) {
 						cmNotice("");
+						// The host accepted it, so the mirror is no longer
+						// authoritative — drop it rather than let it shadow a
+						// later value from the namespace.
+						cmLocalOnly = false;
+						try { window.localStorage.removeItem(CM_LOCAL_KEY); } catch (e) {}
 						// Re-read the namespace so the next write carries the new
 						// revision: a second edit in one session would otherwise
 						// be refused as stale.
