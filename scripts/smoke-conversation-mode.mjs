@@ -2910,9 +2910,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // user's original model — the durable contract for a healthy plan).
   A('T75 the batch restores the orphaned episodes to their originals',
     bBatch.restored === 2 && bBatch.pending === 0
-      && aMap5.get('rec-b').selection.model === 'glm-5.4'
-      && aMap5.get('rec-a').selection.model === 'glm-5.3-flash',
-    JSON.stringify({ batch: bBatch, b: aMap5.get('rec-b').selection, a: aMap5.get('rec-a').selection }))
+      && aMap5.get('rec-b')?.selection?.model === 'glm-5.4'
+      && aMap5.get('rec-a')?.selection?.model === 'glm-5.3-flash',
+    JSON.stringify({ batch: bBatch, b: aMap5.get('rec-b')?.selection, a: aMap5.get('rec-a')?.selection }))
 
   // Policy off: recovery must not materialize anything.
   sessionQueryFace = {
@@ -3487,9 +3487,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const summary = await engine.wakeAllAbnormal()
   A('T87 an orphaned open turn (idle agent) is considered stuck',
     summary.considered >= 1, JSON.stringify(summary))
-  A('T87 the orphaned conversation is nudged to continue',
-    (orphan.followed?.length ?? 0) === 1,
-    JSON.stringify(orphan.followed?.map(m => m.content?.[0]?.text)))
+  const orphanNudge = orphan.followed?.[0]?.content?.[0]?.text ?? ''
+  A('T87 the orphaned conversation is nudged exactly once, with resume text',
+    (orphan.followed?.length ?? 0) === 1 && orphanNudge.length > 0,
+    JSON.stringify({ n: orphan.followed?.length ?? 0, text: orphanNudge }))
   A('T87 a genuinely streaming agent is never nudged',
     (streaming.followed?.length ?? 0) === 0,
     JSON.stringify({ n: streaming.followed?.length ?? 0, status: streaming.status }))
