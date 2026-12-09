@@ -3705,11 +3705,16 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     { type: 'turn/start', seq: 0, time: NOW - 20 * 3600000, data: { turn: 1 } },
     { type: 'turn/end', seq: 1, time: NOW - 20 * 3600000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
   ]
-  const logsZ = { 'mix-93': old_then_recent, 'stale-93': stale_only }
+  const user_cancelled = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+  ]
+  const logsZ = { 'mix-93': old_then_recent, 'stale-93': stale_only, 'usercancel-93': user_cancelled }
   sessionQueryFace = {
     listSessions: async () => [
       persistedRecord('mix-93', logsZ['mix-93']),
       persistedRecord('stale-93', logsZ['stale-93']),
+      persistedRecord('usercancel-93', logsZ['usercancel-93']),
     ],
     readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: logsZ[id] ?? [] }),
   }
@@ -3753,6 +3758,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T93 the materialized mix record is nudged by the wake pass (last event recent, first stale)',
     (aMapZ.get('mix-93')?.followed?.length ?? 0) === 1,
     JSON.stringify({ n: aMapZ.get('mix-93')?.followed?.length ?? 0 }))
+  A('T93 the walk does not enqueue a user-cancelled timed record (walk-side exclusion)',
+    !resumedZ.includes('usercancel-93') && aMapZ.get('usercancel-93') === undefined,
+    JSON.stringify({ resumedZ }))
   A('T93 the stale-only materialized record is not nudged',
     (aMapZ.get('stale-93')?.followed?.length ?? 0) === 0,
     JSON.stringify({ n: aMapZ.get('stale-93')?.followed?.length ?? 0 }))
@@ -3806,6 +3814,43 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify({ n: w13.followed?.length ?? 0 }))
   engineW.dispose()
   CFG.conversationModeReviveWindowMin = 720
+
+// T94b: the explicit disable — reviveWindowMin 0 revives NOTHING, even a
+// session whose last activity was minutes before boot (a prior round found
+// the zero switch entirely unpinned; every fixture set 720).
+{
+  CFG.conversationModeReviveWindowMin = 0
+  const aMapZ0 = new Map()
+  const z0 = privateAgent('zero-94', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  z0.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+  const zevents = [
+    { type: 'turn/start', seq: 0, time: NOW - 5 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 5 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  for (const event of zevents) z0.session.__events.push(event)
+  z0.status = 'idle'
+  z0.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapZ0.set('zero-94', z0)
+  const ctxZ0 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapZ0.get(id), list: () => [...aMapZ0.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxZ0, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxZ0.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineZ0 = installConversationMode(ctxZ0, ctxZ0.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engineZ0.wakeAllAbnormal()
+  A('T94b reviveWindowMin 0 disables boot revival entirely',
+    (z0.followed?.length ?? 0) === 0,
+    JSON.stringify({ n: z0.followed?.length ?? 0 }))
+  engineZ0.dispose()
+  CFG.conversationModeReviveWindowMin = 720
+}
 }
 
 // T95: the boot revival goes through the POLICY — a drained plan must not get
