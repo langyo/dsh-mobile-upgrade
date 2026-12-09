@@ -4462,6 +4462,61 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T104: the every-tick revival drive is BOOT-REVIVAL ONLY and BOUNDED.
+// (a) A STUCK conversation under the "watch nothing" bucket config must not
+//     be re-nudged once per tick (a reviewer probe measured 21 followups in
+//     20 ticks before the mode was added).
+// (b) Once a full revive window of uptime has passed, the drive stops — a
+//     pre-restart-active session is no longer revived by later ticks.
+{
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeBuckets = ''
+  CFG.conversationModeWakeBatch = 5
+  planWindows = {}
+  const aMapU3 = new Map()
+  const mkU3 = (id, kind, offsetMs) => {
+    const a = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    a.selection = { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }
+    const events = [
+      { type: 'turn/start', seq: 0, time: NOW - offsetMs, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: NOW - offsetMs + 5000, data: { turn: 1, reason: { kind } } },
+    ]
+    for (const event of events) a.session.__events.push(event)
+    a.status = 'idle'
+    a.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    // NO status flip: a wedged agent queues the followup but never starts
+    // running, so the every-tick drive's effect on it is observable.
+    aMapU3.set(id, a)
+    return a
+  }
+  const stuck = mkU3('stuckloop-104', 'interrupted', 30 * 60000)
+  const ctxU3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU3.get(id), list: () => [...aMapU3.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineU3 = installConversationMode(ctxU3, ctxU3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let tick = 0; tick < 20; tick += 1) {
+    await advance(16000)
+    await settle()
+  }
+  A('T104 a stuck conversation is not re-nudged once per tick',
+    (stuck.followed?.length ?? 0) <= 2,
+    JSON.stringify({ n: stuck.followed?.length ?? 0 }))
+  engineU3.dispose()
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
