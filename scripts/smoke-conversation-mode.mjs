@@ -1952,6 +1952,38 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeIntervalMs = 4000
 }
 
+// 55. With NO watched bucket the sweep still restores — that is the user's
+//     configuration — but it must not claim the plan came back: nothing was
+//     observed. Before this, an empty bucket list restored on every sweep and
+//     announced recovery while the plan sat at 100%.
+{
+  CFG.conversationModeEnabled = true
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeBuckets = ''
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  const nb = privateAgent('nobucket-55', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const nbMap = new Map([['nobucket-55', nb]])
+  const nbCtx = {
+    get: (n) => (n === 'agents' ? { get: id => nbMap.get(id), list: () => [...nbMap.values()] }
+      : (n === 'costMeter' ? { getLocalState: async () => ({ codingPlans: planWindows }) } : undefined)),
+    on: (k, fn) => { on(nbCtx, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: nbCtx.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const nbEngine = installConversationMode(nbCtx, nbCtx.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  await nbEngine.handleFailure('nobucket-55', { code: 'QUOTA', message: 'quota' })
+  await settle()
+  for (let round = 0; round < 3; round += 1) { await advance(16000); await settle() }
+  const msgs = nb.followed.map(m => m.content?.[0]?.text ?? '')
+  A('T55 with no watched bucket the sweep never claims the plan came back',
+    !msgs.some(t => /plan is back/i.test(t)), JSON.stringify(msgs))
+  nbEngine.dispose()
+  CFG.conversationModeBuckets = 'zai:fiveHour'
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
