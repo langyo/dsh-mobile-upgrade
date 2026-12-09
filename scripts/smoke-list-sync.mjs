@@ -412,6 +412,12 @@ const d13 = dbg()
 A('T13 debug face exposes fetch state', d13.fetch && typeof d13.fetch.everSeen === 'boolean')
 
 Date.now = realDateNow
+// A drain (`splice(0)`) throws the subscriber list away, so a later describe
+// reply reaches nobody — the one-shot bug this page exists to prevent.
+function sectionListenersDrained(client) {
+  return /sectionListeners\.splice\(0\)/.test(client)
+}
+
 // The editor is a settings SECTION (its own nav page), not a fixed overlay.
 // A self-drawn layer at z-index 94 sits below the host modal stack and gets
 // clipped on a phone — the field report. These pins are text-based because the
@@ -474,8 +480,8 @@ Date.now = realDateNow
       && /sectionListeners\.splice\(\s*at\s*,\s*1\s*\)/.test(client),
     'hook added and removed')
   A('namespace-flag refresh invokes every subscriber',
-    /sectionListeners\.forEach\(function \(fn\)/.test(client)
-      && !/sectionListeners\.splice\(0\)(?!\.forEach\(function \(fn\))/.test(client),
+    /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
+      && !sectionListenersDrained(client),
     'persistent subscribers invoked')
 }
 
