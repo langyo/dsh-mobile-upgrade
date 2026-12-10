@@ -435,6 +435,7 @@ async function main() {
   A('the current row\'s control carries the current state',
     childrenOf(currentRows[0])[1].props['aria-current'] === 'true'
       && childrenOf(currentRows[0])[0].props['aria-current'] === undefined)
+  A('the row wrapper itself stays attribute-free', currentRows[0].props['aria-current'] === undefined)
   const treeWrap = first((el) => el.key === 'tree', elements)
   A('the tree block keeps the panel inset', treeWrap !== null && treeWrap.props.style.paddingLeft === '6px')
 
@@ -541,6 +542,18 @@ async function main() {
   A('both ancestor branches report themselves expanded',
     childrenOf(deepBeta)[2].props['aria-expanded'] === true
       && childrenOf(deepMid)[2].props['aria-expanded'] === true)
+  // the current session HAS descendants here — the crumb must still not
+  // carry a count badge (that is the ancestors' affordance)
+  const deepNav = first((el) => el.type === 'nav' && el.props['aria-label'] === 'Session lineage',
+    flatten(renderComponent(CollectorPill, deepProps)))
+  const deepCrumbs = deepNav === null ? [] : all((el) => el.props['data-mfx-crumb'] !== undefined, flatten(deepNav))
+  A('the deep family renders four crumbs', deepCrumbs.length === 4, 'crumbs=' + deepCrumbs.length)
+  A('a current crumb with descendants still carries no count',
+    all((el) => el.props['data-mfx-crumb-count'] !== undefined, flatten(deepCrumbs[3])).length === 0)
+  A('an ancestor crumb in the deep family keeps its count',
+    all((el) => el.props['data-mfx-crumb-count'] !== undefined, flatten(deepCrumbs[1]))
+      .map((el) => el.props['data-mfx-crumb-count']).join(',') === '4',
+    JSON.stringify(deepCrumbs.map((c) => flatten(c).filter((el) => el.props['data-mfx-crumb-count'] !== undefined).map((el) => el.props['data-mfx-crumb-count']))))
 
   // ---- 5a: cold load — the list lands after the sheet is open --------------
   // A session-id-only seed key would burn the one-shot reveal on an empty
@@ -609,8 +622,43 @@ async function main() {
     seatCalls.some(([pid, value]) => pid === 'root' && value === false)
       && seatCalls.some(([pid, value]) => pid === 's-b' && value === false),
     JSON.stringify(seatCalls))
-}
 
+  // ---- 8: the loading placeholder is a first-and-only row -------------------
+  // Expanding a live branch whose catalog has not landed draws the loading
+  // row with the rail — and without the hanging vertical.
+  const byId4 = {
+    root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
+    'p': { id: 'p', displayTitle: 'parent', origin: 'subagent', parentId: 'root', running: false },
+  }
+  const loadProps = {
+    sessionId: 'root',
+    // root's catalog lists `p` (so the row is expandable), while `p`'s own
+    // catalog has not landed — the branch then draws the loading placeholder
+    useSessions: (selector) => selector({
+      byId: byId4,
+      projectionsBySession: {
+        root: { state: 'idle', values: { subagentCatalog: [{ id: 'p', mode: 'probe', label: 'parent' }] } },
+      },
+    }),
+  }
+  // the seat switch closed the sheet; open it again for the loading fixture
+  tree = renderComponent(CollectorPill, props)
+  const loadpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(loadpill)[0].props.onClick()
+  tree = renderComponent(CollectorPill, loadProps)
+  const loadRows0 = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(tree))
+  A('the loading fixture draws the live parent first', loadRows0.length === 1, 'rows=' + loadRows0.length)
+  childrenOf(loadRows0[0])[2].props.onClick()
+  const loadRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, loadProps)))
+  A('expanding the branch shows the loading placeholder', loadRows.length === 2, 'rows=' + loadRows.length)
+  const loadOwn = childrenOf(railOf(loadRows[1]))
+  A('the loading row rails with the stub alone',
+    loadRows[1].props['data-mfx-tree-depth'] === 1
+      && loadOwn.length === 2
+      && childrenOf(loadOwn[1]).length === 1
+      && childrenOf(loadOwn[1])[0].props['data-mfx-tree-stub'] !== undefined,
+    'cells=' + loadOwn.length + ' own-kids=' + (loadOwn[1] ? childrenOf(loadOwn[1]).length : 'none'))
+}
 main().then(() => {
   console.log(failures === 0 ? '\ncollector sheet: all assertions passed' : '\ncollector sheet: ' + failures + ' failure(s)')
   process.exit(failures === 0 ? 0 : 1)

@@ -3007,7 +3007,9 @@ function mfxTr(hans, hant, en) {
 							"data-mfx-tree-depth": level,
 							style: { display: "flex", alignItems: "center" }
 						},
-							mfxTreeRail(level, trail, true),
+							// a placeholder is a first-and-only row: nothing
+							// above it at its own column, so stub alone
+							mfxTreeRail(level, trail, true, true),
 							React.createElement("div", {
 								style: { padding: "8px 12px 8px 10px", opacity: ".6", fontSize: "12px", flex: "1 1 auto" }
 							}, mfxT("正在加载代理目录…", "正在載入代理目錄…", "Loading the agent catalog…"))));
@@ -3020,7 +3022,7 @@ function mfxTr(hans, hant, en) {
 							"data-mfx-tree-depth": level,
 							style: { display: "flex", alignItems: "center" }
 						},
-							mfxTreeRail(level, trail, true),
+							mfxTreeRail(level, trail, true, true),
 							React.createElement("div", {
 								style: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 12px 6px 10px", flex: "1 1 auto" }
 							},
@@ -3062,7 +3064,6 @@ function mfxTr(hans, hant, en) {
 							"data-mfx-tree-row": "",
 							"data-mfx-tree-depth": level,
 							"data-mfx-tree-current": isCurrentRow ? "1" : "0",
-							"aria-current": isCurrentRow ? "true" : undefined,
 							style: { display: "flex", alignItems: "center" }
 						},
 							mfxTreeRail(level, trail, last, first),
