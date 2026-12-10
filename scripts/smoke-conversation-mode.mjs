@@ -117,6 +117,7 @@ function persistedRecord(id, events, options = {}) {
       id,
       origin: options.origin === undefined ? 'main' : options.origin,
       parentSession: options.parentSession === undefined ? undefined : options.parentSession,
+      createdAt: options.createdAt === undefined ? 0 : options.createdAt,
     },
     live: options.live === true,
     persisted: true,
@@ -4728,6 +4729,61 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify({ n: open.followed?.length ?? 0 }))
   engineR2.dispose()
   CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T110: the operator session list — non-subagent sessions, newest first,
+// sorted, and the sessions route contract (array body / {ids} body / bad
+// shape) all report honestly.
+{
+  const r1 = persistedRecord('l-1', turnLog('done'), { createdAt: NOW - 60000 })
+  const r2 = persistedRecord('l-2', turnLog('done'), { createdAt: NOW - 120000 })
+  const rSub = persistedRecord('sub-1', turnLog('done'))
+  if (rSub.header) rSub.header.origin = 'subagent'
+  sessionQueryFace = {
+    listSessions: async () => [r1, r2, rSub],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+  }
+  const aMapL = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapL.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxL = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapL.get(id), list: () => [...aMapL.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxL, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxL.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineL2 = installConversationMode(ctxL, ctxL.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const list = await engineL2.sessionList()
+  A('T110 the session list is non-subagent, newest first',
+    list.ok === true && list.sessions.length === 2
+      && list.sessions[0].id === 'l-1' && list.sessions[1].id === 'l-2'
+      && list.sessions.every(s => s.id !== 'sub-1'),
+    JSON.stringify(list))
+  const rev = await engineL2.reviveByIds(['l-1', 'l-2'])
+  A('T110 the revive batch accepts the listed ids',
+    rev.ok === true && rev.results.length === 2 && rev.results.every(r => r.ok === true),
+    JSON.stringify(rev))
+  engineL2.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }

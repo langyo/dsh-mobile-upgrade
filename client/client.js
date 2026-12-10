@@ -3626,6 +3626,104 @@ function mfxTr(hans, hant, en) {
 					});
 				}
 
+				// ---- batch revive (confirm + exclude) -----------------------
+				//
+				// State: the candidate list (fetched on demand), the confirmation
+				// panel's selection set, and the batch result. The confirmation
+				// LIST is the second step: the user reviews and UNCHECKS the
+				// sessions to leave alone before anything is sent.
+				var reviveListPair = React.useState(null);
+				var reviveList = reviveListPair[0];
+				var setReviveList = reviveListPair[1];
+				var reviveSelPair = React.useState({});
+				var reviveSel = reviveSelPair[0];
+				var setReviveSel = reviveSelPair[1];
+				var reviveResultPair = React.useState(null);
+				var reviveResult = reviveResultPair[0];
+				var setReviveResult = reviveResultPair[1];
+
+				function fetchReviveList() {
+					if (busy) return;
+					setBusy(true);
+					setNotice({ text: "", warn: false });
+					var request;
+					try {
+						request = fetch(ROUTE_PREFIX + "/conversation-mode/sessions", {
+							credentials: "same-origin", cache: "no-store",
+						});
+					} catch (e) { request = null; }
+					if (!request || typeof request.then !== "function") {
+						setBusy(false);
+						setNotice({ text: cmT("请求没能发出。", "請求沒能發出。", "The request could not be sent."), warn: true });
+						return;
+					}
+					void request.then(function (res) { return res && res.ok ? res.json() : null; })
+						.then(function (body) {
+							setBusy(false);
+							if (!body || body.ok !== true) {
+								setNotice({ text: cmT("会话列表没能读取。", "會話列表沒能讀取。", "The session list could not be read."), warn: true });
+								return;
+							}
+							// Preselect the UNLOADED ones: they are the revival
+							// targets. Live sessions are already in memory.
+							var pre = {};
+							for (var i = 0; i < body.sessions.length; i += 1) {
+								if (body.sessions[i].live !== true) pre[body.sessions[i].id] = true;
+							}
+							setReviveSel(pre);
+							setReviveList(body.sessions);
+						}, function () {
+							setBusy(false);
+							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
+						});
+				}
+
+				function sendReviveBatch() {
+					if (busy) return;
+					var ids = [];
+					for (var i = 0; i < (reviveList || []).length; i += 1) {
+						if (reviveSel[reviveList[i].id] === true) ids.push(reviveList[i].id);
+					}
+					if (ids.length === 0) {
+						setNotice({ text: cmT("没有勾选任何会话。", "沒有勾選任何會話。", "Nothing is selected."), warn: true });
+						return;
+					}
+					setBusy(true);
+					setNotice({ text: "", warn: false });
+					var request;
+					try {
+						request = fetch(ROUTE_PREFIX + "/conversation-mode/revive", {
+							method: "POST", credentials: "same-origin", cache: "no-store",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({ ids: ids }),
+						});
+					} catch (e) { request = null; }
+					if (!request || typeof request.then !== "function") {
+						setBusy(false);
+						setNotice({ text: cmT("请求没能发出。", "請求沒能發出。", "The request could not be sent."), warn: true });
+						return;
+					}
+					void request.then(function (res) { return res && res.ok ? res.json() : null; })
+						.then(function (body) {
+							setBusy(false);
+							setReviveList(null);
+							setReviveSel({});
+							if (!body || body.ok !== true) {
+								setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
+								return;
+							}
+							var done = 0, failed = 0;
+							for (var i = 0; i < body.results.length; i += 1) {
+								if (body.results[i].ok === true) done += 1; else failed += 1;
+							}
+							setReviveResult({ done: done, failed: failed });
+							setNotice({ text: "", warn: false });
+						}, function () {
+							setBusy(false);
+							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
+						});
+				}
+
 				// ---- row scaffolding ---------------------------------------
 				//
 				// The Host's own settings row: title + description left, control
@@ -4039,6 +4137,12 @@ function mfxTr(hans, hant, en) {
 							disabled: busy || !form.enabled,
 							onClick: function () { runAction("/conversation-mode/wake-all", describeWake); },
 						}, cmT("唤醒异常对话", "喚醒異常對話", "Resume stuck conversations")),
+						h(kit.Button, {
+							id: "mfx-cm-revive-all",
+							variant: "ghost", size: "md",
+							disabled: busy || !form.enabled,
+							onClick: function () { fetchReviveList(); },
+						}, cmT("列出会话并唤醒…", "列出會話並喚醒…", "List sessions and revive…")),
 						text({ marginTop: "0", display: notice.text.length > 0 || pending === 0 ? "none" : undefined },
 							restore === null || pending === 0
 								? ""
@@ -4056,6 +4160,62 @@ function mfxTr(hans, hant, en) {
 								color: notice.warn ? "var(--dsw-alias-state-error-primary)" : undefined,
 							}),
 						}, notice.text)
+						: null,
+					// The batch-revive confirmation list: unchecked = leave alone.
+					reviveList !== null
+						? h("div", {
+							style: Object.assign({}, descStyle, {
+								marginTop: "12px", padding: "12px",
+								border: "0.5px solid var(--dsw-alias-border-l2)",
+							}),
+						},
+							h("div", { style: { fontWeight: 600, marginBottom: "8px" } },
+								cmT("选择要唤醒的会话（未勾选 = 保持不动）",
+									"選擇要喚醒的會話（未勾選 = 保持不動）",
+									"Pick the sessions to revive (unchecked = leave alone)")),
+							h("div", { style: { maxHeight: "320px", overflowY: "auto" } },
+								reviveList.map(function (session) {
+									return h("label", {
+										key: session.id,
+										style: { display: "flex", alignItems: "center", gap: "8px", padding: "4px 0" },
+									},
+										h("input", {
+											type: "checkbox",
+											checked: reviveSel[session.id] === true,
+											onChange: function () {
+												var next = Object.assign({}, reviveSel);
+												if (next[session.id] === true) delete next[session.id];
+												else next[session.id] = true;
+												setReviveSel(next);
+											},
+										}),
+										h("span", null,
+											(session.live ? "[live] " : "") + session.id.slice(0, 18)
+											+ " · " + new Date(session.createdAt).toLocaleString()));
+								})),
+							h("div", { style: { display: "flex", gap: "12px", marginTop: "12px" } },
+								h(kit.Button, {
+									variant: "primary", size: "md",
+									disabled: busy,
+									onClick: function () { sendReviveBatch(); },
+								}, cmT("唤醒勾选的会话", "喚醒勾選的會話", "Revive the checked sessions")),
+								h(kit.Button, {
+									variant: "ghost", size: "md",
+									disabled: busy,
+									onClick: function () { setReviveList(null); setReviveSel({}); },
+								}, cmT("取消", "取消", "Cancel"))))
+							: null,
+					reviveResult !== null
+						? h("div", {
+							role: "status",
+							style: Object.assign({}, descStyle, { marginTop: "6px" }),
+						}, cmT(
+							"批量唤醒完成：成功 " + reviveResult.done + " 个"
+							+ (reviveResult.failed > 0 ? "，失败 " + reviveResult.failed + " 个" : "") + "。",
+							"批量喚醒完成：成功 " + reviveResult.done + " 個"
+							+ (reviveResult.failed > 0 ? "，失敗 " + reviveResult.failed + " 個" : "") + "。",
+							"Batch revive finished: " + reviveResult.done + " revived"
+							+ (reviveResult.failed > 0 ? ", " + reviveResult.failed + " failed" : "") + "."))
 						: null);
 
 				return h("div", {
