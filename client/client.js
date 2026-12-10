@@ -2683,48 +2683,32 @@ function mfxTr(hans, hant, en) {
 				var currentTitle = (byId[sessionId] && byId[sessionId].displayTitle) || sessionId;
 
 				// A tree that lists the family but not your place in it only
-				// answers half the question. The render that first sees a
-				// session — or first sees the session list after a cold
-				// load — resets the branch set and opens every ANCESTOR
-				// branch between the family root and this session (its
-				// parent's branch included, its own children not), so the
-				// row you are standing on is on screen without hunting for
-				// it. A manual collapse afterwards sticks.
-				var expandedForRef = React.useRef(null);
-				// The key carries the resolved chain marker: on a cold load
-				// the session list may not have arrived yet, lineage is then
-				// empty and a session-id-only key would burn the one-shot
-				// seed without opening anything and never retry. The
-				// marker only ever UPGRADES ("" -> rootId) for a given
-				// session: a later transient list gap keeps the last
-				// resolved root instead of flipping back, so a reconnect
-				// does not wipe the user's manual expansions.
-				var lastResolvedRef = React.useRef(null);
-				// Deliberately advanced in the render body, monotonic per
-				// session: a transient list gap (empty lineage) keeps the
-				// last resolved root instead of flipping the key back, so
-				// a reconnect cannot wipe manual expansions. The write is
-				// idempotent and the seed it gates is idempotent — a
-				// discarded render moving it is harmless; moving it into
-				// an effect instead would defer the reveal by a commit and
-				// break the cross-gap behaviour (review round 4 probed both
-				// shapes; this one is kept).
-				if (lineage.length > 0) {
-					lastResolvedRef.current = { sid: sessionId, root: rootId };
-				}
-				var resolvedMarker = lineage.length > 0
-					? rootId
-					: (lastResolvedRef.current !== null && lastResolvedRef.current.sid === sessionId
-						? lastResolvedRef.current.root
-						: "");
-				var revealKey = sessionId + "|" + resolvedMarker;
-				if (expandedForRef.current !== revealKey) {
-					expandedForRef.current = revealKey;
-					expandedRef.current = {};
+				// answers half the question. The FIRST resolved render for a
+				// session — the first time it appears with its chain known —
+				// seeds the branch set with every ANCESTOR branch between
+				// the family root and this session (its parent's branch
+				// included, its own children not), so the row you are
+				// standing on is on screen without hunting for it. The
+				// branch sets live in a per-session map: leaving a session
+				// and coming back restores exactly the set you left, a
+				// manual collapse sticks for the life of the mount, and a
+				// transient list gap (empty lineage — the state list-sync
+				// recovery routinely produces) draws through a shared
+				// read-only empty set that nothing can mutate, so neither
+				// the gap nor the refill re-seeds.
+				var EMPTY_BRANCHES = { };
+				var branchBySessionRef = React.useRef(null);
+				if (branchBySessionRef.current === null) branchBySessionRef.current = {};
+				if (lineage.length > 0 && branchBySessionRef.current[sessionId] === undefined) {
+					var seeded = {};
 					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {
-						expandedRef.current[lineage[reveal].id] = 1;
+						seeded[lineage[reveal].id] = 1;
 					}
+					branchBySessionRef.current[sessionId] = seeded;
 				}
+				expandedRef.current = branchBySessionRef.current[sessionId] !== undefined
+					? branchBySessionRef.current[sessionId]
+					: EMPTY_BRANCHES;
 
 				// live children index + per-node subtree stats, all from the
 				// session list: titles, running dots and counts need no request

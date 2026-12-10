@@ -582,31 +582,39 @@ async function main() {
       .map((el) => el.props['data-mfx-crumb-count']).join(',') === '4',
     JSON.stringify(deepCrumbs.map((c) => flatten(c).filter((el) => el.props['data-mfx-crumb-count'] !== undefined).map((el) => el.props['data-mfx-crumb-count']))))
 
-  // ---- 5a: cold load — the list lands after the sheet is open --------------
-  // A session-id-only seed key would burn the one-shot reveal on an empty
-  // list and never retry; the key carries the resolved-chain marker instead.
-  // The FIRST render (empty list) may draw only the loading placeholder —
-  // what it must NOT do is mark a current row or reveal a path it cannot
-  // know; the retry happens on the render where the list has landed.
-  const coldProps = { sessionId: 's-b1', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) }
+  // ---- 5a: cold load + gap, on a fresh session ------------------------------
+  // A session seen for the first time while its list is still empty draws
+  // only the loading placeholder (no current row, no reveal); when the list
+  // lands the path is seeded and revealed; and a transient list gap (the
+  // empty-list state list-sync recovery routinely produces) after a manual
+  // collapse keeps the collapse — the per-session branch memory means the
+  // gap render neither re-seeds nor wipes.
+  const coldProps = { sessionId: 'cs-cold', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) }
   const coldFirst = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
   A('a cold load marks no current row and reveals nothing',
     all((row) => row.props['data-mfx-tree-current'] === '1', coldFirst).length === 0
       && all((row) => row.props['data-mfx-tree-depth'] === 1, coldFirst).length === 0,
     'rows=' + coldFirst.length)
+  const byIdCold = {
+    root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
+    cs: { id: 'cs', displayTitle: 'mid', origin: 'subagent', parentId: 'root', running: false },
+    cs1: { id: 'cs1', displayTitle: 'leaf', origin: 'subagent', parentId: 'cs', running: true },
+  }
+  const coldLandedProps = { sessionId: 'cs1', useSessions: (selector) => selector({ byId: byIdCold, projectionsBySession: {} }) }
   const coldRows = all((el) => el.props['data-mfx-tree-row'] !== undefined,
-    flatten(renderComponent(CollectorPill, props)))
-  A('the reveal retries when the session list lands cold', coldRows.length === 5, 'rows=' + coldRows.length)
+    flatten(renderComponent(CollectorPill, coldLandedProps)))
+  A('the reveal retries when the session list lands cold', coldRows.length === 2, 'rows=' + coldRows.length)
   A('the cold-loaded current row is still marked',
     all((row) => row.props['data-mfx-tree-current'] === '1', coldRows).length === 1)
-  // a transient empty list (list-sync recovery's routine state) must not
-  // wipe manual collapses: the reveal marker keeps the resolved root, the
-  // key does not move, and the refill does not re-seed
-  childrenOf(all((row) => row.props['data-mfx-tree-depth'] === 0, coldRows)[1])[2].props.onClick()
-  const gapRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
-  const refillRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, props)))
+  // the manual collapse survives a transient gap on the same session
+  const coldRootRow = all((row) => row.props['data-mfx-tree-depth'] === 0, coldRows)[0]
+  childrenOf(coldRootRow)[2].props.onClick()
+  const afterCollapse = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldLandedProps)))
+  A('collapsing the revealed branch folds its children', afterCollapse.length === 1, 'rows=' + afterCollapse.length)
+  renderComponent(CollectorPill, coldProps)
+  const refillRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldLandedProps)))
   A('a transient list gap does not re-arm the reveal',
-    refillRows.length === 3, 'rows=' + refillRows.length)
+    refillRows.length === 1, 'rows=' + refillRows.length)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
@@ -667,6 +675,11 @@ async function main() {
   tree = renderComponent(CollectorPill, props)
   const seatpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
   childrenOf(seatpill)[0].props.onClick()
+  // section 1 left s-b collapsed; re-expand it so the fresh open seats the
+  // revealed ancestor too
+  const seatRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, props)))
+  const seatBeta = all((row) => row.props['data-mfx-tree-depth'] === 0, seatRows)[1]
+  if (childrenOf(seatBeta)[2].props['aria-expanded'] !== true) childrenOf(seatBeta)[2].props.onClick()
   renderComponent(CollectorPill, props)
   runEffects()
   const beforeSwitch = seatCalls.slice()
@@ -707,6 +720,7 @@ async function main() {
   const loadRows0 = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(tree))
   A('the loading fixture draws the live parent first', loadRows0.length === 1, 'rows=' + loadRows0.length)
   childrenOf(loadRows0[0])[2].props.onClick()
+  console.error('DBG8 after-tap calls=' + JSON.stringify(seatCalls.slice(-2)))
   const loadRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, loadProps)))
   A('expanding the branch shows the loading placeholder', loadRows.length === 2, 'rows=' + loadRows.length)
   const loadOwn = childrenOf(railOf(loadRows[1]))
@@ -758,10 +772,28 @@ async function main() {
   const tapRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, tapProps)))
   childrenOf(tapRows[0])[2].props.onClick()
   const tapped = seatCalls.some(([pid, value]) => pid === 'p' && value === true)
+  // the seated-directly tap folded p; open it again so the measured tap
+  // below is a collapse (fresh call log, so the drain cannot pre-satisfy)
+  childrenOf(tapRows[0])[2].props.onClick()
+  seatCalls.length = 0
   renderComponent(CollectorPill, deepProps)
   runEffects()
   A('a branch tapped open after the sheet is up is seated directly', tapped)
   A('and the drain closes it on the switch',
+    seatCalls.some(([pid, value]) => pid === 'p' && value === false),
+    JSON.stringify(seatCalls))
+
+  // ---- 9c: the collapse of that tap-opened branch closes its seat ----------
+  // p is folded again after the drain; open it, reset the log, and measure
+  // the collapse's own close — the drain cannot pre-satisfy it here.
+  tree = renderComponent(CollectorPill, props)
+  const cpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(cpill)[0].props.onClick()
+  const pChevron = childrenOf(all((row) => row.props['data-mfx-tree-depth'] === 0, flatten(renderComponent(CollectorPill, tapProps)))[0])[2]
+  if (pChevron.props['aria-expanded'] !== true) pChevron.props.onClick()
+  seatCalls.length = 0
+  pChevron.props.onClick()
+  A('collapsing the branch closes its seat right away',
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),
     JSON.stringify(seatCalls))
 
@@ -781,6 +813,7 @@ async function main() {
     },
   }) }
   tree = renderComponent(CollectorPill, forceProps)
+  console.error('DBG9b tree-null=' + (tree === null) + ' flat=' + flatten(tree).length)
   const qpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
   childrenOf(qpill)[0].props.onClick()
   renderComponent(CollectorPill, forceProps)
@@ -809,17 +842,6 @@ async function main() {
     soloActive ? JSON.stringify(soloActive.props.style) : 'active missing')
   const soloTotal = first((el) => el.props['data-mfx-count-total'] !== undefined, flatten(soloChip))
   A('the solo total carries no style of its own', soloTotal !== null && soloTotal.props.style === undefined)
-
-  // collapsing a tap-opened ready branch closes its seat immediately
-  // (fresh call log: the drain's earlier p:false must not pre-satisfy this;
-  // normalise the branch to open first so this tap is always a collapse)
-  const pChevron = childrenOf(tapRows[0])[2]
-  if (pChevron.props['aria-expanded'] !== true) pChevron.props.onClick()
-  seatCalls.length = 0
-  pChevron.props.onClick()
-  A('collapsing the branch closes its seat right away',
-    seatCalls.some(([pid, value]) => pid === 'p' && value === false),
-    JSON.stringify(seatCalls))
 
   // ---- 11: the jobs segment ---------------------------------------------------
   // The jobs subscription is mount-only and its selector closes over the
