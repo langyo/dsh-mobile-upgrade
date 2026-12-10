@@ -3643,7 +3643,8 @@ function mfxTr(hans, hant, en) {
 				var setReviveResult = reviveResultPair[1];
 
 				function fetchReviveList() {
-					if (busy) return;
+					if (busy || runLatch) return;
+					runLatch = true;
 					setBusy(true);
 					setNotice({ text: "", warn: false });
 					var request;
@@ -3686,8 +3687,9 @@ function mfxTr(hans, hant, en) {
 				}
 
 				function sendReviveBatch() {
-					if (busy) return;
-					var ids = [];
+					if (busy || runLatch) return;
+					runLatch = true;
+					setBusy(true);
 					for (var i = 0; i < (reviveList || []).length; i += 1) {
 						if (reviveSel[reviveList[i].id] === true) ids.push(reviveList[i].id);
 					}
@@ -3712,6 +3714,7 @@ function mfxTr(hans, hant, en) {
 					}
 					void request.then(function (res) { return res && res.ok ? res.json() : null; })
 						.then(function (body) {
+							runLatch = false;
 							setBusy(false);
 							setReviveList(null);
 							setReviveSel({});
@@ -3726,6 +3729,7 @@ function mfxTr(hans, hant, en) {
 							setReviveResult({ done: done, failed: failed });
 							setNotice({ text: "", warn: false });
 						}, function () {
+							runLatch = false;
 							setBusy(false);
 							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
 						});
