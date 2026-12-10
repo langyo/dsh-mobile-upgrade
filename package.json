@@ -52,6 +52,6 @@
     }
   },
   "scripts": {
-    "check": "node --check lib/index.js && node --check lib/conversation-mode.js && node --check client/client.js && node scripts/check-manifest.js && node scripts/smoke-list-sync.mjs && node scripts/smoke-conversation-mode.mjs"
+    "check": "node --check lib/index.js && node --check lib/conversation-mode.js && node --check client/client.js && node scripts/check-manifest.js && node scripts/smoke-list-sync.mjs && node scripts/smoke-conversation-mode.mjs && node scripts/smoke-collector-sheet.mjs"
   }
 }
