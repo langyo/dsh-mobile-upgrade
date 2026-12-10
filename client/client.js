@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// The build this bundle is. Kept in step with package.json by
 	// scripts/check-manifest.js, and surfaced in the settings row plus the
 	// self-update banner below so a device can always say what it runs.
-	var BUILD = "0.12.11";
+	var BUILD = "0.12.12";
 
 	// Most of what this plugin renders lives inside native host slots; the
 	// documented exceptions are the connection chip and card, the self-update
@@ -4144,7 +4144,24 @@ function mfxTr(hans, hant, en) {
 								"重啟恢復：已掃描 " + recovery.scanned + " 個會話，待恢復 " + recovery.pending
 								+ " 個，已喚醒 " + recovery.materialized + "。",
 								"Restart recovery: scanned " + recovery.scanned + ", " + recovery.pending
-								+ " pending, woke " + recovery.materialized + "."))
+								+ " pending, woke " + recovery.materialized + ".")
+							// Skipped-or-retried log reads are operator-visible: a
+							// silently unrevived conversation is how this whole
+							// class of bug hid for days.
+							+ ((recovery.readFailures || 0) > 0
+								? cmT("；读取失败 " + recovery.readFailures + " 次",
+									"；讀取失敗 " + recovery.readFailures + " 次",
+									"; " + recovery.readFailures + " failed read attempts")
+								: "")
+							+ ((recovery.note || "") !== ""
+								? "；" + recovery.note
+								: ""))
+						: null,
+					recovery !== null && recovery.done === true && (recovery.readFailures || 0) > 0
+						? text({ marginTop: "4px" },
+							cmT("重启恢复完成；读取失败 " + recovery.readFailures + " 次，重试后仍失败的对话本进程内不再自动恢复（可在此面板手动唤醒）。",
+								"重啟恢復完成；讀取失敗 " + recovery.readFailures + " 次，重試後仍失敗的對話本進程內不再自動恢復（可在此面板手動喚醒）。",
+								"Restart recovery finished; " + recovery.readFailures + " failed read attempts — conversations still failing after their retry are not auto-revived this process (revive them manually here)."))
 						: null,
 					rows.length === 0
 						? null

@@ -5334,8 +5334,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     /body: JSON\.stringify\(\{ ids: ids, unarchive: true \}\)/.test(clientSrc)
       && /var archived = session\.archived === true/.test(clientSrc)
       && /cmAgo\(session\.createdAt\)/.test(clientSrc)
-      && /row\.started === true/.test(clientSrc),
-    'unarchive flag + grey archived dot + relative time + started count')
+      && /row\.started === true/.test(clientSrc)
+      && /recovery\.readFailures/.test(clientSrc),
+    'unarchive flag + grey archived dot + relative time + started count + read failures visible')
   engineS.dispose()
   sessionQueryFace = undefined
 }
@@ -5923,6 +5924,473 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   abortedEngine.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
+}
+
+// T142: ONE HANGING LOG MUST NOT FREEZE THE RESTART SWEEP. Measured on the
+// live host: the walk's unbounded `readSession` sat on a 10 MB / 6,600-event
+// conversation for minutes while `scanned` stayed at 8 and every
+// pre-restart-active conversation behind it stayed dead. The read is now
+// bounded; past the bound the walk counts a read failure and moves on.
+{
+  const agentsT = new Map()
+  const readOrder = []
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('hang-1', turnLog('interrupted'), { createdAt: NOW - 1000 }),
+      persistedRecord('good-1', turnLog('interrupted'), { createdAt: NOW - 2000 }),
+    ],
+    readSession: async (id) => {
+      readOrder.push(id)
+      // Never resolves: the shape that froze the real sweep.
+      if (id === 'hang-1') return new Promise(() => {})
+      return { session: { id }, events: turnLog('interrupted') }
+    },
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsT.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctxT = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsT.get(id), list: () => [...agentsT.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: {} }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineT = installConversationMode(ctxT, ctxT.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // First window (32s): the tick fires at 15s, the sweep hits the hanging
+  // read, and past the read budget (15s) it gives up and COUNTS the failure.
+  // On the pre-fix code the unbounded read never settles, so readFailures
+  // stays 0 forever — that is the assertion the freeze dies on.
+  let firstT = null
+  for (let w = 0; w < 6; w += 1) {
+    await advance(16000)
+    await drainAll()
+    firstT = engineT.inspect().recovery
+    if (firstT.readFailures >= 1) break
+  }
+  A('T142 the walk gives up on a hung read within its first sweep',
+    firstT !== null && firstT.readFailures >= 1 && /exceed/i.test(firstT.lastReadError || ''),
+    JSON.stringify(firstT))
+  // The walk is past the hung record (its one retry times out too); the
+  // healthy one is queued and nudged like any candidate.
+  let snapT = null
+  for (let w = 0; w < 8; w += 1) {
+    await advance(16000)
+    await drainAll()
+    snapT = engineT.inspect().recovery
+    if (readOrder.indexOf('good-1') !== -1) break
+  }
+  A('T142 a hanging log read does not freeze the restart sweep',
+    readOrder.indexOf('good-1') !== -1 && snapT.queued >= 1,
+    JSON.stringify({ readOrder, snapT }))
+  engineT.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T143: the confirmation list's cold read is bounded too. A log the host will
+// not surrender must not hang the route: past the budget the row is listed
+// `unknown` and the response is sent. (Same class as T142, other caller.)
+{
+  const agentsB2 = new Map()
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('slow-1', turnLog('done'), { createdAt: NOW - 1000 })],
+    readTitleSnapshots: async (ids) => ids.map(id => ({ sessionId: id, status: 'fulfilled', value: { session: { id }, title: { title: 'T-' + id } } })),
+    // Never settles on its own: only the route's own budget can end it.
+    readSession: async () => new Promise(() => {}),
+  }
+  const ctxB2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsB2.get(id), list: () => [...agentsB2.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB2 = installConversationMode(ctxB2, ctxB2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  let settled = null
+  void engineB2.sessionList().then((value) => { settled = value })
+  // Let the request start, then burn the fake clock past the read budget.
+  await drainAll()
+  await advance(9000)
+  await drainAll()
+  A('T143 the list route answers past the read budget instead of hanging',
+    settled !== null && settled.ok === true
+      && settled.sessions.length === 1 && settled.sessions[0].state === 'unknown',
+    JSON.stringify({ settled }))
+  engineB2.dispose()
+  sessionQueryFace = undefined
+}
+
+// T144: the sweep-step budget is a real bound — one step must not examine the
+// whole corpus when every read costs fake time, and T145: two sweeps must
+// never overlap (a tick fires every 15s while one step can run longer; the
+// reviewer probe measured 22 materialized for 8 conversations without a lock).
+{
+  // 10 records whose reads each consume 4s of (fake) time: with the 10s step
+  // budget exactly three fit into the first step; without the budget check the
+  // fourth read (12-16s) also settles inside the same window.
+  const agentsB4 = new Map()
+  const records4 = []
+  for (let i = 1; i <= 10; i += 1) {
+    records4.push(persistedRecord('step-' + i, turnLog('interrupted'), { createdAt: NOW - i * 1000 }))
+  }
+  sessionQueryFace = {
+    listSessions: async () => records4,
+    readSession: async (id) => {
+      await new Promise((resolve) => setTimeout(resolve, 4000))
+      return { session: { id }, events: turnLog('interrupted') }
+    },
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsB4.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctxB4 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsB4.get(id), list: () => [...agentsB4.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: {} }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB4, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB4.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB4 = installConversationMode(ctxB4, ctxB4.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive until the budget's yield NOTE appears (bounded): the step hit its
+  // 10s budget (reads consume fake time, so the wall check fires) and
+  // recorded the yield. With the budget branch deleted the note never appears
+  // and the corpus runs to done instead.
+  let snapB4 = null
+  for (let w = 0; w < 12; w += 1) {
+    await advance(7000)
+    await drainAll()
+    snapB4 = engineB4.inspect().recovery
+    if (/step yielded/.test(snapB4.note || '')) break
+  }
+  A('T144 the sweep step yields on its budget and says so',
+    snapB4 !== null && /step yielded/.test(snapB4.note || '')
+      && snapB4.scanned >= 1 && snapB4.scanned < 10 && snapB4.done === false,
+    JSON.stringify(snapB4))
+  engineB4.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T145: OVERLAPPING SWEEPS. The materialize phase is slow (8s resumes), the
+// tick fires every 15s: without the sweeping lock the second tick's sweep
+// double-resolves the same candidate and inflates `materialized` — the exact
+// accounting lie the page renders as "woke N conversations".
+{
+  CFG.conversationModeWakeBatch = 1
+  const agentsB5 = new Map()
+  const resolves = []
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('ow-1', turnLog('interrupted'), { createdAt: NOW - 1000 }),
+      persistedRecord('ow-2', turnLog('interrupted'), { createdAt: NOW - 2000 }),
+      persistedRecord('ow-3', turnLog('interrupted'), { createdAt: NOW - 3000 }),
+    ],
+    // Slow reads keep one sweep alive across several ticks — the shape an
+    // unserialized walk double-resumes in.
+    readSession: async (id) => {
+      await new Promise((resolve) => setTimeout(resolve, 8000))
+      return { session: { id }, events: turnLog('interrupted') }
+    },
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      resolves.push(id)
+      // A resume is real work crossing the wire: 8s of (fake) time.
+      await new Promise((resolve) => setTimeout(resolve, 8000))
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsB5.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctxB5 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsB5.get(id), list: () => [...agentsB5.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: {} }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB5, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB5.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB5 = installConversationMode(ctxB5, ctxB5.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // 120s in windows: ticks at 15/30/45... land inside and between the slow
+  // reads and resumes; each window settles before the snapshot.
+  for (let w = 0; w < 11; w += 1) {
+    await advance(15000)
+    await drainAll()
+  }
+  const snapB5 = engineB5.inspect().recovery
+  const unique = new Set(resolves)
+  A('T145 overlapping sweeps never double-resume a candidate',
+    snapB5.materialized === 3 && resolves.length === 3 && unique.size === 3
+      && snapB5.done === true,
+    JSON.stringify({ materialized: snapB5.materialized, resolves: resolves.length,
+      unique: unique.size, done: snapB5.done }))
+  engineB5.dispose()
+  CFG.conversationModeWakeBatch = 1
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T146: a DISPOSED engine stops scanning mid-step. dispose() retires the tick
+// timer, but a sweep already in flight (its reads pending) must not keep
+// pulling the corpus through the host after the engine is gone.
+{
+  const agentsD2 = new Map()
+  const recordsD2 = []
+  for (let i = 1; i <= 8; i += 1) {
+    recordsD2.push(persistedRecord('gone-' + i, turnLog('interrupted'), { createdAt: NOW - i * 1000 }))
+  }
+  sessionQueryFace = {
+    listSessions: async () => recordsD2,
+    readSession: async (id) => {
+      await new Promise((resolve) => setTimeout(resolve, 4000))
+      return { session: { id }, events: turnLog('interrupted') }
+    },
+  }
+  const ctxD2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsD2.get(id), list: () => [...agentsD2.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineD2 = installConversationMode(ctxD2, ctxD2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await advance(15000)
+  await drainAll()
+  const scannedAtDispose = engineD2.inspect().recovery.scanned
+  engineD2.dispose()
+  // More wall time after dispose: the sweep may finish its in-flight read,
+  // but it must not start NEW records — count the reads the host served after
+  // dispose and require none of them to be a record beyond the one in flight.
+  const served = { n: 0 }
+  sessionQueryFace.readSession = async (id) => {
+    served.n += 1
+    await new Promise((resolve) => setTimeout(resolve, 4000))
+    return { session: { id }, events: turnLog('interrupted') }
+  }
+  await advance(30000)
+  await drainAll()
+  // One in-flight read may settle after dispose (record scannedAtDispose);
+  // anything beyond that is the engine working while retired.
+  A('T146 a disposed engine stops scanning mid-step',
+    scannedAtDispose >= 1 && scannedAtDispose < 8 && served.n === 0,
+    JSON.stringify({ scannedAtDispose, servedAfter: served.n }))
+  sessionQueryFace = undefined
+}
+
+// T147: a STUCK RESUME must not hold the sweep lock forever. The resume
+// re-reads the log through the host's replay — the same cost the scan bounds —
+// so it is budgeted too: past the budget the attempt is a counted failure, the
+// lock releases, and the healthy candidates behind it still get revived.
+{
+  const agentsH = new Map()
+  const resolvesH = []
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('hold-1', turnLog('interrupted'), { createdAt: NOW - 1000 }),
+      persistedRecord('good-2', turnLog('interrupted'), { createdAt: NOW - 2000 }),
+    ],
+    readSession: async (id) => ({ session: { id }, events: turnLog('interrupted') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      resolvesH.push(id)
+      // The host's replay never returns for this one.
+      if (id === 'hold-1') return new Promise(() => {})
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsH.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctxH = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsH.get(id), list: () => [...agentsH.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: {} }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxH, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxH.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineH = installConversationMode(ctxH, ctxH.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive past the resume budget and beyond: the healthy candidate must be
+  // materialized even though the first candidate's resume never settles.
+  for (let w = 0; w < 14; w += 1) {
+    await advance(15000)
+    await drainAll()
+    if (engineH.inspect().recovery.done === true) break
+  }
+  const snapH = engineH.inspect().recovery
+  // The stuck candidate burned its (bounded) retries; the healthy one was
+  // materialized; the walk COMPLETED. Under an unbounded resume the lock
+  // would never release and done would stay false forever.
+  A('T147 a stuck resume releases the lock and the walk completes',
+    snapH.materialized === 1
+      && resolvesH.indexOf('good-2') !== -1
+      && snapH.done === true,
+    JSON.stringify({ materialized: snapH.materialized, resolves: resolvesH, done: snapH.done }))
+  engineH.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T148: THE ADVERTISED RETRY IS REAL. A record whose first read times out and
+// whose second read succeeds is retried and revived — the delta that
+// introduced the retry initially shipped without declaring its map, so every
+// timeout threw and dropped the record on the first attempt (reviewer probe).
+{
+  const calls = []
+  const agentsV = new Map()
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('rt-1', turnLog('interrupted'), { createdAt: NOW - 1000 })],
+    readSession: async (id) => {
+      calls.push(id)
+      // First attempt: stall past the budget. The retry must come back here.
+      if (calls.length === 1) return new Promise(() => {})
+      return { session: { id }, events: turnLog('interrupted') }
+    },
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsV.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctxV = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsV.get(id), list: () => [...agentsV.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: {} }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineV = installConversationMode(ctxV, ctxV.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  for (let w = 0; w < 14; w += 1) {
+    await advance(16000)
+    await drainAll()
+    if (calls.filter(c => c === 'rt-1').length >= 2 && agentsV.has('rt-1')) break
+  }
+  const snapV = engineV.inspect().recovery
+  A('T148 a budget timeout is retried once and the record revives',
+    calls.filter(c => c === 'rt-1').length >= 2
+      && snapV.queued >= 1 && agentsV.has('rt-1')
+      // The rewind un-counts the conversation: the retry re-classifies it,
+      // and scanned must not overshoot (one record === one conversation).
+      && snapV.scanned === 1,
+    JSON.stringify({ calls, snap: snapV }))
+  engineV.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T146b: the lifecycle guard is load-bearing OUTSIDE the budget's shadow.
+// Reads here cost 6s of fake time, so a sweep stays mid-flight for ~12s while
+// the budget is 10s — but the distinguishing window (dispose at ~16s, before
+// the budget trips at 25s) shows the guard refusing reads the budget would
+// still have allowed. With the guard deleted, post-dispose reads resume.
+{
+  const servedAfter = { n: 0 }
+  const agentsB6 = new Map()
+  const recordsB6 = []
+  for (let i = 1; i <= 8; i += 1) {
+    recordsB6.push(persistedRecord('life-' + i, turnLog('interrupted'), { createdAt: NOW - i * 1000 }))
+  }
+  sessionQueryFace = {
+    listSessions: async () => recordsB6,
+    readSession: async (id) => {
+      await new Promise((resolve) => setTimeout(resolve, 6000))
+      return { session: { id }, events: turnLog('interrupted') }
+    },
+  }
+  const ctxB6 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsB6.get(id), list: () => [...agentsB6.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB6, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB6.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineB6 = installConversationMode(ctxB6, ctxB6.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Sweep starts at 15s: r1 read 15-21s. Dispose at 22s — mid-sweep, with
+  // reads still to come that the budget (trips at 25s) would have allowed.
+  await advance(22000)
+  await drainAll()
+  const scannedMid = engineB6.inspect().recovery.scanned
+  engineB6.dispose()
+  sessionQueryFace.readSession = async (id) => {
+    servedAfter.n += 1
+    await new Promise((resolve) => setTimeout(resolve, 6000))
+    return { session: { id }, events: turnLog('interrupted') }
+  }
+  await advance(30000)
+  await drainAll()
+  A('T146b disposal stops the sweep where the budget alone would not',
+    scannedMid >= 1 && servedAfter.n === 0,
+    JSON.stringify({ scannedMid, servedAfter: servedAfter.n }))
+  sessionQueryFace = undefined
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
