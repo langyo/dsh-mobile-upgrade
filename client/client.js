@@ -3690,6 +3690,7 @@ function mfxTr(hans, hant, en) {
 					if (busy || runLatch) return;
 					runLatch = true;
 					setBusy(true);
+					var ids = [];
 					for (var i = 0; i < (reviveList || []).length; i += 1) {
 						if (reviveSel[reviveList[i].id] === true) ids.push(reviveList[i].id);
 					}
@@ -4176,6 +4177,8 @@ function mfxTr(hans, hant, en) {
 					reviveList !== null
 						? h("div", {
 							role: "dialog", "aria-modal": "true",
+								"aria-label": cmT("批量唤醒会话", "批量喚醒會話", "Batch revive sessions"),
+								onKeyDown: function (e) { if (e.key === "Escape") { setReviveList(null); setReviveSel({}); setReviveResult(null); } },
 							style: {
 								position: "fixed", inset: 0, zIndex: 60,
 								background: "rgba(0,0,0,0.4)",
@@ -4208,13 +4211,7 @@ function mfxTr(hans, hant, en) {
 									// The status dot uses the host's own vocabulary and
 									// alias colors: running = dark, waiting = warn
 									// (yellow), error = red, done/idle = success (blue).
-									var dotColor = {
-										running: "var(--dsw-alias-text-secondary, #6b7280)",
-										waiting: "var(--dsw-alias-state-warn-primary)",
-										error: "var(--dsw-alias-state-error-primary)",
-										done: "var(--dsw-alias-state-success-primary)",
-										idle: "var(--dsw-alias-state-success-primary)",
-									}[session.state] || "var(--dsw-alias-state-success-primary)";
+									var dotColor = mfxJobColor(session.state);
 									var stateLabel = {
 										running: "运行中", waiting: "等待回话", error: "异常中断",
 										done: "已结束", idle: "空闲",
@@ -4227,7 +4224,12 @@ function mfxTr(hans, hant, en) {
 											type: "checkbox",
 											checked: reviveSel[session.id] === true,
 											onChange: function () {
-												var next = Object.assign({}, reviveSel);
+												setReviveSel(function (prev) {
+													var next = Object.assign({}, prev);
+													if (next[session.id] === true) delete next[session.id];
+													else next[session.id] = true;
+													return next;
+												});
 												if (next[session.id] === true) delete next[session.id];
 												else next[session.id] = true;
 												setReviveSel(next);

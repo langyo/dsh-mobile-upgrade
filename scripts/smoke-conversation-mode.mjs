@@ -4780,9 +4780,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const list = await engineL2.sessionList()
   A('T110 the confirmation window renders as a sub-level dialog with status dots and titles',
     /role:\s*"dialog"\s*,\s*"aria-modal"\s*:\s*"true"/.test(clientSrcL)
-      && /var\(--dsw-alias-state-warn-primary\)/.test(clientSrcL)
-      && /var\(--dsw-alias-state-error-primary\)/.test(clientSrcL)
-      && /var\(--dsw-alias-state-success-primary\)/.test(clientSrcL)
+      && /mfxJobColor\(session\.state\)/.test(clientSrcL)
+      && /MFX_RUNNING/.test(clientSrcL)
       && /session\.title/.test(clientSrcL)
       && /reviveSel\[session\.id\] === true/.test(clientSrcL),
     'dialog + dot colors + titles + selection wiring')
