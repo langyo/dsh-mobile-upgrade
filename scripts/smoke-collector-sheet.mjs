@@ -405,13 +405,14 @@ async function main() {
     typeof chip.props['aria-label'] === 'string' && chip.props['aria-label'].indexOf('1 / 6 agents') !== -1,
     chip.props['aria-label'])
   // the pill's own accessible name overrides its subtree, so the folded
-  // pair must appear in it (section 11 has fed the jobs rows by then)
+  // pair must appear in it; the jobs segment joins later (section 11),
+  // so this pin checks the agents pair with the em-dash separator
   const namedTree = flatten(renderComponent(CollectorPill, props))
   const namedPill = first((el) => el.props['data-mfx-collector'] !== undefined, namedTree)
   const namedButton = namedPill === null ? null : childrenOf(namedPill)[0]
   A('the pill accessible name carries the active/total pair',
     namedButton !== null && typeof namedButton.props['aria-label'] === 'string'
-      && namedButton.props['aria-label'].indexOf('1 / 6 agents') !== -1,
+      && namedButton.props['aria-label'].indexOf(' — 1 / 6 agents') !== -1,
     namedButton === null ? 'pill missing' : namedButton.props['aria-label'])
 
   pill.props.onClick()
