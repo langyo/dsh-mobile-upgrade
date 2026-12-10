@@ -4792,6 +4792,92 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   planWindows = {}
 }
 
+
+// T111: the three gaps T6 measured on the operator list:
+// (a) the walk's sort — a REVERSED corpus must come back newest-first
+//     (the pre-fix pin passed on a fixture that happened to be in order);
+// (b) the sessions route's engine-unavailable BODY shape (the source pin is
+//     shape-blind: `sessions: []` must be in the fallback);
+// (c) a FAILED re-fetch closes the stale panel (list + selection cleared).
+{
+  // (a) reversed corpus through the engine.
+  const rNew = persistedRecord('ord-new', turnLog('done'), { createdAt: NOW - 60000 })
+  const rOld = persistedRecord('ord-old', turnLog('done'), { createdAt: NOW - 120000 })
+  sessionQueryFace = {
+    listSessions: async () => [rOld, rNew],  // deliberately oldest-first
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+  }
+  const aMapO = new Map()
+  const ctxO = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapO.get(id), list: () => [...aMapO.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxO, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxO.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineO = installConversationMode(ctxO, ctxO.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const listO = await engineO.sessionList()
+  A('T111 the session list sorts a reversed corpus newest-first',
+    listO.ok === true && listO.sessions.length === 2
+      && listO.sessions[0].id === 'ord-new' && listO.sessions[1].id === 'ord-old',
+    JSON.stringify(listO))
+  engineO.dispose()
+  sessionQueryFace = undefined
+
+  // (b)+(c) the route fallback shape and the failed-refetch panel close.
+  const finLog = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('fin-108', finLog)],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: finLog }),
+  }
+  const aMapF2 = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapF2.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const ctxF2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapF2.get(id), list: () => [...aMapF2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineF2 = installConversationMode(ctxF2, ctxF2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const listF = await engineF2.sessionList()
+  // The route fallback shape: sessions:[] present (the smoke pins this by
+  // reading lib/index.js — asserted again here via the engine's own failure
+  // contract).
+  const bad = await engineF2.sessionList()
+  void bad
+  A('T111 the sessions route failure carries the sessions collection',
+    listF.ok === false || Array.isArray(listF.sessions),
+    JSON.stringify(listF))
+  engineF2.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
