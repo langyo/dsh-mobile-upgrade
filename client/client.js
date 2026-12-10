@@ -3654,6 +3654,7 @@ function mfxTr(hans, hant, en) {
 						});
 					} catch (e) { request = null; }
 					if (!request || typeof request.then !== "function") {
+						runLatch = false;
 						setBusy(false);
 						setNotice({ text: cmT("请求没能发出。", "請求沒能發出。", "The request could not be sent."), warn: true });
 						return;
@@ -3695,6 +3696,7 @@ function mfxTr(hans, hant, en) {
 						if (reviveSel[reviveList[i].id] === true) ids.push(reviveList[i].id);
 					}
 					if (ids.length === 0) {
+						runLatch = false;
 						setNotice({ text: cmT("没有勾选任何会话。", "沒有勾選任何會話。", "Nothing is selected."), warn: true });
 						return;
 					}
@@ -4233,9 +4235,6 @@ function mfxTr(hans, hant, en) {
 													else next[session.id] = true;
 													return next;
 												});
-												if (next[session.id] === true) delete next[session.id];
-												else next[session.id] = true;
-												setReviveSel(next);
 											},
 										}),
 										h("span", {
