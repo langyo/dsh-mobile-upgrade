@@ -2536,10 +2536,12 @@ function mfxTr(hans, hant, en) {
 			// Depth is therefore readable without counting indentation, and
 			// a branch that expands keeps the family shape visible.
 			var MFX_TREE_CELL = 14;
-			// Deliberately NOT --dsw-alias-border-l2: on a real host that token
-			// is a ~10% hairline (the same value the trunk's neighbours use for
-			// 1px borders), and the drawn trunk would disappear. A fixed
-			// mid-grey at 35% reads as drawn geometry on both themes.
+			// Deliberately NOT --dsw-alias-border-l2: on a real host that
+			// token is a ~10% hairline (measured ~1.25:1 against light
+			// surfaces), several times fainter than what this trunk needs
+			// to read as drawn geometry. A fixed mid-grey at 35% lands
+			// ~1.45:1 light / ~1.6:1 dark — visible in both, and
+			// deliberately decoration rather than information.
 			var MFX_TREE_LINE = "rgba(128,128,140,.35)";
 
 			// `first` / `last` shape the elbow's vertical: a FULL row-height
@@ -2681,22 +2683,32 @@ function mfxTr(hans, hant, en) {
 				var currentTitle = (byId[sessionId] && byId[sessionId].displayTitle) || sessionId;
 
 				// A tree that lists the family but not your place in it only
-				// answers half the question. The first render after a session
-				// switch resets the branch set (as before) and additionally
-				// opens every ANCESTOR branch between the family root and
-				// this session (its parent's branch included, its own
-				// children not), so the row you are standing on is on screen
-				// without hunting for it. Keyed on the session id: a manual
-				// collapse afterwards sticks, because the seed only runs
-				// when the session changes.
+				// answers half the question. The render that first sees a
+				// session — or first sees the session list after a cold
+				// load — resets the branch set and opens every ANCESTOR
+				// branch between the family root and this session (its
+				// parent's branch included, its own children not), so the
+				// row you are standing on is on screen without hunting for
+				// it. A manual collapse afterwards sticks.
 				var expandedForRef = React.useRef(null);
-				// The key carries the resolved chain marker: on a cold load the
-				// session list may not have arrived yet, lineage is then empty
-				// and a session-id-only key would burn the one-shot seed
-				// without opening anything and never retry. The key changes
-				// exactly once, when the list lands; a manual collapse after
-				// that does not change it, so the collapse sticks.
-				var revealKey = sessionId + "|" + (lineage.length > 0 ? rootId : "");
+				// The key carries the resolved chain marker: on a cold load
+				// the session list may not have arrived yet, lineage is then
+				// empty and a session-id-only key would burn the one-shot
+				// seed without opening anything and never retry. The
+				// marker only ever UPGRADES ("" -> rootId) for a given
+				// session: a later transient list gap keeps the last
+				// resolved root instead of flipping back, so a reconnect
+				// does not wipe the user's manual expansions.
+				var lastResolvedRef = React.useRef(null);
+				if (lineage.length > 0) {
+					lastResolvedRef.current = { sid: sessionId, root: rootId };
+				}
+				var resolvedMarker = lineage.length > 0
+					? rootId
+					: (lastResolvedRef.current !== null && lastResolvedRef.current.sid === sessionId
+						? lastResolvedRef.current.root
+						: "");
+				var revealKey = sessionId + "|" + resolvedMarker;
 				if (expandedForRef.current !== revealKey) {
 					expandedForRef.current = revealKey;
 					expandedRef.current = {};
@@ -2800,11 +2812,11 @@ function mfxTr(hans, hant, en) {
 					if (!open) return undefined;
 					var sessions = ctx.sessions;
 					if (!sessions) return undefined;
-					// Snapshot the seats THIS open takes. The cleanup must
-					// close exactly these: by the time it runs, the seed may
-					// already have re-populated the ref for the NEXT session,
-					// and closing from the live map would strand the old
-					// family's subscriptions on legacy hosts.
+					// The effect records the seats this open takes in
+					// seatsRef; toggleBranch (and forceCatalog) add the ones
+					// taken later, outside any effect. The cleanup drains
+					// the WHOLE set — on legacy hosts that set is the only
+					// bookkeeping of what must be closed.
 					seatsRef.current[rootId] = 1;
 					var pid;
 					for (pid in expandedRef.current) {
@@ -2832,9 +2844,11 @@ function mfxTr(hans, hant, en) {
 						}
 					} catch (e) {}
 					return function () {
-						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
+						// clear the bookkeeping even when this host has no
+						// seat API — stale ids must not accumulate forever
 						var seated = seatsRef.current;
 						seatsRef.current = {};
+						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
 						for (var sid in seated) {
 							try { sessions.setSubagentCatalogOpen(sid, false); } catch (e) {}
 						}
@@ -2877,7 +2891,13 @@ function mfxTr(hans, hant, en) {
 					var sessions = ctx.sessions;
 					if (sessions === undefined || pid === undefined) return;
 					try {
-						if (typeof sessions.setSubagentCatalogOpen === "function") sessions.setSubagentCatalogOpen(pid, true);
+						if (typeof sessions.setSubagentCatalogOpen === "function") {
+							sessions.setSubagentCatalogOpen(pid, true);
+							// this seat is taken outside the open effect — it
+							// must land in the same drain set or it leaks for
+							// the life of the session
+							seatsRef.current[pid] = 1;
+						}
 						var force = mfxForceCatalogRefresh;
 						if (force !== null) void force(pid);
 						else if (typeof sessions.refreshProjections === "function") void sessions.refreshProjections(pid);

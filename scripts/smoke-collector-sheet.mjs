@@ -595,6 +595,16 @@ async function main() {
       && scrollNav.props.ref.current.scrollLeft === scrollNav.props.ref.current.scrollWidth,
     scrollNav ? 'scrollLeft=' + scrollNav.props.ref.current.scrollLeft : 'nav missing')
 
+  // a session-list tick that re-objects byId must NOT re-pin the scroll:
+  // the user scrolled back to the root, the list ticked, the crumb stays
+  scrollNav.props.ref.current.scrollLeft = 100
+  renderComponent(CollectorPill, { sessionId: 's-b1', useSessions: (selector) => selector({ byId: Object.assign({}, byId), projectionsBySession: {} }) })
+  renderComponent(CollectorPill, props)
+  runEffects()
+  A('an unrelated list tick does not re-pin the breadcrumb',
+    scrollNav.props.ref.current.scrollLeft === 100,
+    'scrollLeft=' + scrollNav.props.ref.current.scrollLeft)
+
   // ---- 6: a one-child family draws no hanging vertical ----------------------
   const byId3 = {
     root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
@@ -616,9 +626,9 @@ async function main() {
     'own-kids=' + childrenOf(soloOwn[0]).length)
 
   // ---- 7: seats closed on session switch ------------------------------------
-  // The open effect snapshots the seats it takes; switching to a family with
-  // a different root must close exactly those (the live map has already been
-  // re-seeded for the next session by the time the cleanup runs).
+  // The open effect records its seats in the shared set and the cleanup
+  // drains the whole set; switching to a family with a different root must
+  // close exactly what the previous family held.
   seatCalls.length = 0
   // a real open transition: switch away (drains + closes the sheet), then
   // open the s-b1 family and measure only the fresh open
@@ -677,6 +687,25 @@ async function main() {
       && childrenOf(loadOwn[1]).length === 1
       && childrenOf(loadOwn[1])[0].props['data-mfx-tree-stub'] !== undefined,
     'cells=' + loadOwn.length + ' own-kids=' + (loadOwn[1] ? childrenOf(loadOwn[1]).length : 'none'))
+  // the error placeholder gets the same first-and-only treatment
+  const errProps = {
+    sessionId: 'root',
+    useSessions: (selector) => selector({
+      byId: byId4,
+      projectionsBySession: {
+        root: { state: 'idle', values: { subagentCatalog: [{ id: 'p', mode: 'probe', label: 'parent' }] } },
+        p: { state: 'error', values: {}, error: 'boom' },
+      },
+    }),
+  }
+  const errRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, errProps)))
+  A('expanding the branch shows the error placeholder', errRows.length === 2, 'rows=' + errRows.length)
+  const errOwn = childrenOf(railOf(errRows[1]))
+  A('the error row rails with the stub alone too',
+    errOwn.length === 2
+      && childrenOf(errOwn[1]).length === 1
+      && childrenOf(errOwn[1])[0].props['data-mfx-tree-stub'] !== undefined,
+    'own-kids=' + (errOwn[1] ? childrenOf(errOwn[1]).length : 'none'))
 
   // ---- 9: a branch tapped open after the sheet is up is drained too --------
   // `p`'s own catalog is READY here, so the toggle takes the legacy seat
