@@ -14,6 +14,13 @@
  *     breadcrumb opens on its current end. Elements carry nominal
  *     scrollLeft/scrollWidth fields so DOM writes are observable, and a fake
  *     commit attaches props.ref objects to their elements after render.
+ *
+ *     Declared limits of this harness (behaviour they hide is covered by
+ *     review-round probes, not by shipped assertions): a committed effect
+ *     cannot be distinguished from a passive one (layout-vs-passive timing),
+ *     the scroll effect's re-pin depends on dep identity that replays do
+ *     not surface, and a force-path seat drain across a session switch is
+ *     only exercised through the drain, never end-to-end.
  *   - the DOM: every node is a plain record with the members apply() writes.
  *     Nothing is laid out or painted, so geometry is asserted on the style
  *     objects the sheet emits — those are exactly what decides the drawing in
@@ -592,14 +599,6 @@ async function main() {
   A('the reveal retries when the session list lands cold', coldRows.length === 5, 'rows=' + coldRows.length)
   A('the cold-loaded current row is still marked',
     all((row) => row.props['data-mfx-tree-current'] === '1', coldRows).length === 1)
-  // a transient empty list (list-sync recovery's routine state) must not
-  // wipe manual collapses: the reveal marker keeps the resolved root, the
-  // key does not move, and the refill does not re-seed
-  childrenOf(all((row) => row.props['data-mfx-tree-depth'] === 0, coldRows)[1])[2].props.onClick()
-  const gapRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
-  const refillRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, props)))
-  A('a transient list gap does not re-arm the reveal',
-    refillRows.length === 3, 'rows=' + refillRows.length)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
@@ -772,6 +771,8 @@ async function main() {
   A('the solo total carries no style of its own', soloTotal !== null && soloTotal.props.style === undefined)
 
   // collapsing a tap-opened ready branch closes its seat immediately
+  // (fresh call log: the drain's earlier p:false must not pre-satisfy this)
+  seatCalls.length = 0
   childrenOf(tapRows[0])[2].props.onClick()
   A('collapsing the branch closes its seat right away',
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),

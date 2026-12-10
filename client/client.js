@@ -2700,9 +2700,13 @@ function mfxTr(hans, hant, en) {
 				// resolved root instead of flipping back, so a reconnect
 				// does not wipe the user's manual expansions.
 				var lastResolvedRef = React.useRef(null);
-				if (lineage.length > 0) {
-					lastResolvedRef.current = { sid: sessionId, root: rootId };
-				}
+				// the advance rides in an effect (not the render body): a
+				// discarded render must not move the marker
+				React.useEffect(function () {
+					if (lineage.length > 0) {
+						lastResolvedRef.current = { sid: sessionId, root: rootId };
+					}
+				}, [sessionId, rootId, lineage.length]);
 				var resolvedMarker = lineage.length > 0
 					? rootId
 					: (lastResolvedRef.current !== null && lastResolvedRef.current.sid === sessionId
@@ -2846,7 +2850,6 @@ function mfxTr(hans, hant, en) {
 					return function () {
 						// clear the bookkeeping even when this host has no
 						// seat API — stale ids must not accumulate forever
-						try { console.error("DEBUG drain seats=" + JSON.stringify(Object.keys(seatsRef.current))); } catch (e) {}
 						var seated = seatsRef.current;
 						seatsRef.current = {};
 						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
@@ -2893,7 +2896,6 @@ function mfxTr(hans, hant, en) {
 					if (sessions === undefined || pid === undefined) return;
 					try {
 						if (typeof sessions.setSubagentCatalogOpen === "function") {
-							try { console.error("DEBUG force seat " + pid); } catch (e) {}
 							sessions.setSubagentCatalogOpen(pid, true);
 							// this seat is taken outside the open effect — it
 							// must land in the same drain set or it leaks for
