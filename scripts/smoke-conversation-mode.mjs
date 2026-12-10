@@ -6393,6 +6393,84 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionQueryFace = undefined
 }
 
+// T150: the HOT archive/unarchive/rename/brief routes — the operator's
+// replacement for stop-window file edits. Registry calls are engine-mediated,
+// rename goes through the host session-title face, and brief injection lands
+// as a user turn on the named conversation.
+{
+  const archived = []
+  const unarchived = []
+  const renamed = []
+  const registryV = {
+    archivedSessionIds: [],
+    archiveSession: async (id) => { archived.push(id) },
+    unarchiveSession: async (id) => { unarchived.push(id) },
+  }
+  const agentsW2 = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsW2.set(id, agent)
+      return { agent }
+    },
+    rename: async (request) => {
+      renamed.push({ sessionId: request.sessionId, title: request.title })
+      return { title: request.title, seq: 1 }
+    },
+  }
+  sessionQueryFace = {
+    listSessions: async () => [],
+    readSession: async (id) => ({ session: { id }, events: [] }),
+  }
+  const ctxV = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsW2.get(id), list: () => [...agentsW2.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'workspaceRegistry') return registryV
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineV = installConversationMode(ctxV, ctxV.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const arch = await engineV.archiveSessions(['hot-1', 'hot-2', 42])
+  A('T150 hot archive archives strings and reports the bad id',
+    arch.ok === true && arch.results.length === 3
+      && arch.results[0].ok === true && arch.results[1].ok === true
+      && arch.results[2].ok === false && arch.results[2].reason !== undefined
+      && archived.join(',') === 'hot-1,hot-2',
+    JSON.stringify(arch))
+  const unarch = await engineV.unarchiveSessions(['hot-1'])
+  A('T150 hot unarchive reverses through the same face',
+    unarch.ok === true && unarch.results[0].ok === true && unarchived.join(',') === 'hot-1',
+    JSON.stringify(unarch))
+  const ren = await engineV.renameSession('hot-1', '新标题')
+  A('T150 rename delegates to the session-title face',
+    ren.ok === true && ren.title === '新标题' && renamed.length === 1
+      && renamed[0].sessionId === 'hot-1' && renamed[0].title === '新标题',
+    JSON.stringify(ren))
+  const brief = await engineV.injectBrief('hot-2', '执行任务 X')
+  A('T150 brief injection lands as a user turn on the named conversation',
+    brief.ok === true && (agentsW2.get('hot-2')?.followed?.length ?? 0) === 1
+      && agentsW2.get('hot-2').followed[0].content[0].text === '执行任务 X',
+    JSON.stringify(brief))
+  const empty = await engineV.injectBrief('hot-2', '   ')
+  A('T150 empty brief text is refused',
+    empty.ok === false && empty.reason === 'empty text',
+    JSON.stringify(empty))
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  void clientSrc
+  engineV.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
