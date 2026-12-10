@@ -592,6 +592,14 @@ async function main() {
   A('the reveal retries when the session list lands cold', coldRows.length === 5, 'rows=' + coldRows.length)
   A('the cold-loaded current row is still marked',
     all((row) => row.props['data-mfx-tree-current'] === '1', coldRows).length === 1)
+  // a transient empty list (list-sync recovery's routine state) must not
+  // wipe manual collapses: the reveal marker keeps the resolved root, the
+  // key does not move, and the refill does not re-seed
+  childrenOf(all((row) => row.props['data-mfx-tree-depth'] === 0, coldRows)[1])[2].props.onClick()
+  const gapRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
+  const refillRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, props)))
+  A('a transient list gap does not re-arm the reveal',
+    refillRows.length === 3, 'rows=' + refillRows.length)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then

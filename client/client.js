@@ -2846,6 +2846,7 @@ function mfxTr(hans, hant, en) {
 					return function () {
 						// clear the bookkeeping even when this host has no
 						// seat API — stale ids must not accumulate forever
+						try { console.error("DEBUG drain seats=" + JSON.stringify(Object.keys(seatsRef.current))); } catch (e) {}
 						var seated = seatsRef.current;
 						seatsRef.current = {};
 						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
@@ -2892,6 +2893,7 @@ function mfxTr(hans, hant, en) {
 					if (sessions === undefined || pid === undefined) return;
 					try {
 						if (typeof sessions.setSubagentCatalogOpen === "function") {
+							try { console.error("DEBUG force seat " + pid); } catch (e) {}
 							sessions.setSubagentCatalogOpen(pid, true);
 							// this seat is taken outside the open effect — it
 							// must land in the same drain set or it leaks for
