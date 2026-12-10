@@ -6471,12 +6471,91 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+// T150f: the brief route's resume is BUDGETED. resolveAgent replays the log
+// (a 10 MB conversation measured >8 s), so a never-settling resume must not
+// hold the request open forever - it answers a named failure instead.
+{
+  sessionControllerFace = { resolveAgent: async () => new Promise(() => {}) }
+  sessionQueryFace = { listSessions: async () => [], readSession: async () => ({ events: [] }) }
+  const ctxF = {
+    get: (n) => {
+      if (n === 'agents') return { get: () => undefined, list: () => [] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineF = installConversationMode(ctxF, ctxF.logger(), () => CFG, { appendPluginRecord: hostAppendPluginRecord })
+  let settledF = null
+  void engineF.injectBrief('slow-1', 'do X').then((v) => { settledF = v })
+  await drainAll()
+  await advance(60000)
+  await drainAll()
+  A('T150f a stuck resume answers a named failure instead of holding the route',
+    settledF !== null && settledF.ok === false && /exceed/i.test(settledF.reason || ''),
+    JSON.stringify({ settledF }))
+  engineF.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
 // T150b: ROUTE EXISTENCE. T150 exercises the engine methods directly, so a
 // deleted or unwired route stays invisible to it (the same blind spot T123
 // closed for /revive-all). Assert the four hot routes and their engine
 // delegations are present in the served sources.
 {
   const routesSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+
+// T150e: a brief aimed at an ARCHIVED conversation is refused, not
+// delivered into a turn the Host will reject (the same lie wakeConversation
+// stopped telling; reachable in this very change because /archive and
+// /brief ship side by side).
+{
+  const agentsA2 = new Map()
+  const registryA2 = {
+    archivedSessionIds: ['arch-brief'],
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agentsA2.set(id, agent)
+      return { agent }
+    },
+  }
+  sessionQueryFace = { listSessions: async () => [], readSession: async () => ({ events: [] }) }
+  const ctxA2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsA2.get(id), list: () => [...agentsA2.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'workspaceRegistry') return registryA2
+      return undefined
+    },
+    on: (k, fn) => { on(ctxA2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxA2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineA2 = installConversationMode(ctxA2, ctxA2.logger(), () => CFG, { appendPluginRecord: hostAppendPluginRecord })
+  const blockedBreif = await engineA2.injectBrief('arch-brief', 'do X')
+  A('T150e a brief into an archived conversation is refused, not delivered',
+    blockedBreif.ok === false && blockedBreif.archived === true
+      && blockedBreif.reason === 'archived'
+      && (agentsA2.get('arch-brief')?.followed?.length ?? 0) === 0,
+    JSON.stringify(blockedBreif))
+  engineA2.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
   A('T150b all four hot routes exist and delegate to the engine',
     routesSrc.includes('/conversation-mode/archive')
       && routesSrc.includes('/conversation-mode/unarchive')
