@@ -6471,6 +6471,24 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+// T150b: ROUTE EXISTENCE. T150 exercises the engine methods directly, so a
+// deleted or unwired route stays invisible to it (the same blind spot T123
+// closed for /revive-all). Assert the four hot routes and their engine
+// delegations are present in the served sources.
+{
+  const routesSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T150b all four hot routes exist and delegate to the engine',
+    routesSrc.includes('/conversation-mode/archive')
+      && routesSrc.includes('/conversation-mode/unarchive')
+      && routesSrc.includes('/conversation-mode/rename')
+      && routesSrc.includes('/conversation-mode/brief')
+      && routesSrc.includes('engine.archiveSessions')
+      && routesSrc.includes('engine.unarchiveSessions')
+      && routesSrc.includes('engine.renameSession')
+      && routesSrc.includes('engine.injectBrief'),
+    'four hot routes + engine delegations present in lib/index.js')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
