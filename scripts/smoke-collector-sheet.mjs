@@ -395,6 +395,8 @@ async function main() {
     stubOf(depth0[0]).props['data-mfx-tree-stub'] !== undefined
       && stubOf(depth0[0]).props.style.width === '18px'
       && stubOf(depth0[0]).props.style.top === '50%')
+  A('the trunk is drawn geometry, not the hairline border token',
+    segOf(depth0[0]).props.style.background === 'rgba(128,128,140,.35)')
 
   const depth1 = all((row) => row.props['data-mfx-tree-depth'] === 1, rows)
   A('the revealed branch renders its two children at depth 1', depth1.length === 2, 'rows=' + depth1.length)
@@ -413,7 +415,9 @@ async function main() {
   A('the session you are in is marked in the tree', currentRows.length === 1 && currentRows[0] === depth1[0])
   const currentTitle = childrenOf(childrenOf(currentRows[0])[1])[1]
   A('the current row is the bold one', currentTitle.props.style.fontWeight === 600)
-  A('the current row advertises itself to assistive tech', currentRows[0].props['aria-current'] === 'true')
+  A('the current row\'s control carries the current state',
+    childrenOf(currentRows[0])[1].props['aria-current'] === 'true'
+      && childrenOf(currentRows[0])[0].props['aria-current'] === undefined)
   const treeWrap = first((el) => el.key === 'tree', elements)
   A('the tree block keeps the panel inset', treeWrap !== null && treeWrap.props.style.paddingLeft === '6px')
 
@@ -446,6 +450,12 @@ async function main() {
   A('every ancestor and the current session is a crumb', crumbs.length === 3, 'crumbs=' + crumbs.length)
   A('crumbs are separated by chevrons',
     childrenOf(nav).filter((el) => el.props.children === '\u203A').length === 2)
+  const crumbDots = all((el) => el.props.style !== undefined && el.props.style.borderRadius === '50%', flatten(nav))
+  A('every crumb keeps its status dot, idle grey included', crumbDots.length === 3,
+    'dots=' + crumbDots.length)
+  A('a running crumb\'s dot pulses green, an idle one stays grey',
+    childrenOf(crumbs[1])[0].props.style.background === '#34a853'
+      && childrenOf(crumbs[0])[0].props.style.background === '#8a8f98')
   A('the current session is the current crumb and not tappable',
     crumbs[2].props['data-mfx-crumb'] === 'current'
       && crumbs[2].props['aria-current'] === 'page'
@@ -475,7 +485,9 @@ async function main() {
     root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
     'd-a': { id: 'd-a', displayTitle: 'alpha', origin: 'subagent', parentId: 'root', running: false },
     'd-b': { id: 'd-b', displayTitle: 'beta', origin: 'subagent', parentId: 'root', running: true },
+    'd-c': { id: 'd-c', displayTitle: 'gamma', origin: 'subagent', parentId: 'root', running: false },
     'd-b1': { id: 'd-b1', displayTitle: 'mid', origin: 'subagent', parentId: 'd-b', running: false },
+    'd-b2': { id: 'd-b2', displayTitle: 'mid sibling', origin: 'subagent', parentId: 'd-b', running: false },
     'd-b1x': { id: 'd-b1x', displayTitle: 'leaf', origin: 'subagent', parentId: 'd-b1', running: true },
     'd-b1x1': { id: 'd-b1x1', displayTitle: 'leaf child', origin: 'subagent', parentId: 'd-b1x', running: false },
   }
@@ -485,17 +497,36 @@ async function main() {
   const depill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
   childrenOf(depill)[0].props.onClick()
   const deepRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, deepProps)))
-  A('the deep family reveals down to the current row', deepRows.length === 4, 'rows=' + deepRows.length)
+  A('the deep family reveals down to the current row', deepRows.length === 6, 'rows=' + deepRows.length)
   const deepCurrent = all((row) => row.props['data-mfx-tree-current'] === '1', deepRows)
   A('the deep current row is the depth-2 one',
     deepCurrent.length === 1 && deepCurrent[0].props['data-mfx-tree-depth'] === 2)
   A('the current session\'s own children stay folded',
     all((row) => row.props['data-mfx-tree-depth'] === 3, deepRows).length === 0)
+  // level-2 accumulation: the depth-2 rail carries TWO ancestor cells, and
+  // with both ancestors having siblings, both guides draw their vertical
+  const deepRail = childrenOf(deepCurrent[0])[0]
+  const deepCells = childrenOf(deepRail)
+  A('a depth-2 rail carries two ancestor cells plus its own', deepCells.length === 3, 'cells=' + deepCells.length)
+  A('both ancestor guides draw when both ancestors have siblings',
+    deepCells[0].props.children !== null && deepCells[1].props.children !== null,
+    'g0=' + (deepCells[0].props.children !== null)
+      + ' g1=' + (deepCells[1].props.children !== null))
   const deepBeta = all((row) => row.props['data-mfx-tree-depth'] === 0, deepRows)[1]
   const deepMid = all((row) => row.props['data-mfx-tree-depth'] === 1, deepRows)[0]
   A('both ancestor branches report themselves expanded',
     childrenOf(deepBeta)[2].props['aria-expanded'] === true
       && childrenOf(deepMid)[2].props['aria-expanded'] === true)
+
+  // ---- 5a: cold load — the list lands after the sheet is open --------------
+  // A session-id-only seed key would burn the one-shot reveal on an empty
+  // list and never retry; the key carries the resolved-chain marker instead.
+  renderComponent(CollectorPill, { sessionId: 's-b1', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) })
+  const coldRows = all((el) => el.props['data-mfx-tree-row'] !== undefined,
+    flatten(renderComponent(CollectorPill, props)))
+  A('the reveal retries when the session list lands cold', coldRows.length === 5, 'rows=' + coldRows.length)
+  A('the cold-loaded current row is still marked',
+    all((row) => row.props['data-mfx-tree-current'] === '1', coldRows).length === 1)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
