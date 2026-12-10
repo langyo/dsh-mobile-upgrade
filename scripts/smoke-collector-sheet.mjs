@@ -411,8 +411,7 @@ async function main() {
   const namedButton = namedPill === null ? null : childrenOf(namedPill)[0]
   A('the pill accessible name carries the active/total pair',
     namedButton !== null && typeof namedButton.props['aria-label'] === 'string'
-      && namedButton.props['aria-label'].indexOf('agents') !== -1
-      && namedButton.props['aria-label'].indexOf('jobs') !== -1,
+      && namedButton.props['aria-label'].indexOf('1 / 6 agents') !== -1,
     namedButton === null ? 'pill missing' : namedButton.props['aria-label'])
 
   pill.props.onClick()
