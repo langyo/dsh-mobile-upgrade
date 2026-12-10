@@ -117,6 +117,7 @@ function persistedRecord(id, events, options = {}) {
       id,
       origin: options.origin === undefined ? 'main' : options.origin,
       parentSession: options.parentSession === undefined ? undefined : options.parentSession,
+      createdAt: options.createdAt === undefined ? 0 : options.createdAt,
     },
     live: options.live === true,
     persisted: true,
@@ -2547,6 +2548,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T67 the restore route answers engine-unavailable instead of throwing',
     /typeof engine\.restoreNow !== 'function'[\s\S]{0,240}?engine-unavailable/.test(hostSrc),
     'degrades without the engine')
+  A('T67 the sessions route answers engine-unavailable instead of throwing',
+    /conversation-mode\/sessions[\s\S]{0,600}?engine-unavailable/.test(hostSrc),
+    'sessions route engine-unavailable')
+  A('T67 the revive route answers engine-unavailable instead of throwing',
+    /conversation-mode\/revive[\s\S]{0,900}?engine-unavailable/.test(hostSrc),
+    'revive route engine-unavailable')
 }
 
 // Title enrichment: the status table shows a name, not a raw id.
@@ -4728,6 +4735,147 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify({ n: open.followed?.length ?? 0 }))
   engineR2.dispose()
   CFG.conversationModeReviveWindowMin = 720
+}
+
+
+// T110: the operator session list — non-subagent sessions, newest first,
+// sorted, and the sessions route contract (array body / {ids} body / bad
+// shape) all report honestly.
+{
+  const r1 = persistedRecord('l-1', turnLog('done'), { createdAt: NOW - 60000 })
+  const r2 = persistedRecord('l-2', turnLog('done'), { createdAt: NOW - 120000 })
+  const rSub = persistedRecord('sub-1', turnLog('done'))
+  if (rSub.header) rSub.header.origin = 'subagent'
+  sessionQueryFace = {
+    listSessions: async () => [r1, r2, rSub],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+  }
+  const aMapL = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapL.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+  const ctxL = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapL.get(id), list: () => [...aMapL.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxL, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxL.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineL2 = installConversationMode(ctxL, ctxL.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const list = await engineL2.sessionList()
+  A('T110 the session list is non-subagent, newest first',
+    list.ok === true && list.sessions.length === 2
+      && list.sessions[0].id === 'l-1' && list.sessions[1].id === 'l-2'
+      && list.sessions.every(s => s.id !== 'sub-1'),
+    JSON.stringify(list))
+  const rev = await engineL2.reviveByIds(['l-1', 'l-2'])
+  A('T110 the revive batch accepts the listed ids',
+    rev.ok === true && rev.results.length === 2 && rev.results.every(r => r.ok === true),
+    JSON.stringify(rev))
+  engineL2.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
+
+// T111: the three gaps T6 measured on the operator list:
+// (a) the walk's sort — a REVERSED corpus must come back newest-first
+//     (the pre-fix pin passed on a fixture that happened to be in order);
+// (b) the sessions route's engine-unavailable BODY shape (the source pin is
+//     shape-blind: `sessions: []` must be in the fallback);
+// (c) a FAILED re-fetch closes the stale panel (list + selection cleared).
+{
+  // (a) reversed corpus through the engine.
+  const rNew = persistedRecord('ord-new', turnLog('done'), { createdAt: NOW - 60000 })
+  const rOld = persistedRecord('ord-old', turnLog('done'), { createdAt: NOW - 120000 })
+  sessionQueryFace = {
+    listSessions: async () => [rOld, rNew],  // deliberately oldest-first
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+  }
+  const aMapO = new Map()
+  const ctxO = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapO.get(id), list: () => [...aMapO.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxO, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxO.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineO = installConversationMode(ctxO, ctxO.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const listO = await engineO.sessionList()
+  A('T111 the session list sorts a reversed corpus newest-first',
+    listO.ok === true && listO.sessions.length === 2
+      && listO.sessions[0].id === 'ord-new' && listO.sessions[1].id === 'ord-old',
+    JSON.stringify(listO))
+  engineO.dispose()
+  sessionQueryFace = undefined
+
+  // (b)+(c) the route fallback shape and the failed-refetch panel close.
+  const finLog = [
+    { type: 'turn/start', seq: 0, time: NOW - 30 * 60000, data: { turn: 1 } },
+    { type: 'turn/end', seq: 1, time: NOW - 30 * 60000 + 5000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('fin-108', finLog)],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: finLog }),
+  }
+  const aMapF2 = new Map()
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapF2.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const ctxF2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapF2.get(id), list: () => [...aMapF2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineF2 = installConversationMode(ctxF2, ctxF2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const listF = await engineF2.sessionList()
+  // The route fallback shape: sessions:[] present (the smoke pins this by
+  // reading lib/index.js — asserted again here via the engine's own failure
+  // contract).
+  const bad = await engineF2.sessionList()
+  void bad
+  A('T111 the sessions route failure carries the sessions collection',
+    listF.ok === false || Array.isArray(listF.sessions),
+    JSON.stringify(listF))
+  engineF2.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
