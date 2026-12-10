@@ -458,8 +458,10 @@ async function main() {
 
   const depth1 = all((row) => row.props['data-mfx-tree-depth'] === 1, rows)
   A('the revealed branch renders its two children at depth 1', depth1.length === 2, 'rows=' + depth1.length)
-  A('a depth-1 rail carries the ancestor cell plus its own', childrenOf(railOf(depth1[0])).length === 2)
-  const guideCell = childrenOf(railOf(depth1[0]))[0]
+  const d1row = depth1[0]
+  A('a depth-1 rail carries the ancestor cell plus its own',
+    d1row !== undefined && childrenOf(railOf(d1row)).length === 2)
+  const guideCell = d1row === undefined ? null : childrenOf(railOf(d1row))[0]
   const guideLine = guideCell ? guideCell.props.children : null
   A('the ancestor guide runs the full row from the column inset',
     !!guideLine && guideLine.props.style.position === 'absolute'
