@@ -2203,8 +2203,9 @@ function mfxTr(hans, hant, en) {
 		// screens this feature folds the whole row into ONE pill:
 		//   [≡ current title …] (dot) 64 agents · 3 jobs
 		// Tapping it opens a full-width sheet (portal, 10px margins) with
-		//   * the lineage — every ancestor up to the root, each row tappable,
-		//     each with its descendant count;
+		//   * the lineage — one breadcrumb row, root › … › current: every
+		//     ancestor a tappable crumb with its descendant count, the
+		//     current session the non-focusable current crumb;
 		//   * the subagent tree rooted at the family root — rows render from
 		//     the LIVE session list (titles and running dots arrive with the
 		//     baseline, no request), branches expand on demand and only then
@@ -2573,7 +2574,9 @@ function mfxTr(hans, hant, en) {
 						}
 					}),
 					// the stub stops at the dot: rail width (level + 1) cells,
-					// minus the 6px inset, plus the button's 10px padding
+					// minus the 6px inset, plus the button's 10px padding —
+					// both numbers are owned elsewhere (the cell inset below
+					// and mfxRowButtonStyle's padding); change them together
 					React.createElement("span", {
 						"data-mfx-tree-stub": "",
 						style: {
@@ -2652,10 +2655,12 @@ function mfxTr(hans, hant, en) {
 				// A tree that lists the family but not your place in it only
 				// answers half the question. The first render after a session
 				// switch resets the branch set (as before) and additionally
-				// opens every branch between the family root and this session,
-				// so the row you are standing on is on screen without hunting
-				// for it. Keyed on the session id: a manual collapse afterwards
-				// sticks, because the seed only runs when the session changes.
+				// opens every ANCESTOR branch between the family root and
+				// this session (its parent's branch included, its own
+				// children not), so the row you are standing on is on screen
+				// without hunting for it. Keyed on the session id: a manual
+				// collapse afterwards sticks, because the seed only runs
+				// when the session changes.
 				var expandedForRef = React.useRef(null);
 				if (expandedForRef.current !== sessionId) {
 					expandedForRef.current = sessionId;
@@ -2991,7 +2996,6 @@ function mfxTr(hans, hant, en) {
 							key: "c" + model.id,
 							"data-mfx-tree-row": "",
 							"data-mfx-tree-depth": level,
-							"data-mfx-tree-last": last ? "1" : "0",
 							"data-mfx-tree-current": isCurrentRow ? "1" : "0",
 							"aria-current": isCurrentRow ? "true" : undefined,
 							style: { display: "flex", alignItems: "center" }

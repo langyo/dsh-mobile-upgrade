@@ -8,9 +8,12 @@
  * so every assertion below is about elements the plugin actually produces:
  *
  *   - `react`: createElement / Fragment / useState / useMemo / useRef, with a
- *     re-render loop. Effects are recorded, not run — this smoke is about what
- *     the sheet DRAWS; scheduling, fetching and animation belong to the live
- *     page (the other smokes cover the host engine's timers).
+ *     re-render loop. Effects are RECORDED during render and only replayed
+ *     where a test asks for them explicitly (runEffects) — the drawing
+ *     assertions never depend on effects, and one replay proves the
+ *     breadcrumb opens on its current end. Elements carry nominal
+ *     scrollLeft/scrollWidth fields so DOM writes are observable, and a fake
+ *     commit attaches props.ref objects to their elements after render.
  *   - the DOM: every node is a plain record with the members apply() writes.
  *     Nothing is laid out or painted, so geometry is asserted on the style
  *     objects the sheet emits — those are exactly what decides the drawing in
@@ -178,7 +181,7 @@ fakeWindow.__ModuleLoader__ = { load(record) { moduleRecord = record } }
 // ---- fake react -------------------------------------------------------------
 
 const Fragment = Symbol('Fragment')
-let runtime = { cursor: 0, dirty: false, states: [], memos: [], refs: [] }
+let runtime = { cursor: 0, dirty: false, states: [], memos: [], refs: [], effects: [] }
 
 function sameDeps(previous, next) {
   if (!previous || !next || previous.length !== next.length) return false
@@ -190,7 +193,11 @@ function createElement(type, props, ...children) {
   const next = Object.assign({}, props || {})
   if (children.length === 1) next.children = children[0]
   else if (children.length > 1) next.children = children
-  return { type, props: next, key: next.key !== undefined ? next.key : null }
+  // nominal scroll/box fields: effect bodies and openSheet() that read or
+  // write them stay observable without a layout engine
+  return { type, props: next, key: next.key !== undefined ? next.key : null,
+    scrollLeft: 0, scrollWidth: 4200,
+    getBoundingClientRect: () => ({ top: 52, bottom: 82, left: 10, right: 380, width: 370, height: 30 }) }
 }
 
 const fakeReact = {
@@ -223,8 +230,18 @@ const fakeReact = {
     if (!(index in runtime.refs)) runtime.refs[index] = { current: initial }
     return runtime.refs[index]
   },
-  useEffect() { runtime.cursor++ },
-  useLayoutEffect() { runtime.cursor++ },
+  useEffect(fn, deps) { runtime.effects.push({ fn, deps }); runtime.cursor++ },
+  useLayoutEffect(fn, deps) { runtime.effects.push({ fn, deps }); runtime.cursor++ },
+}
+
+/** Attach props.ref objects to their elements — the commit step, faked. */
+function attachRefs(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return
+  if (Array.isArray(node)) { for (const item of node) attachRefs(item); return }
+  if (node.props && node.props.ref && typeof node.props.ref === 'object' && 'current' in node.props.ref) {
+    node.props.ref.current = node
+  }
+  if (node.props) attachRefs(node.props.children)
 }
 
 /** Render a function component, re-rendering while its setters ask for it. */
@@ -233,10 +250,17 @@ function renderComponent(Component, props) {
   for (let round = 0; round < 12; round++) {
     runtime.cursor = 0
     runtime.dirty = false
+    runtime.effects = []
     tree = Component(props)
     if (!runtime.dirty) break
   }
+  attachRefs(tree)
   return tree
+}
+
+/** Replay the last render's recorded effects, in order, letting throws fail. */
+function runEffects() {
+  for (const { fn } of runtime.effects) fn()
 }
 
 /** Every element in a rendered tree, depth first (children may be arrays). */
@@ -376,8 +400,12 @@ async function main() {
   A('the revealed branch renders its two children at depth 1', depth1.length === 2, 'rows=' + depth1.length)
   A('a depth-1 rail carries the ancestor cell plus its own', childrenOf(railOf(depth1[0])).length === 2)
   const guideCell = childrenOf(railOf(depth1[0]))[0]
-  A('a child of a non-last parent keeps the connecting vertical', !!guideCell.props.children
-    && guideCell.props.children.props.style.position === 'absolute')
+  const guideLine = guideCell.props.children
+  A('the ancestor guide runs the full row from the column inset',
+    !!guideLine && guideLine.props.style.position === 'absolute'
+      && guideLine.props.style.top === '0' && guideLine.props.style.bottom === '0'
+      && guideLine.props.style.left === '6px' && guideLine.props.style.width === '1px',
+    guideLine === null ? 'no guide' : JSON.stringify(guideLine.props.style))
   A('the first child keeps the child trunk open', segOf(depth1[0]).props['data-mfx-tree-seg'] === 'line')
   A('the last child closes the child trunk', segOf(depth1[1]).props['data-mfx-tree-seg'] === 'half')
 
@@ -385,6 +413,9 @@ async function main() {
   A('the session you are in is marked in the tree', currentRows.length === 1 && currentRows[0] === depth1[0])
   const currentTitle = childrenOf(childrenOf(currentRows[0])[1])[1]
   A('the current row is the bold one', currentTitle.props.style.fontWeight === 600)
+  A('the current row advertises itself to assistive tech', currentRows[0].props['aria-current'] === 'true')
+  const treeWrap = first((el) => el.key === 'tree', elements)
+  A('the tree block keeps the panel inset', treeWrap !== null && treeWrap.props.style.paddingLeft === '6px')
 
   // a manual collapse sticks until the session changes
   const betaChevron = childrenOf(depth0[1])[2]
@@ -434,6 +465,53 @@ async function main() {
 
   crumbs[0].props.onClick()
   A('tapping an ancestor crumb opens that session', opened.length === 1 && opened[0] === 'root', opened.join(',') || 'none')
+
+  // ---- 4: the reveal reading on a deeper family -----------------------------
+  // lineage root > beta > mid > leaf(current): the ancestors (beta, mid) open,
+  // the current session's own children stay folded. Runs before the effect
+  // replay: replaying the session-switch effect closes the sheet, which is
+  // exactly what it does on a real page after navigateTo.
+  const byId2 = {
+    root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
+    'd-a': { id: 'd-a', displayTitle: 'alpha', origin: 'subagent', parentId: 'root', running: false },
+    'd-b': { id: 'd-b', displayTitle: 'beta', origin: 'subagent', parentId: 'root', running: true },
+    'd-b1': { id: 'd-b1', displayTitle: 'mid', origin: 'subagent', parentId: 'd-b', running: false },
+    'd-b1x': { id: 'd-b1x', displayTitle: 'leaf', origin: 'subagent', parentId: 'd-b1', running: true },
+    'd-b1x1': { id: 'd-b1x1', displayTitle: 'leaf child', origin: 'subagent', parentId: 'd-b1x', running: false },
+  }
+  const deepProps = { sessionId: 'd-b1x', useSessions: (selector) => selector({ byId: byId2, projectionsBySession: {} }) }
+  // the tap above closed the sheet; open it again for the deep family
+  tree = renderComponent(CollectorPill, props)
+  const depill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(depill)[0].props.onClick()
+  const deepRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, deepProps)))
+  A('the deep family reveals down to the current row', deepRows.length === 4, 'rows=' + deepRows.length)
+  const deepCurrent = all((row) => row.props['data-mfx-tree-current'] === '1', deepRows)
+  A('the deep current row is the depth-2 one',
+    deepCurrent.length === 1 && deepCurrent[0].props['data-mfx-tree-depth'] === 2)
+  A('the current session\'s own children stay folded',
+    all((row) => row.props['data-mfx-tree-depth'] === 3, deepRows).length === 0)
+  const deepBeta = all((row) => row.props['data-mfx-tree-depth'] === 0, deepRows)[1]
+  const deepMid = all((row) => row.props['data-mfx-tree-depth'] === 1, deepRows)[0]
+  A('both ancestor branches report themselves expanded',
+    childrenOf(deepBeta)[2].props['aria-expanded'] === true
+      && childrenOf(deepMid)[2].props['aria-expanded'] === true)
+
+  // ---- 5: recorded effects --------------------------------------------------
+  // The tap above navigated, which closes the sheet — open it again, then
+  // replay the recorded effects: the scroll effect must open the breadcrumb
+  // on its CURRENT end (the root end is reachable by scrolling back);
+  // elements carry nominal scroll fields, so the write is observable.
+  tree = renderComponent(CollectorPill, props)
+  const repill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(repill)[0].props.onClick()
+  const scrollTree = flatten(renderComponent(CollectorPill, props))
+  runEffects()
+  const scrollNav = first((el) => el.type === 'nav' && el.props['aria-label'] === 'Session lineage', scrollTree)
+  A('the breadcrumb opened on its current end',
+    !!scrollNav && scrollNav.props.ref && scrollNav.props.ref.current !== null
+      && scrollNav.props.ref.current.scrollLeft === scrollNav.props.ref.current.scrollWidth,
+    scrollNav ? 'scrollLeft=' + scrollNav.props.ref.current.scrollLeft : 'nav missing')
 }
 
 main().then(() => {
