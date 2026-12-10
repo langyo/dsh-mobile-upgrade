@@ -460,7 +460,7 @@ async function main() {
   A('the revealed branch renders its two children at depth 1', depth1.length === 2, 'rows=' + depth1.length)
   A('a depth-1 rail carries the ancestor cell plus its own', childrenOf(railOf(depth1[0])).length === 2)
   const guideCell = childrenOf(railOf(depth1[0]))[0]
-  const guideLine = guideCell.props.children
+  const guideLine = guideCell ? guideCell.props.children : null
   A('the ancestor guide runs the full row from the column inset',
     !!guideLine && guideLine.props.style.position === 'absolute'
       && guideLine.props.style.top === '0' && guideLine.props.style.bottom === '0'
@@ -652,6 +652,31 @@ async function main() {
   A('the reveal applies when the ancestor lands', fullRows.length === 2, 'rows=' + fullRows.length)
   A('the late-landing current row is marked',
     all((row) => row.props['data-mfx-tree-current'] === '1', fullRows).length === 1)
+
+  // and the shape that motivated the latch: a SUBAGENT-rooted multi-row
+  // chain (mid known, its true root top still absent) is multi-row but not
+  // rooted — it must stay unresolved, then reveal when top lands.
+  const byIdSub = {
+    leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: false },
+    mid: { id: 'mid', displayTitle: 'mid', origin: 'subagent', parentId: 'top', running: false },
+  }
+  const subProps = { sessionId: 'leaf', useSessions: (selector) => selector({ byId: byIdSub, projectionsBySession: {} }) }
+  tree = renderComponent(CollectorPill, props)
+  const subpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(subpill)[0].props.onClick()
+  const subPartial = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, subProps)))
+  A('a subagent-rooted chain stays unresolved while its root is absent',
+    subPartial.length === 1, 'rows=' + subPartial.length)
+  const byIdSubFull = {
+    top: { id: 'top', displayTitle: 'top', origin: 'main', running: false },
+    mid: { id: 'mid', displayTitle: 'mid', origin: 'subagent', parentId: 'top', running: false },
+    leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: true },
+  }
+  const subFullRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, { sessionId: 'leaf', useSessions: (selector) => selector({ byId: byIdSubFull, projectionsBySession: {} }) })))
+  A('a subagent-rooted chain reveals when its true root lands',
+    subFullRows.length === 2, 'rows=' + subFullRows.length)
+  A('the subagent-rooted current row is marked',
+    all((row) => row.props['data-mfx-tree-current'] === '1', subFullRows).length === 1)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
