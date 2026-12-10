@@ -2700,13 +2700,18 @@ function mfxTr(hans, hant, en) {
 				// resolved root instead of flipping back, so a reconnect
 				// does not wipe the user's manual expansions.
 				var lastResolvedRef = React.useRef(null);
-				// the advance rides in an effect (not the render body): a
-				// discarded render must not move the marker
-				React.useEffect(function () {
-					if (lineage.length > 0) {
-						lastResolvedRef.current = { sid: sessionId, root: rootId };
-					}
-				}, [sessionId, rootId, lineage.length]);
+				// Deliberately advanced in the render body, monotonic per
+				// session: a transient list gap (empty lineage) keeps the
+				// last resolved root instead of flipping the key back, so
+				// a reconnect cannot wipe manual expansions. The write is
+				// idempotent and the seed it gates is idempotent — a
+				// discarded render moving it is harmless; moving it into
+				// an effect instead would defer the reveal by a commit and
+				// break the cross-gap behaviour (review round 4 probed both
+				// shapes; this one is kept).
+				if (lineage.length > 0) {
+					lastResolvedRef.current = { sid: sessionId, root: rootId };
+				}
 				var resolvedMarker = lineage.length > 0
 					? rootId
 					: (lastResolvedRef.current !== null && lastResolvedRef.current.sid === sessionId

@@ -599,6 +599,14 @@ async function main() {
   A('the reveal retries when the session list lands cold', coldRows.length === 5, 'rows=' + coldRows.length)
   A('the cold-loaded current row is still marked',
     all((row) => row.props['data-mfx-tree-current'] === '1', coldRows).length === 1)
+  // a transient empty list (list-sync recovery's routine state) must not
+  // wipe manual collapses: the reveal marker keeps the resolved root, the
+  // key does not move, and the refill does not re-seed
+  childrenOf(all((row) => row.props['data-mfx-tree-depth'] === 0, coldRows)[1])[2].props.onClick()
+  const gapRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
+  const refillRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, props)))
+  A('a transient list gap does not re-arm the reveal',
+    refillRows.length === 3, 'rows=' + refillRows.length)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
@@ -755,6 +763,38 @@ async function main() {
   A('a branch tapped open after the sheet is up is seated directly', tapped)
   A('and the drain closes it on the switch',
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),
+    JSON.stringify(seatCalls))
+
+  // ---- 9b: a force-path seat is drained with the rest -----------------------
+  // `q` is NOT an ancestor of the mounted session and its catalog is in the
+  // error state, so tapping it is the ONLY route to its seat — the open
+  // effect cannot have seated it. The drain must close it.
+  const byId10 = {
+    root5: { id: 'root5', displayTitle: 'root', origin: 'main', running: false },
+    q: { id: 'q', displayTitle: 'forced', origin: 'subagent', parentId: 'root5', running: false },
+  }
+  const forceProps = { sessionId: 'root5', useSessions: (selector) => selector({
+    byId: byId10,
+    projectionsBySession: {
+      root5: { state: 'idle', values: { subagentCatalog: [{ id: 'q', mode: 'probe', label: 'forced' }] } },
+      q: { state: 'error', values: {}, error: 'boom' },
+    },
+  }) }
+  tree = renderComponent(CollectorPill, forceProps)
+  const qpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(qpill)[0].props.onClick()
+  renderComponent(CollectorPill, forceProps)
+  const qRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, forceProps)))
+  childrenOf(qRows[0])[2].props.onClick()
+  A('a forced catalog seat is taken for a non-ancestor branch',
+    seatCalls.some(([pid, value]) => pid === 'q' && value === true),
+    JSON.stringify(seatCalls))
+  // switching to the s-b1 family (a different root) replays the drain over
+  // every seat the forceProps family held, forced seat included
+  renderComponent(CollectorPill, props)
+  runEffects()
+  A('a forced catalog seat is drained with the rest',
+    seatCalls.some(([pid, value]) => pid === 'q' && value === false),
     JSON.stringify(seatCalls))
 
   // ---- 10: the chip's quiet states ------------------------------------------
