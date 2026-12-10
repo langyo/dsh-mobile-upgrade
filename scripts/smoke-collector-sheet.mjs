@@ -17,10 +17,11 @@
  *
  *     Declared limits of this harness (behaviour they hide is covered by
  *     review-round probes, not by shipped assertions): a committed effect
- *     cannot be distinguished from a passive one (layout-vs-passive timing),
- *     the scroll effect's re-pin depends on dep identity that replays do
- *     not surface, and a force-path seat drain across a session switch is
- *     only exercised through the drain, never end-to-end.
+ *     cannot be distinguished from a passive one (layout-vs-passive
+ *     timing), and the scroll effect's re-pin depends on dep identity that
+ *     replays do not surface. The force-path seat drain IS exercised
+ *     end-to-end in section 9b (non-ancestor branch, error catalog, drain
+ *     on switch).
  *   - the DOM: every node is a plain record with the members apply() writes.
  *     Nothing is laid out or painted, so geometry is asserted on the style
  *     objects the sheet emits — those are exactly what decides the drawing in
@@ -589,7 +590,7 @@ async function main() {
   // empty-list state list-sync recovery routinely produces) after a manual
   // collapse keeps the collapse — the per-session branch memory means the
   // gap render neither re-seeds nor wipes.
-  const coldProps = { sessionId: 'cs-cold', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) }
+  const coldProps = { sessionId: 'cs1', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) }
   const coldFirst = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
   A('a cold load marks no current row and reveals nothing',
     all((row) => row.props['data-mfx-tree-current'] === '1', coldFirst).length === 0
@@ -720,7 +721,6 @@ async function main() {
   const loadRows0 = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(tree))
   A('the loading fixture draws the live parent first', loadRows0.length === 1, 'rows=' + loadRows0.length)
   childrenOf(loadRows0[0])[2].props.onClick()
-  console.error('DBG8 after-tap calls=' + JSON.stringify(seatCalls.slice(-2)))
   const loadRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, loadProps)))
   A('expanding the branch shows the loading placeholder', loadRows.length === 2, 'rows=' + loadRows.length)
   const loadOwn = childrenOf(railOf(loadRows[1]))
@@ -783,7 +783,7 @@ async function main() {
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),
     JSON.stringify(seatCalls))
 
-  // ---- 9c: the collapse of that tap-opened branch closes its seat ----------
+  // ---- 9b: the collapse of that tap-opened branch closes its seat ----------
   // p is folded again after the drain; open it, reset the log, and measure
   // the collapse's own close — the drain cannot pre-satisfy it here.
   tree = renderComponent(CollectorPill, props)
@@ -797,7 +797,7 @@ async function main() {
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),
     JSON.stringify(seatCalls))
 
-  // ---- 9b: a force-path seat is drained with the rest -----------------------
+  // ---- 9c: a force-path seat is drained with the rest -----------------------
   // `q` is NOT an ancestor of the mounted session and its catalog is in the
   // error state, so tapping it is the ONLY route to its seat — the open
   // effect cannot have seated it. The drain must close it.
@@ -813,7 +813,6 @@ async function main() {
     },
   }) }
   tree = renderComponent(CollectorPill, forceProps)
-  console.error('DBG9b tree-null=' + (tree === null) + ' flat=' + flatten(tree).length)
   const qpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
   childrenOf(qpill)[0].props.onClick()
   renderComponent(CollectorPill, forceProps)

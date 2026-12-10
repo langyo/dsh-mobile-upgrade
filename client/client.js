@@ -2453,9 +2453,16 @@ function mfxTr(hans, hant, en) {
 							}, String(segs[i].total))),
 						React.createElement("span", { className: "mfx-count-label", style: { flex: "none" } }, segs[i].label)));
 				}
+				// the visible "/" is aria-hidden, so give assistive tech the
+				// pair as a name: "2 of 6 agents, 1 of 4 jobs"
+				var chipNames = [];
+				for (var ci = 0; ci < segs.length; ci++) {
+					chipNames.push(segs[ci].active + mfxT(" / ", " / ", " / ") + segs[ci].total + segs[ci].label);
+				}
 				return React.createElement("span", {
 					"data-mfx-counts": "1",
 					title: mfxT("活跃/总数", "活躍/總數", "active / total"),
+					"aria-label": chipNames.join(", "),
 					style: {
 						flex: "none", display: "inline-flex", alignItems: "center",
 						gap: "4px", padding: "2px 6px", borderRadius: "8px", overflow: "hidden",
@@ -2654,7 +2661,6 @@ function mfxTr(hans, hant, en) {
 				// alone would strand tap-expanded branches.
 				var seatsRef = React.useRef(null);
 				if (seatsRef.current === null) seatsRef.current = {};
-				if (expandedRef.current === null) expandedRef.current = {};
 				var pendingNavRef = React.useRef(null);
 				var bumpState = React.useState(0);
 				var bump = function () { bumpState[1](bumpState[0] + 1); };
@@ -2693,22 +2699,25 @@ function mfxTr(hans, hant, en) {
 				// and coming back restores exactly the set you left, a
 				// manual collapse sticks for the life of the mount, and a
 				// transient list gap (empty lineage — the state list-sync
-				// recovery routinely produces) draws through a shared
-				// read-only empty set that nothing can mutate, so neither
-				// the gap nor the refill re-seeds.
-				var EMPTY_BRANCHES = { };
+				// recovery routinely produces) keeps the set untouched, so
+				// neither the gap nor the refill re-seeds. Every session
+				// gets its own entry on first sight (even before the list
+				// resolves), so a branch tap during a gap mutates an entry
+				// that persists instead of a throwaway shared object.
 				var branchBySessionRef = React.useRef(null);
 				if (branchBySessionRef.current === null) branchBySessionRef.current = {};
-				if (lineage.length > 0 && branchBySessionRef.current[sessionId] === undefined) {
-					var seeded = {};
+				if (branchBySessionRef.current[sessionId] === undefined) {
+					branchBySessionRef.current[sessionId] = { set: {}, resolved: false };
+				}
+				var branchEntry = branchBySessionRef.current[sessionId];
+				if (lineage.length > 0 && !branchEntry.resolved) {
+					var seeded = branchEntry.set;
 					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {
 						seeded[lineage[reveal].id] = 1;
 					}
-					branchBySessionRef.current[sessionId] = seeded;
+					branchEntry.resolved = true;
 				}
-				expandedRef.current = branchBySessionRef.current[sessionId] !== undefined
-					? branchBySessionRef.current[sessionId]
-					: EMPTY_BRANCHES;
+				expandedRef.current = branchEntry.set;
 
 				// live children index + per-node subtree stats, all from the
 				// session list: titles, running dots and counts need no request
@@ -2752,9 +2761,8 @@ function mfxTr(hans, hant, en) {
 					if (jobs[ji].status === "running" || jobs[ji].status === "stopping") liveJobs++;
 				}
 
-				// a session switch closes the sheet; the branch set is reset and
-				// re-seeded where the seed key is checked, so this effect does
-				// not have to reach into the ref
+				// a session switch closes the sheet; the branch sets live in
+				// the per-session map and need no reset here
 				React.useEffect(function () {
 					setOpen(false);
 				}, [sessionId]);
@@ -3025,9 +3033,9 @@ function mfxTr(hans, hant, en) {
 					}
 					var loading = cat === undefined || cat.state === "loading";
 					if (models.length === 0 && loading) {
-						// the placeholder is drawn as a row with the same rail,
-						// so the trunk keeps running through it instead of
-						// gapping for a line on the first branch expansion
+						// the placeholder is drawn as a row with the same rail
+						// indent; as a first-and-only row it draws the stub
+						// alone — deliberately no vertical, matching real rows
 						out.push(React.createElement("div", {
 							key: "ld" + pid,
 							"data-mfx-tree-row": "",
