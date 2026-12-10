@@ -3643,7 +3643,8 @@ function mfxTr(hans, hant, en) {
 				var setReviveResult = reviveResultPair[1];
 
 				function fetchReviveList() {
-					if (busy) return;
+					if (busy || runLatch) return;
+					runLatch = true;
 					setBusy(true);
 					setNotice({ text: "", warn: false });
 					var request;
@@ -3653,6 +3654,7 @@ function mfxTr(hans, hant, en) {
 						});
 					} catch (e) { request = null; }
 					if (!request || typeof request.then !== "function") {
+						runLatch = false;
 						setBusy(false);
 						setNotice({ text: cmT("请求没能发出。", "請求沒能發出。", "The request could not be sent."), warn: true });
 						return;
@@ -3686,12 +3688,15 @@ function mfxTr(hans, hant, en) {
 				}
 
 				function sendReviveBatch() {
-					if (busy) return;
+					if (busy || runLatch) return;
+					runLatch = true;
+					setBusy(true);
 					var ids = [];
 					for (var i = 0; i < (reviveList || []).length; i += 1) {
 						if (reviveSel[reviveList[i].id] === true) ids.push(reviveList[i].id);
 					}
 					if (ids.length === 0) {
+						runLatch = false;
 						setNotice({ text: cmT("没有勾选任何会话。", "沒有勾選任何會話。", "Nothing is selected."), warn: true });
 						return;
 					}
@@ -3712,6 +3717,7 @@ function mfxTr(hans, hant, en) {
 					}
 					void request.then(function (res) { return res && res.ok ? res.json() : null; })
 						.then(function (body) {
+							runLatch = false;
 							setBusy(false);
 							setReviveList(null);
 							setReviveSel({});
@@ -3726,6 +3732,7 @@ function mfxTr(hans, hant, en) {
 							setReviveResult({ done: done, failed: failed });
 							setNotice({ text: "", warn: false });
 						}, function () {
+							runLatch = false;
 							setBusy(false);
 							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
 						});
@@ -4171,36 +4178,84 @@ function mfxTr(hans, hant, en) {
 					// The batch-revive confirmation list: unchecked = leave alone.
 					reviveList !== null
 						? h("div", {
-							style: Object.assign({}, descStyle, {
-								marginTop: "12px", padding: "12px",
-								border: "0.5px solid var(--dsw-alias-border-l2)",
-							}),
+							role: "dialog", "aria-modal": "true",
+								"aria-label": cmT("批量唤醒会话", "批量喚醒會話", "Batch revive sessions"),
+								onKeyDown: function (e) { if (e.key === "Escape") { setReviveList(null); setReviveSel({}); setReviveResult(null); } },
+							style: {
+								position: "fixed", inset: 0, zIndex: 60,
+								background: "rgba(0,0,0,0.4)",
+								display: "flex", alignItems: "center", justifyContent: "center",
+							},
+							onClick: function () { setReviveList(null); setReviveSel({}); setReviveResult(null); },
 						},
-							h("div", { style: { fontWeight: 600, marginBottom: "8px" } },
-								cmT("选择要唤醒的会话（未勾选 = 保持不动）",
-									"選擇要喚醒的會話（未勾選 = 保持不動）",
-									"Pick the sessions to revive (unchecked = leave alone)")),
-							h("div", { style: { maxHeight: "320px", overflowY: "auto" } },
+							h("div", {
+								style: {
+									background: "var(--dsw-alias-bg-primary, #fff)",
+									borderRadius: "12px",
+									boxShadow: "0 8px 40px rgba(0,0,0,0.18)",
+									width: "min(560px, 92vw)", maxHeight: "80vh",
+									display: "flex", flexDirection: "column",
+									padding: "20px",
+								},
+								onClick: function (e) { e.stopPropagation(); },
+							},
+							h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "12px" } },
+								h("div", { style: { fontWeight: 600, fontSize: "15px" } },
+									cmT("选择要唤醒的会话（未勾选 = 保持不动）",
+										"選擇要喚醒的會話（未勾選 = 保持不動）",
+										"Pick the sessions to revive (unchecked = leave alone)")),
+								h(kit.Button, {
+									variant: "ghost", size: "sm",
+									onClick: function () { setReviveList(null); setReviveSel({}); setReviveResult(null); },
+								}, "×")),
+							h("div", { style: { maxHeight: "380px", overflowY: "auto", minHeight: "120px", flex: "1 1 auto" } },
 								reviveList.map(function (session) {
+									// The status dot uses the host's own vocabulary and
+									// alias colors: running = dark, waiting = warn
+									// (yellow), error = red, done/idle = success (blue).
+									var dotColor = session.state === 'running' ? MFX_RUNNING
+										: session.state === 'waiting' ? MFX_WARN
+										: session.state === 'error' ? MFX_ERROR
+										: MFX_IDLE;
+									var stateLabel = {
+										running: "运行中", waiting: "等待回话", error: "异常中断",
+										done: "已结束", idle: "空闲",
+									}[session.state] || session.state || "";
 									return h("label", {
 										key: session.id,
-										style: { display: "flex", alignItems: "center", gap: "8px", padding: "4px 0" },
+										style: { display: "flex", alignItems: "center", gap: "10px", padding: "6px 4px", borderBottom: "0.5px solid var(--dsw-alias-border-l2)" },
 									},
 										h("input", {
 											type: "checkbox",
 											checked: reviveSel[session.id] === true,
 											onChange: function () {
-												var next = Object.assign({}, reviveSel);
-												if (next[session.id] === true) delete next[session.id];
-												else next[session.id] = true;
-												setReviveSel(next);
+												setReviveSel(function (prev) {
+													var next = Object.assign({}, prev);
+													if (next[session.id] === true) delete next[session.id];
+													else next[session.id] = true;
+													return next;
+												});
 											},
 										}),
-										h("span", null,
-											(session.live ? "[live] " : "") + session.id.slice(0, 18)
-											+ " · " + new Date(session.createdAt).toLocaleString()));
+										h("span", {
+											"data-state": session.state,
+											"aria-hidden": "true",
+											style: {
+												width: "10px", height: "10px", flexShrink: 0,
+												borderRadius: "50%",
+												background: dotColor,
+												color: dotColor,
+											},
+										}),
+										h("span", {
+											style: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+											title: session.title,
+										}, session.title),
+										h("span", {
+											style: { flexShrink: 0, fontSize: "12px", color: "var(--dsw-alias-text-tertiary, inherit)" },
+										}, stateLabel + " · " + new Date(session.createdAt).toLocaleString()));
 								})),
-							h("div", { style: { display: "flex", gap: "12px", marginTop: "12px" } },
+							h("div", { style: { display: "flex", gap: "12px", marginTop: "14px" } },
 								h(kit.Button, {
 									variant: "primary", size: "md",
 									disabled: busy,
@@ -4210,7 +4265,7 @@ function mfxTr(hans, hant, en) {
 									variant: "ghost", size: "md",
 									disabled: busy,
 									onClick: function () { setReviveList(null); setReviveSel({}); setReviveResult(null); },
-								}, cmT("取消", "取消", "Cancel"))))
+								}, cmT("取消", "取消", "Cancel")))))
 							: null,
 					reviveResult !== null
 						? h("div", {

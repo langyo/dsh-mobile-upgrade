@@ -4776,7 +4776,16 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   }
   const engineL2 = installConversationMode(ctxL, ctxL.logger(), () => CFG,
     { appendPluginRecord: hostAppendPluginRecord })
+  const clientSrcL = readFileSync(join(root, 'client', 'client.js'), 'utf8')
   const list = await engineL2.sessionList()
+  A('T110 the confirmation window renders as a sub-level dialog with status dots and titles',
+    /role:\s*"dialog"\s*,\s*"aria-modal"\s*:\s*"true"/.test(clientSrcL)
+      && /session\.state === 'running' \? MFX_RUNNING/.test(clientSrcL)
+      && /session\.state === 'waiting' \? MFX_WARN/.test(clientSrcL)
+      && /session\.state === 'error' \? MFX_ERROR/.test(clientSrcL)
+      && /session\.title/.test(clientSrcL)
+      && /reviveSel\[session\.id\] === true/.test(clientSrcL),
+    'dialog + dot colors + titles + selection wiring')
   A('T110 the session list is non-subagent, newest first',
     list.ok === true && list.sessions.length === 2
       && list.sessions[0].id === 'l-1' && list.sessions[1].id === 'l-2'
