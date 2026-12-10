@@ -20,7 +20,7 @@
  *     cannot be distinguished from a passive one (layout-vs-passive
  *     timing), and the scroll effect's re-pin depends on dep identity that
  *     replays do not surface. The force-path seat drain IS exercised
- *     end-to-end in section 9b (non-ancestor branch, error catalog, drain
+ *     end-to-end in section 9c (non-ancestor branch, error catalog, drain
  *     on switch).
  *   - the DOM: every node is a plain record with the members apply() writes.
  *     Nothing is laid out or painted, so geometry is asserted on the style
@@ -401,6 +401,12 @@ async function main() {
     chipActive !== undefined && chipActive.props.children === '1' && chipActive.props.style.color === '#34a853')
   A('the total count stays plain',
     chipTotal !== undefined && chipTotal.props.children === '6' && chipTotal.props.style === undefined)
+  A('the counts chip names the pair for assistive tech',
+    typeof chip.props['aria-label'] === 'string' && chip.props['aria-label'].indexOf('1 / 6 agents') !== -1,
+    chip.props['aria-label'])
+  A('the counts chip names the pair for assistive tech',
+    typeof chip.props['aria-label'] === 'string' && chip.props['aria-label'].indexOf('1 / 6 agents') !== -1,
+    chip.props['aria-label'])
 
   pill.props.onClick()
   tree = renderComponent(CollectorPill, props)
