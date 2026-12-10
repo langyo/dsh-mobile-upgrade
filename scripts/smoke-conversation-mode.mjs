@@ -2548,6 +2548,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T67 the restore route answers engine-unavailable instead of throwing',
     /typeof engine\.restoreNow !== 'function'[\s\S]{0,240}?engine-unavailable/.test(hostSrc),
     'degrades without the engine')
+  A('T67 the sessions route answers engine-unavailable instead of throwing',
+    /conversation-mode\/sessions[\s\S]{0,600}?engine-unavailable/.test(hostSrc),
+    'sessions route engine-unavailable')
+  A('T67 the revive route answers engine-unavailable instead of throwing',
+    /conversation-mode\/revive[\s\S]{0,900}?engine-unavailable/.test(hostSrc),
+    'revive route engine-unavailable')
 }
 
 // Title enrichment: the status table shows a name, not a raw id.

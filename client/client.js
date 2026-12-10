@@ -3660,6 +3660,7 @@ function mfxTr(hans, hant, en) {
 					void request.then(function (res) { return res && res.ok ? res.json() : null; })
 						.then(function (body) {
 							setBusy(false);
+							setReviveResult(null);
 							if (!body || body.ok !== true) {
 								setNotice({ text: cmT("会话列表没能读取。", "會話列表沒能讀取。", "The session list could not be read."), warn: true });
 								return;
@@ -4202,7 +4203,7 @@ function mfxTr(hans, hant, en) {
 								h(kit.Button, {
 									variant: "ghost", size: "md",
 									disabled: busy,
-									onClick: function () { setReviveList(null); setReviveSel({}); },
+									onClick: function () { setReviveList(null); setReviveSel({}); setReviveResult(null); },
 								}, cmT("取消", "取消", "Cancel"))))
 							: null,
 					reviveResult !== null
