@@ -2644,6 +2644,14 @@ function mfxTr(hans, hant, en) {
 				var pillRef = React.useRef(null);
 				var crumbRef = React.useRef(null);
 				var expandedRef = React.useRef(null);
+				// every catalog seat this session currently holds (legacy
+				// hosts): the sheet-open effect seeds it AND toggleBranch
+				// adds to it, because a branch tapped open after the sheet
+				// is up takes its seat outside the effect. The cleanup
+				// drains the whole set — a snapshot taken at open time
+				// alone would strand tap-expanded branches.
+				var seatsRef = React.useRef(null);
+				if (seatsRef.current === null) seatsRef.current = {};
 				if (expandedRef.current === null) expandedRef.current = {};
 				var pendingNavRef = React.useRef(null);
 				var bumpState = React.useState(0);
@@ -2768,16 +2776,18 @@ function mfxTr(hans, hant, en) {
 				// The breadcrumb opens on the CURRENT crumb — the end of the
 				// chain is what the reader is looking for; the root end is
 				// always reachable by scrolling back. Layout effect: the jump
-				// happens before the first paint instead of a frame later;
-				// deps are the lineage itself, so a chain that changes
-				// without changing length still re-aims.
+				// happens before the first paint instead of a frame later.
+				// Deps are primitives (session, resolved root, chain length):
+				// keying on the lineage ARRAY would re-pin on every session-
+				// list tick whose byId is re-objected, yanking the user back
+				// to the end after they scrolled to the root.
 				React.useLayoutEffect(function () {
 					if (!open) return undefined;
 					var el = crumbRef.current;
 					if (!el) return undefined;
 					try { el.scrollLeft = el.scrollWidth; } catch (e) {}
 					return undefined;
-				}, [open, lineage]);
+				}, [open, sessionId, rootId, lineage.length]);
 
 				// sheet open: fetch the root catalog if absent — through the
 				// forced path, so a childless root still resolves to its empty
@@ -2795,10 +2805,10 @@ function mfxTr(hans, hant, en) {
 					// already have re-populated the ref for the NEXT session,
 					// and closing from the live map would strand the old
 					// family's subscriptions on legacy hosts.
-					var seated = [rootId];
+					seatsRef.current[rootId] = 1;
 					var pid;
 					for (pid in expandedRef.current) {
-						if (seated.indexOf(pid) < 0) seated.push(pid);
+						seatsRef.current[pid] = 1;
 					}
 					try {
 						var catalog = catalogs[rootId];
@@ -2823,8 +2833,10 @@ function mfxTr(hans, hant, en) {
 					} catch (e) {}
 					return function () {
 						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
-						for (var i = 0; i < seated.length; i++) {
-							try { sessions.setSubagentCatalogOpen(seated[i], false); } catch (e) {}
+						var seated = seatsRef.current;
+						seatsRef.current = {};
+						for (var sid in seated) {
+							try { sessions.setSubagentCatalogOpen(sid, false); } catch (e) {}
 						}
 					};
 				}, [open, rootId]);
@@ -2875,6 +2887,7 @@ function mfxTr(hans, hant, en) {
 				function toggleBranch(pid) {
 					if (expandedRef.current[pid]) {
 						delete expandedRef.current[pid];
+						delete seatsRef.current[pid];
 						try {
 							if (typeof ctx.sessions.setSubagentCatalogOpen === "function") ctx.sessions.setSubagentCatalogOpen(pid, false);
 						} catch (e) {}
@@ -2885,6 +2898,7 @@ function mfxTr(hans, hant, en) {
 						var catalog = catalogs[pid];
 						if (catalog === undefined || catalog.state === "error") forceCatalog(pid);
 						else {
+							seatsRef.current[pid] = 1;
 							try {
 								if (typeof ctx.sessions.setSubagentCatalogOpen === "function") ctx.sessions.setSubagentCatalogOpen(pid, true);
 							} catch (e) {}

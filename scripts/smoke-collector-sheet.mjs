@@ -269,8 +269,14 @@ function runEffects() {
   const previous = runtime.lastEffects || []
   runtime.effects.forEach((effect, index) => {
     const prior = previous[index]
-    if (prior && prior.cleanup && !sameDeps(prior.deps, effect.deps)) prior.cleanup()
-    effect.cleanup = effect.fn()
+    const changed = !prior || !sameDeps(prior.deps, effect.deps)
+    if (changed && prior && prior.cleanup) prior.cleanup()
+    if (changed) {
+      // React re-runs an effect only when its deps actually changed
+      effect.cleanup = effect.fn()
+    } else {
+      effect.cleanup = prior ? prior.cleanup : undefined
+    }
   })
   runtime.lastEffects = runtime.effects
 }
@@ -558,7 +564,15 @@ async function main() {
   // ---- 5a: cold load — the list lands after the sheet is open --------------
   // A session-id-only seed key would burn the one-shot reveal on an empty
   // list and never retry; the key carries the resolved-chain marker instead.
-  renderComponent(CollectorPill, { sessionId: 's-b1', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) })
+  // The FIRST render (empty list) may draw only the loading placeholder —
+  // what it must NOT do is mark a current row or reveal a path it cannot
+  // know; the retry happens on the render where the list has landed.
+  const coldProps = { sessionId: 's-b1', useSessions: (selector) => selector({ byId: {}, projectionsBySession: {} }) }
+  const coldFirst = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldProps)))
+  A('a cold load marks no current row and reveals nothing',
+    all((row) => row.props['data-mfx-tree-current'] === '1', coldFirst).length === 0
+      && all((row) => row.props['data-mfx-tree-depth'] === 1, coldFirst).length === 0,
+    'rows=' + coldFirst.length)
   const coldRows = all((el) => el.props['data-mfx-tree-row'] !== undefined,
     flatten(renderComponent(CollectorPill, props)))
   A('the reveal retries when the session list lands cold', coldRows.length === 5, 'rows=' + coldRows.length)
@@ -605,6 +619,11 @@ async function main() {
   // The open effect snapshots the seats it takes; switching to a family with
   // a different root must close exactly those (the live map has already been
   // re-seeded for the next session by the time the cleanup runs).
+  seatCalls.length = 0
+  // a real open transition: switch away (drains + closes the sheet), then
+  // open the s-b1 family and measure only the fresh open
+  renderComponent(CollectorPill, deepProps)
+  runEffects()
   seatCalls.length = 0
   tree = renderComponent(CollectorPill, props)
   const seatpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
@@ -658,6 +677,35 @@ async function main() {
       && childrenOf(loadOwn[1]).length === 1
       && childrenOf(loadOwn[1])[0].props['data-mfx-tree-stub'] !== undefined,
     'cells=' + loadOwn.length + ' own-kids=' + (loadOwn[1] ? childrenOf(loadOwn[1]).length : 'none'))
+
+  // ---- 9: a branch tapped open after the sheet is up is drained too --------
+  // `p`'s own catalog is READY here, so the toggle takes the legacy seat
+  // directly (outside the open effect) — the drain must still close it.
+  const tapProjections = {
+    root: { state: 'idle', values: { subagentCatalog: [{ id: 'p', mode: 'probe', label: 'parent' }] } },
+    p: { state: 'idle', values: { subagentCatalog: [{ id: 'px', mode: 'probe', label: 'px' }] } },
+  }
+  const tapProps = { sessionId: 'root', useSessions: (selector) => selector({ byId: byId4, projectionsBySession: tapProjections }) }
+  seatCalls.length = 0
+  tree = renderComponent(CollectorPill, props)
+  const tappill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(tappill)[0].props.onClick()
+  renderComponent(CollectorPill, tapProps)
+  runEffects()
+  // the replayed switch effect closed the sheet (real behavior); open again
+  tree = renderComponent(CollectorPill, props)
+  const trepill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(trepill)[0].props.onClick()
+  renderComponent(CollectorPill, tapProps)
+  const tapRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, tapProps)))
+  childrenOf(tapRows[0])[2].props.onClick()
+  const tapped = seatCalls.some(([pid, value]) => pid === 'p' && value === true)
+  renderComponent(CollectorPill, deepProps)
+  runEffects()
+  A('a branch tapped open after the sheet is up is seated directly', tapped)
+  A('and the drain closes it on the switch',
+    seatCalls.some(([pid, value]) => pid === 'p' && value === false),
+    JSON.stringify(seatCalls))
 }
 main().then(() => {
   console.log(failures === 0 ? '\ncollector sheet: all assertions passed' : '\ncollector sheet: ' + failures + ' failure(s)')
