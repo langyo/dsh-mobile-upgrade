@@ -5604,6 +5604,64 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'gather honours selection')
 }
 
+// T135: a turn that dies to a NAMED failure inside the watch window is NOT
+// started work. The pre-step can fail (`error`: no model selection, an
+// immediate reject) or be aborted instantly — the boundary lands well within
+// the spin budget, and counting it as "已开始工作" is the same flattery the
+// log-first watcher exists to kill.
+{
+  const erroredEngine = (() => {
+    const agentsZ = new Map()
+    sessionQueryFace = {
+      listSessions: async () => [],
+      readSession: async (id) => ({ session: { id }, events: [] }),
+    }
+    sessionControllerFace = {
+      resolveAgent: async (id) => {
+        const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+        agent.session.log = agent.session.__events
+        agent.status = 'idle'
+        agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+        agent.followup = () => {
+          agent.status = 'running'
+          queueMicrotask(() => {
+            agent.session.append('turn/start', { turn: 4 })
+            agent.session.append('turn/end', { turn: 4, reason: { kind: 'error' } })
+            agent.status = 'idle'
+          })
+        }
+        agentsZ.set(id, agent)
+        return { agent }
+      },
+    }
+    const ctxZ = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => agentsZ.get(id), list: () => [...agentsZ.values()] }
+        if (n === 'sessionQuery') return sessionQueryFace
+        if (n === 'sessionController') return sessionControllerFace
+        return undefined
+      },
+      on: (k, fn) => { on(ctxZ, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxZ.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    return installConversationMode(ctxZ, ctxZ.logger(), () => CFG,
+      { appendPluginRecord: hostAppendPluginRecord })
+  })()
+  const errored = await erroredEngine.reviveByIds(['fail-1'])
+  A('T135 a turn that dies to a named failure is reported as not started',
+    errored.results.length === 1
+      && errored.results[0].ok === false
+      && errored.results[0].started === false
+      && errored.results[0].reason === 'error'
+      && errored.revived === 0,
+    JSON.stringify(errored))
+  erroredEngine.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
 // T133: a log the host cannot serve (timeout/lock/throw) must read as
 // UNKNOWN — "已完成" for a session of unknown state is the quiet kind of lie.
 {
@@ -5710,6 +5768,105 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+
+// T138: the watch-wake TAIL is load-bearing. When no turn boundary lands
+// within the spin window, an agent that IS running (the driver flipped it
+// without the boundary yet reaching the log) must be reported `running` —
+// reporting `queued` there undercounts a wake that actually took hold.
+{
+  const agents135 = new Map()
+  sessionQueryFace = {
+    listSessions: async () => [],
+    readSession: async (id) => ({ session: { id }, events: [] }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      // The real Session exposes its event array as `log`; the boundary has
+      // NOT landed in it yet — only the driver's phase flipped.
+      agent.session.log = agent.session.__events
+      agent.followup = () => { agent.status = 'running' }
+      agents135.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctx135 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents135.get(id), list: () => [...agents135.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctx135, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx135.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engine135 = installConversationMode(ctx135, ctx135.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const out135 = await engine135.reviveByIds(['held-135'])
+  A('T138 a wake whose driver took over before the boundary is reported started',
+    out135.results[0]?.started === true && out135.results[0]?.ok === true && out135.revived === 1,
+    JSON.stringify(out135))
+  engine135.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T139: the dialog's lifted count covers only unarchives the wake ACCEPTED —
+// a refused unarchive (ok:false) lands in the failed bucket, never in
+// "取消归档 N 个", or the page reports success the Host did not grant.
+{
+  const clientSrc136 = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('T139 the lifted count only tallies unarchives the wake accepted',
+    /if \(row\.archived === true && row\.ok === true\) lifted \+= 1;/.test(clientSrc136),
+    'lifted counts accepted-only')
+}
+
+// T140: the cold-row STATE budget is a real bound. The newest STATE_LIMIT
+// cold rows pay one log read each (concurrently); everything beyond is left
+// at 'done' without touching the disk. Dropping the bound turns one
+// confirmation click into a whole-corpus decompress — the exact hang this
+// list was rewritten to prevent.
+{
+  const reads137 = []
+  const logs137 = {}
+  const many137 = []
+  for (let i = 0; i < 25; i += 1) {
+    const id = 'cold-137-' + i
+    logs137[id] = turnLog('completed')
+    many137.push(persistedRecord(id, logs137[id], { createdAt: NOW - i * 1000 }))
+  }
+  sessionQueryFace = {
+    listSessions: async () => many137,
+    readSession: async (id) => { reads137.push(id); return { session: { id }, events: logs137[id] ?? [] } },
+  }
+  const agents137 = new Map()
+  const ctx137 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents137.get(id), list: () => [...agents137.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctx137, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx137.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engine137 = installConversationMode(ctx137, ctx137.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const rows137 = await engine137.sessionList()
+  A('T140 cold state reads are bounded at STATE_LIMIT (20) per listing',
+    rows137.ok === true && reads137.length === 20,
+    JSON.stringify({ reads: reads137.length, rows: (rows137.sessions || []).length }))
+  A('T140 rows beyond the state budget are listed without a log read',
+    (rows137.sessions || []).filter(r => r.id >= 'cold-137-20').every(r => r.state === 'done'),
+    JSON.stringify((rows137.sessions || []).filter(r => r.id >= 'cold-137-20').map(r => [r.id, r.state])))
+  engine137.dispose()
+  sessionQueryFace = undefined
+}
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
