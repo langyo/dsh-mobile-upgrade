@@ -3696,6 +3696,7 @@ function mfxTr(hans, hant, en) {
 					}
 					void request.then(function (res) { return res && res.ok ? res.json() : null; })
 						.then(function (body) {
+							runLatch = false;
 							setBusy(false);
 							setReviveResult(null);
 							if (!body || body.ok !== true) {
@@ -3722,6 +3723,7 @@ function mfxTr(hans, hant, en) {
 							setReviveSel(pre);
 							setReviveList(body.sessions);
 						}, function () {
+							runLatch = false;
 							setBusy(false);
 							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
 						});
@@ -3737,6 +3739,7 @@ function mfxTr(hans, hant, en) {
 					}
 					if (ids.length === 0) {
 						runLatch = false;
+						setBusy(false);
 						setNotice({ text: cmT("没有勾选任何会话。", "沒有勾選任何會話。", "Nothing is selected."), warn: true });
 						return;
 					}
@@ -3773,7 +3776,9 @@ function mfxTr(hans, hant, en) {
 							for (var i = 0; i < body.results.length; i += 1) {
 								var row = body.results[i] || {};
 								if (row.started === true) done += 1; else failed += 1;
-								if (row.archived === true) lifted += 1;
+								// "取消归档 N 个" counts unarchives the wake
+								// ACCEPTED — a refused one lands in 未生效.
+								if (row.archived === true && row.ok === true) lifted += 1;
 							}
 							setReviveResult({ done: done, failed: failed, lifted: lifted });
 							setNotice({ text: "", warn: false });
@@ -4014,11 +4019,16 @@ function mfxTr(hans, hant, en) {
 				function describeWake(body) {
 					var s = body && body.summary ? body.summary : null;
 					if (!s) return cmT("引擎没有给出结果。", "引擎沒有給出結果。", "The engine returned no summary.");
+					// `submitted` means the nudge was ACCEPTED — the archived
+					// holdback is named separately so "submitted" cannot quietly
+					// include turns the Host was about to refuse.
 					return cmT("检查 ", "檢查 ", "checked ") + (s.considered || 0)
 						+ cmT(" 个异常对话：续跑 ", " 個異常對話：續跑 ", " stuck: resumed ")
 						+ (s.submitted || 0)
 						+ cmT("，降级 ", "，降級 ", ", demoted ") + (s.demoted || 0)
-						+ cmT("，挂起 ", "，掛起 ", ", parked ") + (s.parked || 0) + "。";
+						+ cmT("，挂起 ", "，掛起 ", ", parked ") + (s.parked || 0)
+						+ (s.archivedHold ? cmT("，已归档跳过 " + s.archivedHold + " 个", "，已歸檔跳過 " + s.archivedHold + " 個", ", archived skip " + s.archivedHold) : "")
+						+ "。";
 				}
 
 				var laneRows = form.lane.map(function (entry, index) {
@@ -4277,6 +4287,7 @@ function mfxTr(hans, hant, en) {
 											error: cmT("异常中断", "異常中斷", "interrupted"),
 											done: cmT("已完成", "已完成", "completed"),
 											idle: cmT("空闲", "空閒", "idle"),
+											unknown: cmT("状态未知", "狀態未知", "unknown"),
 										}[session.state] || session.state || "");
 									return h("label", {
 										key: session.id,

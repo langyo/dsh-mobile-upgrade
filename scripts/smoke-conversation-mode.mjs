@@ -5010,6 +5010,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && followed.indexOf('arch-1') !== -1
       && liftedRun.archived === 1,
     JSON.stringify({ liftedRun, lifted, followed }))
+  // `cooling` counts every conversation this call did not attempt, whichever
+  // gate held it back — plain-1 sits in its retry cooldown after call (a), so
+  // the lift's only candidate was the archive row.
+  A('T113 cooling counts the not-attempted without going negative',
+    liftedRun.cooling === 1 && liftedRun.remaining === 0,
+    JSON.stringify({ cooling: liftedRun.cooling, remaining: liftedRun.remaining }))
   // (c) ...and an unarchive the Host refuses is a NAMED failure, never a
   // silent "woke it".
   registryFace.unarchiveSession = async () => { throw new Error('refused') }
@@ -5021,6 +5027,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && stuck.results[0].reason === 'unarchive-failed'
       && stuck.revived === 0,
     JSON.stringify(stuck))
+  // A fresh corpus under the lift: cooling must stay a plain count of the
+  // unattempted, never the negative number the earlier draft produced here.
+  A('T113 the lifted cooling count cannot go negative',
+    stuck.cooling === 0 && stuck.remaining === 0 && stuck.archived === 1,
+    JSON.stringify({ cooling: stuck.cooling, remaining: stuck.remaining, archived: stuck.archived }))
   engineQ.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
@@ -5081,6 +5092,48 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+// T118: the WAKE-ALL button honours the archive too. An archived, live-idle
+// agent whose last turn is stuck-shaped is exactly what an "archive to stop
+// it" leaves behind; nudging it writes a refused turn and `submitted` would
+// count it. Held back under its own named counter instead.
+{
+  const agentsX = new Map()
+  const registryX = { archivedSessionIds: ['stuck-arch'], unarchiveSession: async () => {} }
+  const stuckLog = turnLog('interrupted')
+  const mkAgent = (id) => {
+    const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+    agent.session.__events.push(...JSON.parse(JSON.stringify(stuckLog)))
+    agent.status = 'idle'
+    agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    agentsX.set(id, agent)
+    return agent
+  }
+  mkAgent('stuck-arch')
+  mkAgent('stuck-free')
+  const ctxX = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsX.get(id), list: () => [...agentsX.values()] }
+      if (n === 'workspaceRegistry') return registryX
+      return undefined
+    },
+    on: (k, fn) => { on(ctxX, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxX.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineX = installConversationMode(ctxX, ctxX.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const summary = await engineX.wakeAllAbnormal()
+  A('T118 wake-all holds an archived conversation back instead of nudging it',
+    (agentsX.get('stuck-arch')?.followed?.length ?? 0) === 0
+      && (agentsX.get('stuck-free')?.followed?.length ?? 0) >= 1
+      && summary.archivedHold === 1
+      && summary.submitted >= 1,
+    JSON.stringify({ summary, arch: agentsX.get('stuck-arch')?.followed?.length,
+      free: agentsX.get('stuck-free')?.followed?.length }))
+  engineX.dispose()
+}
+
 // T114/T115: WHAT "revived" MEANS. `nudged: true` was the lie: it only said
 // the message entered the inbox. A wake now waits one turn boundary and
 // reports whether the Host actually started the work.
@@ -5121,10 +5174,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       { appendPluginRecord: hostAppendPluginRecord })
   }
 
-  // The refused shape: the turn opens and closes `blocked` immediately.
+  // The refused shape, in the HOST'S OWN ORDER: the phase flips to running
+  // synchronously inside followup; the gate's boundary lands a microtask
+  // later and leaves the agent idle again. A phase-first watcher answers
+  // "started" here — that ordering bug is what this pin kills.
   const refusedEngine = buildEngine('ghost-1', (agent) => {
-    agent.session.append('turn/start', { turn: 9 })
-    agent.session.append('turn/end', { turn: 9, reason: { kind: 'blocked' } })
+    agent.status = 'running'
+    queueMicrotask(() => {
+      agent.session.append('turn/start', { turn: 9 })
+      agent.session.append('turn/end', { turn: 9, reason: { kind: 'blocked' } })
+      agent.status = 'idle'
+    })
   })
   const refused = await refusedEngine.reviveByIds(['ghost-1'])
   A('T114 a turn the Host refuses is reported as NOT revived',
@@ -5136,10 +5196,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     JSON.stringify(refused))
   refusedEngine.dispose()
 
-  // The working shape: the driver owns the session and the turn opens.
+  // The working shape, same ordering: phase first, an OPEN turn/start lands
+  // a microtask later and no turn/end follows — the driver owns the session.
   const startedEngine = buildEngine('live-1', (agent) => {
     agent.status = 'running'
-    agent.session.append('turn/start', { turn: 2 })
+    queueMicrotask(() => {
+      agent.session.append('turn/start', { turn: 2 })
+    })
   })
   const started = await startedEngine.reviveByIds(['live-1'])
   A('T115 a nudge that really starts a turn is reported as revived',
@@ -5275,6 +5338,376 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'unarchive flag + grey archived dot + relative time + started count')
   engineS.dispose()
   sessionQueryFace = undefined
+}
+
+
+// ---- T126..T132: mutation-review round-2 pins ------------------------------
+// Each block below kills a mutant that SURVIVED the whole suite at HEAD
+// 470d1dd (verified: the pin fails on the mutant, passes on clean HEAD).
+
+// T126: the batch answer must be honest twice over. `revived` counts
+// conversations the Host actually STARTED (`started === true`) — a queued
+// nudge is accepted but idle, and counting `ok` here is the same lie the
+// client used to tell. And the skipped work must be reported: the archived
+// holdback plus the batch remainder land in `cooling`, so a small batch is
+// not read as "nothing left to do".
+{
+  const lifted118 = []
+  const agents118 = new Map()
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('arch-118', turnLog('blocked'), { createdAt: NOW - 1000 }),
+      persistedRecord('plain-118', turnLog('done'), { createdAt: NOW - 2000 }),
+    ],
+    readSession: async (id) => ({ session: { id }, events: turnLog('done') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      const agent = privateAgent(sessionId, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agents118.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  const ctx118 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents118.get(id), list: () => [...agents118.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'workspaceRegistry') return { archivedSessionIds: ['arch-118'], unarchiveSession: async (id) => { lifted118.push(id) } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctx118, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx118.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engine118 = installConversationMode(ctx118, ctx118.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const round118 = await engine118.reviveAll()
+  A('T126 revived counts started work, not merely accepted nudges',
+    round118.revived === 0 && round118.results.length === 1 && round118.results[0].id === 'plain-118',
+    JSON.stringify(round118))
+  A('T126 the archived holdback and batch remainder are reported as cooling',
+    round118.archived === 1 && round118.cooling === 1,
+    JSON.stringify({ archived: round118.archived, cooling: round118.cooling }))
+  engine118.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T127: a conversation the driver ALREADY owns is revived truthfully —
+// started:true (it IS working) and counted. Reporting started:false would tell
+// the operator a working conversation needs another poke.
+{
+  const agents119 = new Map()
+  const running119 = privateAgent('live-119', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  running119.status = 'running'
+  running119.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  agents119.set('live-119', running119)
+  sessionQueryFace = {
+    listSessions: async () => [],
+    readSession: async (id) => ({ session: { id }, events: [] }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => ({ agent: agents119.get(id) }),
+  }
+  const ctx119 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents119.get(id), list: () => [...agents119.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctx119, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx119.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engine119 = installConversationMode(ctx119, ctx119.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const out119 = await engine119.reviveByIds(['live-119'])
+  A('T127 an already-running conversation is reported started and counted',
+    out119.results[0]?.started === true && out119.results[0]?.ok === true
+      && out119.results[0]?.reason === 'already-running' && out119.revived === 1,
+    JSON.stringify(out119))
+  engine119.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T128: the batch never picks a RUNNING conversation — nudging one only
+// stacks an inbox entry, and spending a batch slot on it starves the idle
+// ones the button exists to reach.
+{
+  const agents120 = new Map()
+  const busy120 = privateAgent('busy-120', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  busy120.status = 'running'
+  busy120.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  agents120.set('busy-120', busy120)
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('busy-120', turnLog('done'), { createdAt: NOW - 1000, live: true }),
+      persistedRecord('idle-120', turnLog('done'), { createdAt: NOW - 2000 }),
+    ],
+    readSession: async (id) => ({ session: { id }, events: turnLog('done') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => {
+      const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      agents120.set(id, agent)
+      return { agent }
+    },
+  }
+  const ctx120 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents120.get(id), list: () => [...agents120.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctx120, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx120.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engine120 = installConversationMode(ctx120, ctx120.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const round120 = await engine120.reviveAll()
+  A('T128 the batch skips running conversations entirely',
+    round120.results.length === 1 && round120.results[0].id === 'idle-120',
+    JSON.stringify(round120.results.map(r => r.id)))
+  engine120.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
+// T129: a manual batch RELEASES the waiter it revived. Leaving it parked makes
+// the wake loop fire a second turn right behind the nudge — the double-send
+// the release exists to prevent.
+{
+  const agents121 = new Map()
+  const held121 = privateAgent('held-121', { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  held121.status = 'idle'
+  held121.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  agents121.set('held-121', held121)
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('held-121', turnLog('done'), { createdAt: NOW - 1000 })],
+    readSession: async (id) => ({ session: { id }, events: turnLog('done') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async (id) => ({ agent: agents121.get(id) }),
+  }
+  const ctx121 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents121.get(id), list: () => [...agents121.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctx121, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx121.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const strategy121 = CFG.conversationModeStrategy
+  CFG.conversationModeStrategy = 'pause'
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const engine121 = installConversationMode(ctx121, ctx121.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  await engine121.handleFailure('held-121', { code: 'QUOTA', message: 'quota' })
+  A('T129 precondition: the conversation is parked before the batch',
+    engine121.inspect().waiting.some(w => w.sessionId === 'held-121'),
+    JSON.stringify(engine121.inspect().waiting.map(w => w.sessionId)))
+  await engine121.reviveAll()
+  A('T129 the manual batch releases the waiter it revived',
+    engine121.inspect().waiting.every(w => w.sessionId !== 'held-121'),
+    JSON.stringify(engine121.inspect().waiting.map(w => w.sessionId)))
+  engine121.dispose()
+  CFG.conversationModeStrategy = strategy121
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+  planWindows = {}
+}
+
+// T130: the confirmation list must CLASSIFY the last turn of cold rows — an
+// interrupted/failed/truncated conversation shows 'error' (the red dot), a
+// cleanly completed one 'done', and a host-BLOCKED one 'done' (the gate owns
+// it; reviving would only fight the gate again).
+{
+  const logs122 = {
+    'st-int-122': turnLog('interrupted'),
+    'st-done-122': turnLog('completed'),
+    'st-blocked-122': turnLog('blocked'),
+  }
+  sessionQueryFace = {
+    listSessions: async () => Object.keys(logs122).map((id, i) => persistedRecord(id, logs122[id], { createdAt: NOW - i * 1000 })),
+    readSession: async (id) => ({ session: { id }, events: logs122[id] ?? [] }),
+  }
+  const agents122 = new Map()
+  const ctx122 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agents122.get(id), list: () => [...agents122.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctx122, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx122.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engine122 = installConversationMode(ctx122, ctx122.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const rows122 = await engine122.sessionList()
+  const byId122 = new Map((rows122.sessions || []).map(r => [r.id, r]))
+  A('T130 a cold interrupted conversation is listed as error',
+    byId122.get('st-int-122')?.state === 'error',
+    JSON.stringify(byId122.get('st-int-122')))
+  A('T130 cold completed and host-blocked conversations are listed as done',
+    byId122.get('st-done-122')?.state === 'done' && byId122.get('st-blocked-122')?.state === 'done',
+    JSON.stringify([...byId122.values()].map(r => [r.id, r.state])))
+  engine122.dispose()
+  sessionQueryFace = undefined
+}
+
+// T131: the two revive ROUTES are load-bearing wiring the harness cannot
+// execute (it has no HTTP face), so their shape is pinned at source: the
+// wake-all route must exist AND read `{ unarchive }` from the body, and the
+// explicit-ids route must pass the flag through (a legacy ARRAY body means
+// no unarchive — the array shape predates the flag).
+{
+  const hostSrc123 = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T131 the revive-all route exists and reads the unarchive body flag',
+    /route === '\/conversation-mode\/revive-all'/.test(hostSrc123)
+      && /await engine\.reviveAll\(\{ unarchive: request\?\.unarchive === true \}\)/.test(hostSrc123),
+    'revive-all route + flag passthrough')
+  A('T131 the revive route passes the unarchive flag through to the engine',
+    /await engine\.reviveByIds\(ids, \{ unarchive: Array\.isArray\(request\) \? false : request\?\.unarchive === true \}\)/.test(hostSrc123),
+    'revive flag passthrough')
+}
+
+// T132: the dialog wiring the regexes in T110/T117 do NOT cover: the
+// preselection must skip RUNNING rows (this button means "wake what is
+// stopped"), and the submit must gather exactly the CHECKED rows — not the
+// list, not the unchecked complement.
+{
+  const clientSrc124 = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  A('T132 the confirmation preselects every row except running ones',
+    /if \(body\.sessions\[i\]\.state === "running"\) continue;/.test(clientSrc124),
+    'preselect skips running')
+  A('T132 the submit gathers exactly the checked rows',
+    /if \(reviveSel\[reviveList\[i\]\.id\] === true\) ids\.push\(reviveList\[i\]\.id\);/.test(clientSrc124),
+    'gather honours selection')
+}
+
+// T133: a log the host cannot serve (timeout/lock/throw) must read as
+// UNKNOWN — "已完成" for a session of unknown state is the quiet kind of lie.
+{
+  const agentsU3 = new Map()
+  sessionQueryFace = {
+    listSessions: async () => [
+      persistedRecord('cold-1', turnLog('done'), { createdAt: NOW - 1000 }),
+      persistedRecord('cold-2', turnLog('done'), { createdAt: NOW - 2000 }),
+    ],
+    readSession: async (id) => {
+      if (id === 'cold-1') throw new Error('log is locked by another process')
+      return { session: { id }, events: turnLog('done') }
+    },
+    readTitleSnapshots: async (ids) => ids.map(id => ({ sessionId: id, status: 'fulfilled', value: { session: { id }, title: { title: 'T-' + id } } })),
+  }
+  const ctxU3 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsU3.get(id), list: () => [...agentsU3.values()] }
+      if (n === 'sessionQuery') return sessionQueryFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU3, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU3.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineU3 = installConversationMode(ctxU3, ctxU3.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  const rowsU3 = await engineU3.sessionList()
+  const unknownRow = (rowsU3.sessions || []).find(r => r.id === 'cold-1')
+  const doneRow = (rowsU3.sessions || []).find(r => r.id === 'cold-2')
+  A('T133 an unreadable log is listed as unknown, not completed',
+    unknownRow !== undefined && unknownRow.state === 'unknown'
+      && doneRow !== undefined && doneRow.state === 'done',
+    JSON.stringify(rowsU3))
+  engineU3.dispose()
+  sessionQueryFace = undefined
+}
+
+// T134: a wake the Host REFUSES must not release a parked waiter — the old
+// unconditional `waiting.delete(id)` left it unparked, demoted and managed by
+// nobody.
+{
+  const agentsY = new Map()
+  const stuckY = turnLog('done')
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeWakeBatch = 5
+  const yAgent = privateAgent('parked-refused', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  yAgent.selection = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }
+  // The real Session exposes its event array as `log`; the watcher reads it.
+  yAgent.session.log = yAgent.session.__events
+  yAgent.session.__events.push(...JSON.parse(JSON.stringify(stuckY)))
+  yAgent.status = 'idle'
+  yAgent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  // Host ordering: phase flips synchronously, the refused boundary lands a
+  // microtask later and the agent is idle again.
+  yAgent.followup = () => {
+    yAgent.status = 'running'
+    queueMicrotask(() => {
+      yAgent.session.append('turn/start', { turn: 3 })
+      yAgent.session.append('turn/end', { turn: 3, reason: { kind: 'blocked' } })
+      yAgent.status = 'idle'
+    })
+  }
+  agentsY.set('parked-refused', yAgent)
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  sessionQueryFace = {
+    listSessions: async () => [persistedRecord('parked-refused', turnLog('interrupted'), { createdAt: NOW - 1000 })],
+    readSession: async (id) => ({ session: { id }, events: turnLog('interrupted') }),
+  }
+  sessionControllerFace = {
+    resolveAgent: async () => ({ agent: yAgent }),
+  }
+  planWindows = { zai: { windows: { fiveHour: { percent: 5, resetsAt: new Date(NOW + 1800_000).toISOString() } } } }
+  const ctxY = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => agentsY.get(id), list: () => [...agentsY.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      return undefined
+    },
+    on: (k, fn) => { on(ctxY, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxY.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineY = installConversationMode(ctxY, ctxY.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Park it in the T112 shape: demote onto the tail, then park.
+  await engineY.handleFailure('parked-refused', { code: 'QUOTA', message: 'quota' })
+  await engineY.handleFailure('parked-refused', { code: 'QUOTA', message: 'quota' })
+  const parkedY = engineY.inspect().waiting.some(w => w.sessionId === 'parked-refused')
+  const roundY = await engineY.reviveAll()
+  A('T134 a refused wake does not release the parked waiter',
+    parkedY === true
+      && roundY.results.length === 1
+      && roundY.results[0].ok === false && roundY.results[0].started === false
+      && engineY.inspect().waiting.some(w => w.sessionId === 'parked-refused'),
+    JSON.stringify({ parkedY, round: roundY, waiting: engineY.inspect().waiting.map(w => w.sessionId) }))
+  engineY.dispose()
+  planWindows = {}
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
 }
 
 
