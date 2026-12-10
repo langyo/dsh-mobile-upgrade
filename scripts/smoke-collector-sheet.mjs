@@ -771,9 +771,12 @@ async function main() {
   A('the solo total carries no style of its own', soloTotal !== null && soloTotal.props.style === undefined)
 
   // collapsing a tap-opened ready branch closes its seat immediately
-  // (fresh call log: the drain's earlier p:false must not pre-satisfy this)
+  // (fresh call log: the drain's earlier p:false must not pre-satisfy this;
+  // normalise the branch to open first so this tap is always a collapse)
+  const pChevron = childrenOf(tapRows[0])[2]
+  if (pChevron.props['aria-expanded'] !== true) pChevron.props.onClick()
   seatCalls.length = 0
-  childrenOf(tapRows[0])[2].props.onClick()
+  pChevron.props.onClick()
   A('collapsing the branch closes its seat right away',
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),
     JSON.stringify(seatCalls))
