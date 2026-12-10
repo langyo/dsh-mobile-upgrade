@@ -2716,14 +2716,21 @@ function mfxTr(hans, hant, en) {
 					branchBySessionRef.current[sessionId] = { set: {}, resolved: false };
 				}
 				var branchEntry = branchBySessionRef.current[sessionId];
-				// Known narrow edge, accepted: a chain that resolves shallow
-				// first (this session known, its parent's row still missing)
-				// keeps the shallow set — the ancestors' reveal is skipped
-				// for that session. During such a partial state the root
-				// simply renders its loading placeholder (the orphan has no
-				// row of its own); the reveal applies once the full chain
-				// lands and the entry latches resolved.
-				if (lineage.length > 1 && !branchEntry.resolved) {
+				// Known narrow edge, accepted: while the chain is partial —
+				// the session's own row present but its parent's (or higher)
+				// still missing — the drawn tree simply roots at the highest
+				// known ancestor (or renders the loading placeholder for a
+				// bare orphan), and the ancestors' reveal waits. The latch
+				// therefore requires a chain that is both multi-row AND
+				// genuinely rooted: lineage[0] must be the main session (or
+				// an orphan row, whose parent the list does not know) — a
+				// subagent-rooted chain like [mid, leaf] with the top still
+				// unknown stays unresolved, so the reveal still applies when
+				// the true root lands.
+				var chainRootRow = lineage.length > 0 ? byId[lineage[0].id] : undefined;
+				var chainComplete = lineage.length > 1
+					&& (!chainRootRow || chainRootRow.origin !== "subagent" || !chainRootRow.parentId);
+				if (chainComplete && !branchEntry.resolved) {
 					var seeded = branchEntry.set;
 					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {
 						seeded[lineage[reveal].id] = 1;
