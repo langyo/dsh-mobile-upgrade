@@ -1,10 +1,10 @@
 # Multilingual consistency record (dsh docs/i18n contract, extended to nine files): the git blob hash of each side as of the last confirmed-consistent state. All languages carry equal authority; after editing any side, bring the others along and re-record with `git hash-object`.
-README.md: ce58afc77350eb7a75e681f479304449a2351efc
-docs/zh-Hans/README.md: 5c98f09af28e800996014b83986e879742fc8e7c
-docs/zh-Hant/README.md: b4e8f2baff7bbcbde705f84d2eccfde4705033fe
-docs/ja/README.md: cb2e4f00100e6a58ac121f6e267ed7dbbed4e9ac
-docs/ko/README.md: 21b2b1e840d70f61e122c8fe9480237a23ef0ac3
-docs/es/README.md: fdae21aa6eae22aa9167c67f432f1557472b8c99
-docs/fr/README.md: 747b29af786bbfa74adb99226ff1785f8f279ac8
-docs/de/README.md: df23e49afa34e45820213c7d8448e295b8e58d05
-docs/ru/README.md: a9ba922db6a5acadfefa2db307cc032eecca2277
+README.md: 5921bc3abf7500bfd64bc79cf7e4c43a03c8e77f
+docs/zh-Hans/README.md: 88146a9fe3631e83186198414aea95e644fc5a87
+docs/zh-Hant/README.md: ccb99a5657b133cacc88903ef1953644b9239e3d
+docs/ja/README.md: d21e156284110a3fa8db088f3cc3312c6519da1d
+docs/ko/README.md: 69833d246da71380c635d155c5bfdc49b291d326
+docs/es/README.md: 549b34705dc8da2e60754777f048d478b017a81b
+docs/fr/README.md: 7142c7dbaa8291545d7bff1668878949d6f054b5
+docs/de/README.md: 54d3d29379582062733c1ceb48b7f1839e15a2a0
+docs/ru/README.md: f4a23d713e2fd039b38233ab55a6d8f022e47759

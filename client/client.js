@@ -2203,11 +2203,13 @@ function mfxTr(hans, hant, en) {
 		// screens this feature folds the whole row into ONE pill:
 		//   [≡ current title …] (dot) 64 agents · 3 jobs
 		// Tapping it opens a full-width sheet (portal, 10px margins) with
-		//   * the lineage — every ancestor up to the root, each row tappable,
-		//     each with its descendant count;
+		//   * the lineage — one breadcrumb row, root › … › current: every
+		//     ancestor a tappable crumb with its descendant count, the
+		//     current session the non-focusable current crumb;
 		//   * the subagent tree rooted at the family root — rows render from
 		//     the LIVE session list (titles and running dots arrive with the
-		//     baseline, no request), branches expand on demand and only then
+		//     baseline, no request), the path to the current session opens
+		//     by itself, further branches expand on demand and only then
 		//     fetch that branch's catalog (through the guarded refresh);
 		//   * this session's background jobs, mirroring the host's list.
 		// Popups opened from here span the phone width — the same treatment
@@ -2395,20 +2397,32 @@ function mfxTr(hans, hant, en) {
 			// segment labels drop and the chip degrades to bare counts
 			// (dots + numbers) instead of clipping — the standard responsive
 			// collapse, never a clipped badge.
-			function mfxCountsChip(rootStats, liveJobs, jobsTotal) {
+			// Each segment reads ACTIVE/TOTAL ("2/6 agents"): the total alone
+			// could not say whether anything is actually working, which is
+			// the one question a glance at the header has to answer. The
+			// active number is green while it is non-zero (grey at zero —
+			// an idle family must not shout), the total stays plain, and the
+			// blinking dot keeps meaning "this segment has life in it".
+			function mfxChipSegs(rootStats, liveJobs, jobsTotal) {
 				var segs = [];
 				if (rootStats.count > 0) {
 					segs.push({
-						n: rootStats.count, live: rootStats.running > 0,
+						active: rootStats.running, total: rootStats.count,
+						live: rootStats.running > 0,
 						label: mfxT("代理", "代理", " agents")
 					});
 				}
 				if (jobsTotal > 0) {
 					segs.push({
-						n: liveJobs > 0 ? liveJobs : jobsTotal, live: liveJobs > 0,
+						active: liveJobs, total: jobsTotal, live: liveJobs > 0,
 						label: mfxT("任务", "任務", " jobs")
 					});
 				}
+				return segs;
+			}
+
+			function mfxCountsChip(rootStats, liveJobs, jobsTotal) {
+				var segs = mfxChipSegs(rootStats, liveJobs, jobsTotal);
 				if (segs.length === 0) return null;
 				var kids = [];
 				for (var i = 0; i < segs.length; i++) {
@@ -2417,6 +2431,7 @@ function mfxTr(hans, hant, en) {
 					}, "·"));
 					kids.push(React.createElement("span", {
 						key: "seg" + i,
+						"data-mfx-count-seg": segs[i].active + "/" + segs[i].total,
 						style: { display: "inline-flex", alignItems: "center", gap: "3px", minWidth: "0" }
 					},
 						segs[i].live ? React.createElement("span", {
@@ -2426,11 +2441,33 @@ function mfxTr(hans, hant, en) {
 								background: MFX_RUNNING, boxShadow: "0 0 0 2px " + MFX_RUNNING + "40"
 							}
 						}) : null,
-						React.createElement("span", { style: { flex: "none" } }, String(segs[i].n)),
+						React.createElement("span", { style: { flex: "none" } },
+							React.createElement("span", {
+								"data-mfx-count-active": segs[i].active,
+								style: {
+									color: segs[i].active > 0 ? MFX_RUNNING : "inherit",
+									opacity: segs[i].active > 0 ? "1" : ".6"
+								}
+							}, String(segs[i].active)),
+							React.createElement("span", {
+								"aria-hidden": "true",
+								style: { opacity: ".45", padding: "0 1px" }
+							}, "/"),
+							React.createElement("span", {
+								"data-mfx-count-total": segs[i].total
+							}, String(segs[i].total))),
 						React.createElement("span", { className: "mfx-count-label", style: { flex: "none" } }, segs[i].label)));
+				}
+				// the visible "/" is aria-hidden, so give assistive tech the
+				// pair as a name: "2 of 6 agents, 1 of 4 jobs"
+				var chipNames = [];
+				for (var ci = 0; ci < segs.length; ci++) {
+					chipNames.push(segs[ci].active + mfxT(" / ", " / ", " / ") + segs[ci].total + segs[ci].label);
 				}
 				return React.createElement("span", {
 					"data-mfx-counts": "1",
+					title: mfxT("活跃/总数", "活躍/總數", "active / total"),
+					"aria-label": chipNames.join(", "),
 					style: {
 						flex: "none", display: "inline-flex", alignItems: "center",
 						gap: "4px", padding: "2px 6px", borderRadius: "8px", overflow: "hidden",
@@ -2502,6 +2539,94 @@ function mfxTr(hans, hant, en) {
 				background: "transparent", color: "inherit", cursor: "pointer"
 			};
 
+			// The subagent section is a TREE, so it is drawn as one: every
+			// row carries its ancestors' guide lines plus its own connector,
+			// and the connector is an elbow that lands on the row's status
+			// dot. A row with a following sibling draws its vertical all the
+			// way down, so two neighbouring rows form one continuous trunk;
+			// the last sibling draws the half-height elbow that closes it.
+			// Depth is therefore readable without counting indentation, and
+			// a branch that expands keeps the family shape visible.
+			var MFX_TREE_CELL = 14;
+			// Deliberately NOT --dsw-alias-border-l2: on a real host that
+			// token is a ~10% hairline (measured ~1.25:1 against light
+			// surfaces), several times fainter than what this trunk needs
+			// to read as drawn geometry. A fixed mid-grey at 35% lands
+			// ~1.45:1 light / ~1.6:1 dark — visible in both, and
+			// deliberately decoration rather than information.
+			var MFX_TREE_LINE = "rgba(128,128,140,.35)";
+
+			// `first` / `last` shape the elbow's vertical: a FULL row-height
+			// vertical is only honest when a sibling above AND a sibling
+			// below keep the trunk running through this row. The first child
+			// has nothing above it at its own column — its vertical starts
+			// at the centre (where its stub meets the parent's guide), and
+			// a first-and-only child draws the stub alone.
+			function mfxTreeRail(level, trail, last, first) {
+				var cells = [];
+				var c;
+				for (c = 0; c < level; c++) {
+					cells.push(React.createElement("span", {
+						key: "a" + c,
+						"data-mfx-tree-guide": c,
+						"aria-hidden": "true",
+						style: {
+							flex: "none", width: MFX_TREE_CELL + "px",
+							alignSelf: "stretch", position: "relative"
+						}
+					}, trail[c] ? React.createElement("span", {
+						style: {
+							position: "absolute", left: "6px", top: "0", bottom: "0",
+							width: "1px", background: MFX_TREE_LINE
+						}
+					}) : null));
+				}
+				// elbow vertical: middle rows span the full height, a last
+				// sibling stops at the centre (the trunk closes there), a
+				// first-but-not-last child runs from the centre down, and a
+				// first-and-only child draws no vertical at all.
+				var seg = first
+					? (last ? null : { top: "50%", height: "50%", kind: "tail" })
+					: (last ? { top: "0", height: "50%", kind: "half" } : { top: "0", height: "100%", kind: "line" });
+				var elbowKids = [];
+				if (seg !== null) {
+					elbowKids.push(React.createElement("span", {
+						"data-mfx-tree-seg": seg.kind,
+						style: {
+							position: "absolute", left: "6px", top: seg.top,
+							height: seg.height, width: "1px",
+							background: MFX_TREE_LINE
+						}
+					}));
+				}
+				// the stub stops at the dot: rail width (level + 1) cells,
+				// minus the 6px inset, plus the button's 10px padding —
+				// both numbers are owned elsewhere (the cell inset below
+				// and mfxRowButtonStyle's padding); change them together
+				elbowKids.push(React.createElement("span", {
+					"data-mfx-tree-stub": "",
+					style: {
+						position: "absolute", left: "6px", top: "50%",
+						width: (MFX_TREE_CELL - 6 + 10) + "px", height: "1px",
+						background: MFX_TREE_LINE
+					}
+				}));
+				cells.push(React.createElement("span", {
+					key: "own",
+					"data-mfx-tree-elbow": "",
+					"aria-hidden": "true",
+					style: {
+						flex: "none", width: MFX_TREE_CELL + "px",
+						alignSelf: "stretch", position: "relative"
+					}
+				}, elbowKids));
+				return React.createElement("span", {
+					"data-mfx-tree-rail": level,
+					"aria-hidden": "true",
+					style: { flex: "none", display: "flex", alignSelf: "stretch" }
+				}, cells);
+			}
+
 			function CollectorPill(props) {
 				var sessionId = props.sessionId;
 				var useSessions = props.useSessions;
@@ -2531,8 +2656,16 @@ function mfxTr(hans, hant, en) {
 				var nowState = React.useState(0);
 				var now = nowState[0], setNow = nowState[1];
 				var pillRef = React.useRef(null);
+				var crumbRef = React.useRef(null);
 				var expandedRef = React.useRef(null);
-				if (expandedRef.current === null) expandedRef.current = {};
+				// every catalog seat this session currently holds (legacy
+				// hosts): the sheet-open effect seeds it AND toggleBranch
+				// adds to it, because a branch tapped open after the sheet
+				// is up takes its seat outside the effect. The cleanup
+				// drains the whole set — a snapshot taken at open time
+				// alone would strand tap-expanded branches.
+				var seatsRef = React.useRef(null);
+				if (seatsRef.current === null) seatsRef.current = {};
 				var pendingNavRef = React.useRef(null);
 				var bumpState = React.useState(0);
 				var bump = function () { bumpState[1](bumpState[0] + 1); };
@@ -2550,7 +2683,6 @@ function mfxTr(hans, hant, en) {
 						chain.unshift({
 							id: cursor,
 							title: row.displayTitle || cursor,
-							subagent: row.origin === "subagent",
 							running: !!row.running
 						});
 						if (row.origin !== "subagent" || !row.parentId) break;
@@ -2560,6 +2692,52 @@ function mfxTr(hans, hant, en) {
 				}, [byId, sessionId]);
 				var rootId = lineage.length > 0 ? lineage[0].id : sessionId;
 				var currentTitle = (byId[sessionId] && byId[sessionId].displayTitle) || sessionId;
+
+				// A tree that lists the family but not your place in it only
+				// answers half the question. The first render whose chain
+				// carries ancestors (length > 1: the session itself plus a
+				// parent) seeds the branch set with every ANCESTOR branch
+				// between the family root and this session (its parent's
+				// branch included, its own children not), so the row you
+				// are standing on is on screen without hunting for it. The
+				// branch sets live in a per-session map: leaving a session
+				// and coming back restores exactly the set you left, a
+				// manual collapse sticks for the life of the mount, and a
+				// transient list gap (empty lineage — the state list-sync
+				// recovery routinely produces) or a partial chain (the
+				// session known, its parent not yet) keeps the entry
+				// unresolved, so the reveal still applies when the chain
+				// lands. Every session gets its own entry on first sight,
+				// so a branch tap during a gap mutates an entry that
+				// persists instead of a throwaway shared object.
+				var branchBySessionRef = React.useRef(null);
+				if (branchBySessionRef.current === null) branchBySessionRef.current = {};
+				if (branchBySessionRef.current[sessionId] === undefined) {
+					branchBySessionRef.current[sessionId] = { set: {}, resolved: false };
+				}
+				var branchEntry = branchBySessionRef.current[sessionId];
+				// Known narrow edge, accepted: while the chain is partial —
+				// the session's own row present but its parent's (or higher)
+				// still missing — the drawn tree simply roots at the highest
+				// known ancestor (or renders the loading placeholder for a
+				// bare orphan), and the ancestors' reveal waits. The latch
+				// therefore requires a chain that is both multi-row AND
+				// genuinely rooted: lineage[0] must be the main session (or
+				// an orphan row, whose parent the list does not know) — a
+				// subagent-rooted chain like [mid, leaf] with the top still
+				// unknown stays unresolved, so the reveal still applies when
+				// the true root lands.
+				var chainRootRow = lineage.length > 0 ? byId[lineage[0].id] : undefined;
+				var chainComplete = lineage.length > 1
+					&& (!chainRootRow || chainRootRow.origin !== "subagent" || !chainRootRow.parentId);
+				if (chainComplete && !branchEntry.resolved) {
+					var seeded = branchEntry.set;
+					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {
+						seeded[lineage[reveal].id] = 1;
+					}
+					branchEntry.resolved = true;
+				}
+				expandedRef.current = branchEntry.set;
 
 				// live children index + per-node subtree stats, all from the
 				// session list: titles, running dots and counts need no request
@@ -2603,10 +2781,10 @@ function mfxTr(hans, hant, en) {
 					if (jobs[ji].status === "running" || jobs[ji].status === "stopping") liveJobs++;
 				}
 
-				// a session switch closes the sheet and folds every branch
+				// a session switch closes the sheet; the branch sets live in
+				// the per-session map and need no reset here
 				React.useEffect(function () {
 					setOpen(false);
-					expandedRef.current = {};
 				}, [sessionId]);
 
 				// the clock ticks only while the sheet shows something alive
@@ -2628,6 +2806,22 @@ function mfxTr(hans, hant, en) {
 					return function () { document.removeEventListener("keydown", onKey); };
 				}, [open]);
 
+				// The breadcrumb opens on the CURRENT crumb — the end of the
+				// chain is what the reader is looking for; the root end is
+				// always reachable by scrolling back. Layout effect: the jump
+				// happens before the first paint instead of a frame later.
+				// Deps are primitives (session, resolved root, chain length):
+				// keying on the lineage ARRAY would re-pin on every session-
+				// list tick whose byId is re-objected, yanking the user back
+				// to the end after they scrolled to the root.
+				React.useLayoutEffect(function () {
+					if (!open) return undefined;
+					var el = crumbRef.current;
+					if (!el) return undefined;
+					try { el.scrollLeft = el.scrollWidth; } catch (e) {}
+					return undefined;
+				}, [open, sessionId, rootId, lineage.length]);
+
 				// sheet open: fetch the root catalog if absent — through the
 				// forced path, so a childless root still resolves to its empty
 				// ready catalog instead of a perpetual loading row. Live
@@ -2639,6 +2833,16 @@ function mfxTr(hans, hant, en) {
 					if (!open) return undefined;
 					var sessions = ctx.sessions;
 					if (!sessions) return undefined;
+					// The effect records the seats this open takes in
+					// seatsRef; toggleBranch (and forceCatalog) add the ones
+					// taken later, outside any effect. The cleanup drains
+					// the WHOLE set — on legacy hosts that set is the only
+					// bookkeeping of what must be closed.
+					seatsRef.current[rootId] = 1;
+					var pid;
+					for (pid in expandedRef.current) {
+						seatsRef.current[pid] = 1;
+					}
 					try {
 						var catalog = catalogs[rootId];
 						if (catalog === undefined || catalog.state === "error" || catalog.state === "loading") {
@@ -2651,18 +2855,24 @@ function mfxTr(hans, hant, en) {
 						// frames — no per-observer registration to open/close)
 						if (typeof sessions.setSubagentCatalogOpen === "function") sessions.setSubagentCatalogOpen(rootId, true);
 						// branches kept expanded from a previous open resume
-						// their live-membership subscription
-						for (var pid in expandedRef.current) {
+						// their live-membership subscription. The auto-reveal
+						// pre-populates this set, so the FIRST open takes one
+						// seat per ancestor — only on legacy hosts though:
+						// host 0.2 has no setSubagentCatalogOpen at all and
+						// pushes membership via projection frames.
+						for (pid in expandedRef.current) {
 							if (typeof sessions.setSubagentCatalogOpen === "function") sessions.setSubagentCatalogOpen(pid, true);
 						}
 					} catch (e) {}
 					return function () {
+						// clear the bookkeeping even when this host has no
+						// seat API — stale ids must not accumulate forever
+						var seated = seatsRef.current;
+						seatsRef.current = {};
 						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
-						var pid;
-						for (pid in expandedRef.current) {
-							try { sessions.setSubagentCatalogOpen(pid, false); } catch (e) {}
+						for (var sid in seated) {
+							try { sessions.setSubagentCatalogOpen(sid, false); } catch (e) {}
 						}
-						try { sessions.setSubagentCatalogOpen(rootId, false); } catch (e) {}
 					};
 				}, [open, rootId]);
 
@@ -2702,7 +2912,13 @@ function mfxTr(hans, hant, en) {
 					var sessions = ctx.sessions;
 					if (sessions === undefined || pid === undefined) return;
 					try {
-						if (typeof sessions.setSubagentCatalogOpen === "function") sessions.setSubagentCatalogOpen(pid, true);
+						if (typeof sessions.setSubagentCatalogOpen === "function") {
+							sessions.setSubagentCatalogOpen(pid, true);
+							// this seat is taken outside the open effect — it
+							// must land in the same drain set or it leaks for
+							// the life of the session
+							seatsRef.current[pid] = 1;
+						}
 						var force = mfxForceCatalogRefresh;
 						if (force !== null) void force(pid);
 						else if (typeof sessions.refreshProjections === "function") void sessions.refreshProjections(pid);
@@ -2712,6 +2928,7 @@ function mfxTr(hans, hant, en) {
 				function toggleBranch(pid) {
 					if (expandedRef.current[pid]) {
 						delete expandedRef.current[pid];
+						delete seatsRef.current[pid];
 						try {
 							if (typeof ctx.sessions.setSubagentCatalogOpen === "function") ctx.sessions.setSubagentCatalogOpen(pid, false);
 						} catch (e) {}
@@ -2722,6 +2939,7 @@ function mfxTr(hans, hant, en) {
 						var catalog = catalogs[pid];
 						if (catalog === undefined || catalog.state === "error") forceCatalog(pid);
 						else {
+							seatsRef.current[pid] = 1;
 							try {
 								if (typeof ctx.sessions.setSubagentCatalogOpen === "function") ctx.sessions.setSubagentCatalogOpen(pid, true);
 							} catch (e) {}
@@ -2798,7 +3016,15 @@ function mfxTr(hans, hant, en) {
 					}, text);
 				}
 
-				function branchRows(pid, level, out) {
+				// `trail` is the guide state inherited from the ancestors:
+				// trail[c] is true when the ancestor at column c has a
+				// following sibling, i.e. when its vertical runs on through
+				// this row. Only a row that DESCENDS appends its own
+				// "has a follower" bit (`!last` below) — a leaf row's bit
+				// would claim a trunk that nothing continues, which is why
+				// the recursion site, not the row, owns the append.
+				function branchRows(pid, level, out, trail) {
+					trail = trail || [];
 					var cat = catalogs[pid];
 					var kids = tree.kids[pid] || [];
 					var seen = {};
@@ -2827,23 +3053,40 @@ function mfxTr(hans, hant, en) {
 					}
 					var loading = cat === undefined || cat.state === "loading";
 					if (models.length === 0 && loading) {
+						// the placeholder is drawn as a row with the same rail
+						// indent; as a first-and-only row it draws the stub
+						// alone — deliberately no vertical, matching real rows
 						out.push(React.createElement("div", {
 							key: "ld" + pid,
-							style: { padding: "8px 12px 8px " + (10 + level * 14) + "px", opacity: ".6", fontSize: "12px" }
-						}, mfxT("正在加载代理目录…", "正在載入代理目錄…", "Loading the agent catalog…")));
+							"data-mfx-tree-row": "",
+							"data-mfx-tree-depth": level,
+							style: { display: "flex", alignItems: "center" }
+						},
+							// a placeholder is a first-and-only row: nothing
+							// above it at its own column, so stub alone
+							mfxTreeRail(level, trail, true, true),
+							React.createElement("div", {
+								style: { padding: "8px 12px 8px 10px", opacity: ".6", fontSize: "12px", flex: "1 1 auto" }
+							}, mfxT("正在加载代理目录…", "正在載入代理目錄…", "Loading the agent catalog…"))));
 						return;
 					}
 					if (models.length === 0 && cat !== undefined && cat.state === "error") {
 						out.push(React.createElement("div", {
 							key: "er" + pid,
-							style: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 12px" }
+							"data-mfx-tree-row": "",
+							"data-mfx-tree-depth": level,
+							style: { display: "flex", alignItems: "center" }
 						},
-							React.createElement("span", { style: { fontSize: "12px", color: MFX_ERROR, flex: "1 1 auto" } },
-								mfxT("目录加载失败", "目錄載入失敗", "The catalog failed to load")),
-							React.createElement("button", {
-								type: "button", onClick: function () { forceCatalog(pid); bump(); },
-								style: { flex: "none", padding: "4px 10px", borderRadius: "8px", border: "1px solid rgba(128,128,140,.4)", background: "transparent", color: "inherit", fontSize: "12px", cursor: "pointer" }
-							}, mfxT("重试", "重試", "Retry"))));
+							mfxTreeRail(level, trail, true, true),
+							React.createElement("div", {
+								style: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 12px 6px 10px", flex: "1 1 auto" }
+							},
+								React.createElement("span", { style: { fontSize: "12px", color: MFX_ERROR, flex: "1 1 auto" } },
+									mfxT("目录加载失败", "目錄載入失敗", "The catalog failed to load")),
+								React.createElement("button", {
+									type: "button", onClick: function () { forceCatalog(pid); bump(); },
+									style: { flex: "none", padding: "4px 10px", borderRadius: "8px", border: "1px solid rgba(128,128,140,.4)", background: "transparent", color: "inherit", fontSize: "12px", cursor: "pointer" }
+								}, mfxT("重试", "重試", "Retry")))));
 						return;
 					}
 					for (i = 0; i < models.length; i++) {
@@ -2862,19 +3105,40 @@ function mfxTr(hans, hant, en) {
 						}
 						var st = tree.stats[model.id] || { count: 0, running: 0 };
 						var isExpanded = !!expandedRef.current[model.id];
+						// `last` is computed over `models` — live rows and
+						// catalog-only rows merged. The depth-0 rows are the
+						// root's children and the root draws no row of its
+						// own, so "is this row its parent's successor" never
+						// bites here; a change that draws the root as a row
+						// must revisit this.
+						var last = i === models.length - 1;
+						var first = i === 0;
+						var isCurrentRow = model.id === sessionId;
 						out.push(React.createElement("div", {
 							key: "c" + model.id,
-							style: { display: "flex", alignItems: "center", paddingLeft: (6 + level * 14) + "px" }
+							"data-mfx-tree-row": "",
+							"data-mfx-tree-depth": level,
+							"data-mfx-tree-current": isCurrentRow ? "1" : "0",
+							style: { display: "flex", alignItems: "center" }
 						},
+							mfxTreeRail(level, trail, last, first),
 							React.createElement("button", {
 								type: "button",
 								style: mfxRowButtonStyle,
+								// the row div is only a layout wrapper: the
+								// state a screen reader can perceive lives on
+								// the control it can actually focus
+								"aria-current": isCurrentRow ? "true" : undefined,
 								onClick: (function (rowModel) {
 									return function () { navigateTo(rowModel.id, rowModel.entry, pid); };
 								})(model)
 							},
 								mfxDot(model.running ? MFX_RUNNING : MFX_IDLE, model.running),
-								React.createElement("span", { style: mfxRowTextStyle }, model.title),
+								React.createElement("span", {
+									style: isCurrentRow
+										? Object.assign({}, mfxRowTextStyle, { fontWeight: 600 })
+										: mfxRowTextStyle
+								}, model.title),
 								st.count > 0 ? mfxBadge(String(st.count) + (st.running > 0 ? " · " + st.running + "↑" : "")) : null
 							),
 							expandable
@@ -2888,7 +3152,9 @@ function mfxTr(hans, hant, en) {
 									})(model.id)
 								}, mfxChevron(isExpanded))
 								: React.createElement("span", { style: { flex: "none", width: "32px" } })));
-						if (isExpanded && expandable) branchRows(model.id, level + 1, out);
+						if (isExpanded && expandable) {
+							branchRows(model.id, level + 1, out, trail.concat([!last]));
+						}
 					}
 				}
 
@@ -2905,39 +3171,109 @@ function mfxTr(hans, hant, en) {
 				var sheet = null;
 				if (open && createPortalFn !== null) {
 					var body = [];
-					// lineage
+					// lineage as ONE breadcrumb row: root › … › current.
+					// The old shape gave every ancestor its own full-width
+					// row, so a family three levels deep pushed the subagent
+					// tree below the fold of a phone sheet. A breadcrumb
+					// carries the same path in one line, keeps every ancestor
+					// tappable, and scrolls sideways when the chain is long.
 					if (lineage.length > 1) {
-						body.push(sectionLabel(mfxT("会话层级", "會話層級", "Session lineage")));
+						var crumbKids = [];
 						for (var li = 0; li < lineage.length; li++) {
+							if (li > 0) crumbKids.push(React.createElement("span", {
+								key: "crs" + li,
+								"aria-hidden": "true",
+								style: { flex: "none", opacity: ".45", fontSize: "12px", lineHeight: "18px" }
+							}, "\u203A"));
 							(function (node, index) {
 								var isCurrent = index === lineage.length - 1;
 								var st = tree.stats[node.id] || { count: 0, running: 0 };
-								body.push(React.createElement("button", {
-									key: "ln" + node.id,
-									type: "button",
-									style: mfxRowButtonStyle,
-									onClick: function () { if (!isCurrent) navigateTo(node.id, undefined, undefined); }
-								},
-									mfxDot(node.running ? MFX_RUNNING : (isCurrent ? MFX_IDLE : MFX_IDLE), node.running),
-									React.createElement("span", {
-										style: Object.assign({}, mfxRowTextStyle, { fontWeight: isCurrent ? 600 : 400 })
-									}, node.title),
-									node.subagent ? mfxBadge("sub", null) : null,
-									st.count > 0 ? mfxBadge(String(st.count), null) : null));
+								var crumb = [];
+								// every crumb keeps its status dot — idle grey
+								// included — the same affordance the retired
+								// per-ancestor rows carried
+								crumb.push(mfxDot(node.running ? MFX_RUNNING : MFX_IDLE, node.running));
+								crumb.push(React.createElement("span", {
+									style: {
+										flex: "0 1 auto", minWidth: "0", overflow: "hidden",
+										whiteSpace: "nowrap", textOverflow: "ellipsis"
+									}
+								}, node.title));
+								// the ancestor's descendant count, kept from the
+								// old rows: it is the one number a branch tells
+								// you before you open it. The current session
+								// needs none — its row below is bold, and the
+								// section label counts the whole family.
+								if (!isCurrent && st.count > 0) crumb.push(React.createElement("span", {
+									"data-mfx-crumb-count": st.count,
+									style: {
+										flex: "none", padding: "0 4px", borderRadius: "5px",
+										fontSize: "10px", lineHeight: "14px",
+										background: "rgba(128,128,140,.16)", opacity: ".85",
+										fontVariantNumeric: "tabular-nums"
+									}
+								}, String(st.count)));
+								// the current crumb is a SPAN, not a button that
+								// does nothing: it cannot be navigated to, and
+								// a focusable control with no action reads as
+								// broken to a keyboard or screen-reader user.
+								//
+								// The 44px floor means this row only ever
+								// SCROLLS at ≥7 crumbs (≈57px each against a
+								// 344px content box); below that the titles
+								// shrink and ellipsize instead — the crumb's
+								// tooltip and the tap-through are the recovery.
+								var crumbProps = {
+									key: "cr" + node.id,
+									title: node.title,
+									"data-mfx-crumb": isCurrent ? "current" : "ancestor",
+									"aria-current": isCurrent ? "page" : undefined,
+									style: {
+										flex: "0 1 auto", minWidth: "44px", maxWidth: "50%",
+										display: "inline-flex", alignItems: "center",
+										gap: "5px", padding: "2px 5px",
+										borderRadius: "7px", border: "none", background: "transparent",
+										color: "inherit", opacity: isCurrent ? "1" : ".72",
+										fontWeight: isCurrent ? 600 : 400,
+										fontSize: "12px", lineHeight: "18px",
+										cursor: isCurrent ? "default" : "pointer"
+									}
+								};
+								if (isCurrent) {
+									crumbKids.push(React.createElement("span", crumbProps, crumb));
+								} else {
+									crumbProps.type = "button";
+									crumbProps.onClick = function () { navigateTo(node.id, undefined, undefined); };
+									crumbKids.push(React.createElement("button", crumbProps, crumb));
+								}
 							})(lineage[li], li);
 						}
+						body.push(React.createElement("nav", {
+							key: "crumbs",
+							ref: crumbRef,
+							"aria-label": mfxT("会话层级", "會話層級", "Session lineage"),
+							style: {
+								display: "flex", alignItems: "center", gap: "4px",
+								padding: "8px 12px 4px", overflowX: "auto", overflowY: "hidden",
+								overscrollBehaviorX: "contain", whiteSpace: "nowrap",
+								scrollbarWidth: "none", WebkitOverflowScrolling: "touch"
+							}
+						}, crumbKids));
 					}
 					// subagent tree rooted at the family root
 					body.push(sectionLabel(mfxT("子代理（", "子代理（", "Subagents (") + rootStats.count + mfxT("）", "）", ")")));
 					var treeOut = [];
-					branchRows(rootId, 0, treeOut);
+					branchRows(rootId, 0, treeOut, []);
 					if (treeOut.length === 0) {
 						treeOut.push(React.createElement("div", {
 							key: "none",
 							style: { padding: "8px 12px", opacity: ".6", fontSize: "12px" }
 						}, mfxT("没有子代理", "沒有子代理", "No subagents")));
 					}
-					body.push.apply(body, treeOut);
+					body.push(React.createElement("div", {
+						key: "tree",
+						style: { paddingLeft: "6px" }
+					}, treeOut));
 					// jobs
 					if (jobs.length > 0) {
 						body.push(sectionLabel(mfxT("后台任务（", "背景任務（", "Background jobs (") + jobs.length + mfxT("）", "）", ")")));
@@ -3018,7 +3354,19 @@ function mfxTr(hans, hant, en) {
 							type: "button",
 							onClick: openSheet,
 							"aria-expanded": open,
-							"aria-label": mfxT("查看会话层级、子代理与后台任务", "檢視會話層級、子代理與背景任務", "View the session lineage, subagents and background jobs"),
+							"aria-label": (function () {
+							// the chip's visible pair is invisible to AT (the
+							// pill's own label overrides its subtree), so fold
+							// it into the pill's name
+							var base = mfxT("查看会话层级、子代理与后台任务", "檢視會話層級、子代理與背景任務", "View the session lineage, subagents and background jobs");
+							var segs = mfxChipSegs(rootStats, liveJobs, jobs.length);
+							if (segs.length === 0) return base;
+							var names = [];
+							for (var si = 0; si < segs.length; si++) {
+								names.push(segs[si].active + mfxT(" / ", " / ", " / ") + segs[si].total + segs[si].label);
+							}
+							return base + mfxT(" — ", " — ", " — ") + names.join(mfxT("，", "，", ", "));
+						})(),
 							style: {
 								flex: "1 1 auto", minWidth: 0, display: "flex", alignItems: "center",
 								gap: "8px", height: "30px", padding: "0 10px", borderRadius: "9px",
