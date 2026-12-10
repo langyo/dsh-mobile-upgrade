@@ -3180,6 +3180,26 @@ function mfxTr(hans, hant, en) {
 			var cmT = function (zh, hant, en) {
 				return mfxTr(zh, hant, en);
 			};
+			/**
+			 * Recency in the sidebar's own words ("3小时", "10分钟", not a full
+			 * timestamp): the wake list is meant to read like the list on the
+			 * left, and a wall-clock date does not.
+			 */
+			var cmAgo = function (at) {
+				var then = Number(at);
+				if (!isFinite(then) || then <= 0) return "";
+				var diff = Date.now() - then;
+				if (diff < 60 * 1000) return cmT("刚刚", "剛剛", "now");
+				var minutes = Math.floor(diff / 60000);
+				if (minutes < 60) return cmT(minutes + "分钟", minutes + "分鐘", minutes + "min");
+				var hours = Math.floor(minutes / 60);
+				if (hours < 24) return cmT(hours + "小时", hours + "小時", hours + "h");
+				var days = Math.floor(hours / 24);
+				if (days < 30) return cmT(days + "天", days + "天", days + "d");
+				var months = Math.floor(days / 30);
+				if (months < 12) return cmT(months + "个月", months + "個月", months + "mo");
+				return cmT(Math.floor(months / 12) + "年", Math.floor(months / 12) + "年", Math.floor(months / 12) + "y");
+			};
 			/** Device mirror, written only when the Host refuses a lane write. */
 			var CM_LOCAL_KEY = "mfx-conversation-lane";
 			/** While the page is mounted, how often the engine state is re-read. */
@@ -3676,6 +3696,7 @@ function mfxTr(hans, hant, en) {
 					}
 					void request.then(function (res) { return res && res.ok ? res.json() : null; })
 						.then(function (body) {
+							runLatch = false;
 							setBusy(false);
 							setReviveResult(null);
 							if (!body || body.ok !== true) {
@@ -3688,15 +3709,21 @@ function mfxTr(hans, hant, en) {
 								setNotice({ text: cmT("会话列表没能读取。", "會話列表沒能讀取。", "The session list could not be read."), warn: true });
 								return;
 							}
-							// Preselect the UNLOADED ones: they are the revival
-							// targets. Live sessions are already in memory.
+							// Preselect EVERY conversation: this button means
+							// "wake them all", and the list exists to UNCHECK
+							// the ones to leave alone. Archived rows are
+							// preselected too — reviving one is what lifts
+							// the Host's archive gate, and a conversation
+							// that stays archived can never run again.
 							var pre = {};
 							for (var i = 0; i < body.sessions.length; i += 1) {
-								if (body.sessions[i].live !== true) pre[body.sessions[i].id] = true;
+								if (body.sessions[i].state === "running") continue;
+								pre[body.sessions[i].id] = true;
 							}
 							setReviveSel(pre);
 							setReviveList(body.sessions);
 						}, function () {
+							runLatch = false;
 							setBusy(false);
 							setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
 						});
@@ -3712,6 +3739,7 @@ function mfxTr(hans, hant, en) {
 					}
 					if (ids.length === 0) {
 						runLatch = false;
+						setBusy(false);
 						setNotice({ text: cmT("没有勾选任何会话。", "沒有勾選任何會話。", "Nothing is selected."), warn: true });
 						return;
 					}
@@ -3722,7 +3750,7 @@ function mfxTr(hans, hant, en) {
 						request = fetch(ROUTE_PREFIX + "/conversation-mode/revive", {
 							method: "POST", credentials: "same-origin", cache: "no-store",
 							headers: { "content-type": "application/json" },
-							body: JSON.stringify({ ids: ids }),
+							body: JSON.stringify({ ids: ids, unarchive: true }),
 						});
 					} catch (e) { request = null; }
 					if (!request || typeof request.then !== "function") {
@@ -3740,11 +3768,19 @@ function mfxTr(hans, hant, en) {
 								setNotice({ text: cmT("引擎没有回应。", "引擎沒有回應。", "The engine did not answer."), warn: true });
 								return;
 							}
-							var done = 0, failed = 0;
+							// "accepted" is not "working": a turn the Host
+							// refuses (archived, no route, plan drained) is
+							// consumed in the same millisecond, so only
+							// `started` counts as revived.
+							var done = 0, failed = 0, lifted = 0;
 							for (var i = 0; i < body.results.length; i += 1) {
-								if (body.results[i].ok === true) done += 1; else failed += 1;
+								var row = body.results[i] || {};
+								if (row.started === true) done += 1; else failed += 1;
+								// "取消归档 N 个" counts unarchives the wake
+								// ACCEPTED — a refused one lands in 未生效.
+								if (row.archived === true && row.ok === true) lifted += 1;
 							}
-							setReviveResult({ done: done, failed: failed });
+							setReviveResult({ done: done, failed: failed, lifted: lifted });
 							setNotice({ text: "", warn: false });
 						}, function () {
 							runLatch = false;
@@ -3983,11 +4019,16 @@ function mfxTr(hans, hant, en) {
 				function describeWake(body) {
 					var s = body && body.summary ? body.summary : null;
 					if (!s) return cmT("引擎没有给出结果。", "引擎沒有給出結果。", "The engine returned no summary.");
+					// `submitted` means the nudge was ACCEPTED — the archived
+					// holdback is named separately so "submitted" cannot quietly
+					// include turns the Host was about to refuse.
 					return cmT("检查 ", "檢查 ", "checked ") + (s.considered || 0)
 						+ cmT(" 个异常对话：续跑 ", " 個異常對話：續跑 ", " stuck: resumed ")
 						+ (s.submitted || 0)
 						+ cmT("，降级 ", "，降級 ", ", demoted ") + (s.demoted || 0)
-						+ cmT("，挂起 ", "，掛起 ", ", parked ") + (s.parked || 0) + "。";
+						+ cmT("，挂起 ", "，掛起 ", ", parked ") + (s.parked || 0)
+						+ (s.archivedHold ? cmT("，已归档跳过 " + s.archivedHold + " 个", "，已歸檔跳過 " + s.archivedHold + " 個", ", archived skip " + s.archivedHold) : "")
+						+ "。";
 				}
 
 				var laneRows = form.lane.map(function (entry, index) {
@@ -4162,13 +4203,13 @@ function mfxTr(hans, hant, en) {
 						}, cmT("手动切回一批", "手動切回一批", "Switch back one batch")),
 						h(kit.Button, {
 							id: "mfx-cm-wake",
-							variant: "ghost", size: "md",
+							variant: "outline", size: "md",
 							disabled: busy || !form.enabled,
 							onClick: function () { runAction("/conversation-mode/wake-all", describeWake); },
 						}, cmT("唤醒异常对话", "喚醒異常對話", "Resume stuck conversations")),
 						h(kit.Button, {
 							id: "mfx-cm-revive-all",
-							variant: "ghost", size: "md",
+							variant: "outline", size: "md",
 							disabled: busy || !form.enabled,
 							onClick: function () { fetchReviveList(); },
 						}, cmT("列出会话并唤醒…", "列出會話並喚醒…", "List sessions and revive…")),
@@ -4213,31 +4254,49 @@ function mfxTr(hans, hant, en) {
 								},
 								onClick: function (e) { e.stopPropagation(); },
 							},
-							h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "12px" } },
+							h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px" } },
 								h("div", { style: { fontWeight: 600, fontSize: "15px" } },
-									cmT("选择要唤醒的会话（未勾选 = 保持不动）",
-										"選擇要喚醒的會話（未勾選 = 保持不動）",
-										"Pick the sessions to revive (unchecked = leave alone)")),
+									cmT("唤醒会话（同左侧列表：同序、同色；未勾选 = 保持不动）",
+										"喚醒會話（同左側列表：同序、同色；未勾選 = 保持不動）",
+										"Revive sessions (same order and colours as the sidebar; unchecked = leave alone)")),
 								h(kit.Button, {
 									variant: "ghost", size: "sm",
 									onClick: function () { setReviveList(null); setReviveSel({}); setReviveResult(null); },
 								}, "×")),
+							h("div", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)", marginBottom: "10px" } },
+								cmT("灰点 = 空闲（未在跑）；绿点 = 运行中；红点 = 异常中断。已归档的会话宿主拒绝运行，勾选唤醒时会先取消归档。",
+									"灰點 = 空閒（未在跑）；綠點 = 運行中；紅點 = 異常中斷。已歸檔的會話宿主拒絕運行，勾選喚醒時會先取消歸檔。",
+									"Grey = idle, green = running, red = interrupted. The host refuses archived sessions, so waking one unarchives it first.")),
 							h("div", { style: { maxHeight: "380px", overflowY: "auto", minHeight: "120px", flex: "1 1 auto" } },
 								reviveList.map(function (session) {
-									// The status dot uses the host's own vocabulary and
-									// alias colors: running = dark, waiting = warn
-									// (yellow), error = red, done/idle = success (blue).
-									var dotColor = session.state === 'running' ? MFX_RUNNING
-										: session.state === 'waiting' ? MFX_WARN
-										: session.state === 'error' ? MFX_ERROR
+									// Same dot colours as the main sidebar (the host's own
+									// status palette), so a row reads like its sidebar
+									// twin: grey idle, green running, yellow waiting,
+									// red interrupted.
+									var archived = session.archived === true;
+									var dotColor = archived && session.state !== "running" ? MFX_IDLE
+										: session.state === "running" ? MFX_RUNNING
+										: session.state === "waiting" ? MFX_WARN
+										: session.state === "error" ? MFX_ERROR
 										: MFX_IDLE;
-									var stateLabel = {
-										running: "运行中", waiting: "等待回话", error: "异常中断",
-										done: "已结束", idle: "空闲",
-									}[session.state] || session.state || "";
+									var stateLabel = archived && session.state !== "running"
+										? cmT("已归档", "已歸檔", "archived")
+										: ({
+											running: cmT("进行中", "進行中", "running"),
+											waiting: cmT("等待回话", "等待回話", "waiting"),
+											error: cmT("异常中断", "異常中斷", "interrupted"),
+											done: cmT("已完成", "已完成", "completed"),
+											idle: cmT("空闲", "空閒", "idle"),
+											unknown: cmT("状态未知", "狀態未知", "unknown"),
+										}[session.state] || session.state || "");
 									return h("label", {
 										key: session.id,
-										style: { display: "flex", alignItems: "center", gap: "10px", padding: "6px 4px", borderBottom: "0.5px solid var(--dsw-alias-border-l2)" },
+										title: session.id,
+										style: {
+											display: "flex", alignItems: "center", gap: "10px",
+											padding: "7px 6px", borderRadius: "8px", cursor: "pointer",
+											borderBottom: "0.5px solid var(--dsw-alias-border-l2)",
+										},
 									},
 										h("input", {
 											type: "checkbox",
@@ -4261,13 +4320,15 @@ function mfxTr(hans, hant, en) {
 												color: dotColor,
 											},
 										}),
+										// The TITLE is what the operator recognises; the id
+										// stays in the tooltip instead of the row.
 										h("span", {
 											style: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
 											title: session.title,
 										}, session.title),
 										h("span", {
-											style: { flexShrink: 0, fontSize: "12px", color: "var(--dsw-alias-text-tertiary, inherit)" },
-										}, stateLabel + " · " + new Date(session.createdAt).toLocaleString()));
+											style: { flexShrink: 0, fontSize: "12px", color: "var(--dsw-alias-label-secondary)" },
+										}, stateLabel + " · " + cmAgo(session.createdAt)));
 								})),
 							h("div", { style: { display: "flex", gap: "12px", marginTop: "14px" } },
 								h(kit.Button, {
@@ -4286,12 +4347,15 @@ function mfxTr(hans, hant, en) {
 							role: "status",
 							style: Object.assign({}, descStyle, { marginTop: "6px" }),
 						}, cmT(
-							"批量唤醒完成：成功 " + reviveResult.done + " 个"
-							+ (reviveResult.failed > 0 ? "，失败 " + reviveResult.failed + " 个" : "") + "。",
-							"批量喚醒完成：成功 " + reviveResult.done + " 個"
-							+ (reviveResult.failed > 0 ? "，失敗 " + reviveResult.failed + " 個" : "") + "。",
-							"Batch revive finished: " + reviveResult.done + " revived"
-							+ (reviveResult.failed > 0 ? ", " + reviveResult.failed + " failed" : "") + "."))
+							"唤醒完成：已开始工作 " + reviveResult.done + " 个"
+							+ (reviveResult.lifted > 0 ? "（其中取消归档 " + reviveResult.lifted + " 个）" : "")
+							+ (reviveResult.failed > 0 ? "；未生效 " + reviveResult.failed + " 个" : "") + "。",
+							"喚醒完成：已開始工作 " + reviveResult.done + " 個"
+							+ (reviveResult.lifted > 0 ? "（其中取消歸檔 " + reviveResult.lifted + " 個）" : "")
+							+ (reviveResult.failed > 0 ? "；未生效 " + reviveResult.failed + " 個" : "") + "。",
+							"Revive finished: " + reviveResult.done + " started working"
+							+ (reviveResult.lifted > 0 ? " (" + reviveResult.lifted + " unarchived)" : "")
+							+ (reviveResult.failed > 0 ? "; " + reviveResult.failed + " did not start" : "") + "."))
 						: null);
 
 				return h("div", {
