@@ -2719,8 +2719,10 @@ function mfxTr(hans, hant, en) {
 				// Known narrow edge, accepted: a chain that resolves shallow
 				// first (this session known, its parent's row still missing)
 				// keeps the shallow set — the ancestors' reveal is skipped
-				// for that session. flattenLineage degrades orphans to root
-				// rows, so the drawn tree stays correct either way.
+				// for that session. During such a partial state the root
+				// simply renders its loading placeholder (the orphan has no
+				// row of its own); the reveal applies once the full chain
+				// lands and the entry latches resolved.
 				if (lineage.length > 1 && !branchEntry.resolved) {
 					var seeded = branchEntry.set;
 					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {
