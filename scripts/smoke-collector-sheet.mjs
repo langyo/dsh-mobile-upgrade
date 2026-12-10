@@ -181,7 +181,7 @@ fakeWindow.__ModuleLoader__ = { load(record) { moduleRecord = record } }
 // ---- fake react -------------------------------------------------------------
 
 const Fragment = Symbol('Fragment')
-let runtime = { cursor: 0, dirty: false, states: [], memos: [], refs: [], effects: [] }
+let runtime = { cursor: 0, dirty: false, states: [], memos: [], refs: [], effects: [], lastEffects: null }
 
 function sameDeps(previous, next) {
   if (!previous || !next || previous.length !== next.length) return false
@@ -258,9 +258,21 @@ function renderComponent(Component, props) {
   return tree
 }
 
-/** Replay the last render's recorded effects, in order, letting throws fail. */
+/**
+ * Replay the last render's recorded effects, in order, with React's dep
+ * semantics approximated by hook ORDER: an effect whose deps changed since
+ * the previous replay has its stored cleanup run first, then the effect
+ * itself (its return value becomes the new cleanup). This is what makes the
+ * seat lifecycle (open/close of catalog subscriptions) observable.
+ */
 function runEffects() {
-  for (const { fn } of runtime.effects) fn()
+  const previous = runtime.lastEffects || []
+  runtime.effects.forEach((effect, index) => {
+    const prior = previous[index]
+    if (prior && prior.cleanup && !sameDeps(prior.deps, effect.deps)) prior.cleanup()
+    effect.cleanup = effect.fn()
+  })
+  runtime.lastEffects = runtime.effects
 }
 
 /** Every element in a rendered tree, depth first (children may be arrays). */
@@ -299,10 +311,11 @@ const byId = {
 
 const store = { byId, projectionsBySession: {} }
 const opened = []
+const seatCalls = []
 const workspace = { openSession: (id) => { opened.push(id) } }
 const sessions = {
   subagentAddress: () => null,
-  setSubagentCatalogOpen() {},
+  setSubagentCatalogOpen(pid, value) { seatCalls.push([pid, value]) },
   refreshProjections: () => Promise.resolve(),
 }
 
@@ -383,11 +396,15 @@ async function main() {
   const stubOf = (row) => childrenOf(ownCellOf(row))[1]
 
   A('a depth-0 rail is the row\'s own cell and nothing else', childrenOf(railOf(depth0[0])).length === 1)
-  A('a row with a following sibling draws its trunk all the way down',
-    segOf(depth0[0]).props['data-mfx-tree-seg'] === 'line' && segOf(depth0[0]).props.style.height === '100%',
-    'seg=' + segOf(depth0[0]).props['data-mfx-tree-seg'] + ' height=' + segOf(depth0[0]).props.style.height)
-  A('the middle sibling keeps the trunk open too',
-    segOf(depth0[1]).props['data-mfx-tree-seg'] === 'line' && segOf(depth0[1]).props.style.height === '100%')
+  A('the first sibling starts its trunk at the centre, not in mid-air',
+    segOf(depth0[0]).props['data-mfx-tree-seg'] === 'tail'
+      && segOf(depth0[0]).props.style.top === '50%'
+      && segOf(depth0[0]).props.style.height === '50%',
+    'seg=' + segOf(depth0[0]).props['data-mfx-tree-seg'] + ' top=' + segOf(depth0[0]).props.style.top)
+  A('the middle sibling keeps the trunk open both ways',
+    segOf(depth0[1]).props['data-mfx-tree-seg'] === 'line'
+      && segOf(depth0[1]).props.style.top === '0'
+      && segOf(depth0[1]).props.style.height === '100%')
   A('the last sibling closes its elbow at the row centre',
     segOf(depth0[2]).props['data-mfx-tree-seg'] === 'half' && segOf(depth0[2]).props.style.height === '50%',
     'seg=' + segOf(depth0[2]).props['data-mfx-tree-seg'] + ' height=' + segOf(depth0[2]).props.style.height)
@@ -408,7 +425,7 @@ async function main() {
       && guideLine.props.style.top === '0' && guideLine.props.style.bottom === '0'
       && guideLine.props.style.left === '6px' && guideLine.props.style.width === '1px',
     guideLine === null ? 'no guide' : JSON.stringify(guideLine.props.style))
-  A('the first child keeps the child trunk open', segOf(depth1[0]).props['data-mfx-tree-seg'] === 'line')
+  A('the first child runs its trunk from the centre down', segOf(depth1[0]).props['data-mfx-tree-seg'] === 'tail')
   A('the last child closes the child trunk', segOf(depth1[1]).props['data-mfx-tree-seg'] === 'half')
 
   const currentRows = all((row) => row.props['data-mfx-tree-current'] === '1', rows)
@@ -442,6 +459,13 @@ async function main() {
   A('a child of the last sibling draws no guide under a closed trunk',
     gammaGuide !== null && gammaGuide.props.children == null,
     gammaGuide === null ? 'child row missing' : 'guide=' + JSON.stringify(gammaGuide.props.children))
+  const gammaOwn = ownCellOf(gammaChild)
+  A('a first-and-only child draws the stub alone, no hanging vertical',
+    gammaOwn !== null
+      && gammaOwn.props['data-mfx-tree-elbow'] !== undefined
+      && childrenOf(gammaOwn).length === 1
+      && childrenOf(gammaOwn)[0].props['data-mfx-tree-stub'] !== undefined,
+    'own-kids=' + (gammaOwn === null ? 'none' : childrenOf(gammaOwn).length))
 
   // ---- 3: the lineage is one breadcrumb -------------------------------------
   const nav = first((el) => el.type === 'nav' && el.props['aria-label'] === 'Session lineage', next)
@@ -482,10 +506,10 @@ async function main() {
   // replay: replaying the session-switch effect closes the sheet, which is
   // exactly what it does on a real page after navigateTo.
   const byId2 = {
-    root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
-    'd-a': { id: 'd-a', displayTitle: 'alpha', origin: 'subagent', parentId: 'root', running: false },
-    'd-b': { id: 'd-b', displayTitle: 'beta', origin: 'subagent', parentId: 'root', running: true },
-    'd-c': { id: 'd-c', displayTitle: 'gamma', origin: 'subagent', parentId: 'root', running: false },
+    root2: { id: 'root2', displayTitle: 'root', origin: 'main', running: false },
+    'd-a': { id: 'd-a', displayTitle: 'alpha', origin: 'subagent', parentId: 'root2', running: false },
+    'd-b': { id: 'd-b', displayTitle: 'beta', origin: 'subagent', parentId: 'root2', running: true },
+    'd-c': { id: 'd-c', displayTitle: 'gamma', origin: 'subagent', parentId: 'root2', running: false },
     'd-b1': { id: 'd-b1', displayTitle: 'mid', origin: 'subagent', parentId: 'd-b', running: false },
     'd-b2': { id: 'd-b2', displayTitle: 'mid sibling', origin: 'subagent', parentId: 'd-b', running: false },
     'd-b1x': { id: 'd-b1x', displayTitle: 'leaf', origin: 'subagent', parentId: 'd-b1', running: true },
@@ -543,6 +567,48 @@ async function main() {
     !!scrollNav && scrollNav.props.ref && scrollNav.props.ref.current !== null
       && scrollNav.props.ref.current.scrollLeft === scrollNav.props.ref.current.scrollWidth,
     scrollNav ? 'scrollLeft=' + scrollNav.props.ref.current.scrollLeft : 'nav missing')
+
+  // ---- 6: a one-child family draws no hanging vertical ----------------------
+  const byId3 = {
+    root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
+    solo: { id: 'solo', displayTitle: 'solo', origin: 'subagent', parentId: 'root', running: true },
+  }
+  const soloProps = { sessionId: 'solo', useSessions: (selector) => selector({ byId: byId3, projectionsBySession: {} }) }
+  // the replay above closed the sheet (the session-switch effect runs on
+  // every replay); open it again for the solo family
+  tree = renderComponent(CollectorPill, props)
+  const solpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(solpill)[0].props.onClick()
+  const soloRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, soloProps)))
+  A('the one-child family draws its single row', soloRows.length === 1, 'rows=' + soloRows.length)
+  const soloOwn = childrenOf(railOf(soloRows[0]))
+  A('the single child draws the stub alone',
+    soloOwn.length === 1
+      && childrenOf(soloOwn[0]).length === 1
+      && childrenOf(soloOwn[0])[0].props['data-mfx-tree-stub'] !== undefined,
+    'own-kids=' + childrenOf(soloOwn[0]).length)
+
+  // ---- 7: seats closed on session switch ------------------------------------
+  // The open effect snapshots the seats it takes; switching to a family with
+  // a different root must close exactly those (the live map has already been
+  // re-seeded for the next session by the time the cleanup runs).
+  seatCalls.length = 0
+  tree = renderComponent(CollectorPill, props)
+  const seatpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(seatpill)[0].props.onClick()
+  renderComponent(CollectorPill, props)
+  runEffects()
+  const beforeSwitch = seatCalls.slice()
+  renderComponent(CollectorPill, deepProps)
+  runEffects()
+  A('opening a family seats its root and revealed ancestors',
+    beforeSwitch.some(([pid, value]) => pid === 's-b' && value === true)
+      && beforeSwitch.some(([pid, value]) => pid === 'root' && value === true),
+    JSON.stringify(beforeSwitch))
+  A('switching families closes the seats the first open took',
+    seatCalls.some(([pid, value]) => pid === 'root' && value === false)
+      && seatCalls.some(([pid, value]) => pid === 's-b' && value === false),
+    JSON.stringify(seatCalls))
 }
 
 main().then(() => {

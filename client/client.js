@@ -2542,7 +2542,13 @@ function mfxTr(hans, hant, en) {
 			// mid-grey at 35% reads as drawn geometry on both themes.
 			var MFX_TREE_LINE = "rgba(128,128,140,.35)";
 
-			function mfxTreeRail(level, trail, last) {
+			// `first` / `last` shape the elbow's vertical: a FULL row-height
+			// vertical is only honest when a sibling above AND a sibling
+			// below keep the trunk running through this row. The first child
+			// has nothing above it at its own column — its vertical starts
+			// at the centre (where its stub meets the parent's guide), and
+			// a first-and-only child draws the stub alone.
+			function mfxTreeRail(level, trail, last, first) {
 				var cells = [];
 				var c;
 				for (c = 0; c < level; c++) {
@@ -2561,6 +2567,36 @@ function mfxTr(hans, hant, en) {
 						}
 					}) : null));
 				}
+				// elbow vertical: middle rows span the full height, a last
+				// sibling stops at the centre (the trunk closes there), a
+				// first-but-not-last child runs from the centre down, and a
+				// first-and-only child draws no vertical at all.
+				var seg = first
+					? (last ? null : { top: "50%", height: "50%", kind: "tail" })
+					: (last ? { top: "0", height: "50%", kind: "half" } : { top: "0", height: "100%", kind: "line" });
+				var elbowKids = [];
+				if (seg !== null) {
+					elbowKids.push(React.createElement("span", {
+						"data-mfx-tree-seg": seg.kind,
+						style: {
+							position: "absolute", left: "6px", top: seg.top,
+							height: seg.height, width: "1px",
+							background: MFX_TREE_LINE
+						}
+					}));
+				}
+				// the stub stops at the dot: rail width (level + 1) cells,
+				// minus the 6px inset, plus the button's 10px padding —
+				// both numbers are owned elsewhere (the cell inset below
+				// and mfxRowButtonStyle's padding); change them together
+				elbowKids.push(React.createElement("span", {
+					"data-mfx-tree-stub": "",
+					style: {
+						position: "absolute", left: "6px", top: "50%",
+						width: (MFX_TREE_CELL - 6 + 10) + "px", height: "1px",
+						background: MFX_TREE_LINE
+					}
+				}));
 				cells.push(React.createElement("span", {
 					key: "own",
 					"data-mfx-tree-elbow": "",
@@ -2569,27 +2605,7 @@ function mfxTr(hans, hant, en) {
 						flex: "none", width: MFX_TREE_CELL + "px",
 						alignSelf: "stretch", position: "relative"
 					}
-				},
-					React.createElement("span", {
-						"data-mfx-tree-seg": last ? "half" : "line",
-						style: {
-							position: "absolute", left: "6px", top: "0",
-							height: last ? "50%" : "100%", width: "1px",
-							background: MFX_TREE_LINE
-						}
-					}),
-					// the stub stops at the dot: rail width (level + 1) cells,
-					// minus the 6px inset, plus the button's 10px padding —
-					// both numbers are owned elsewhere (the cell inset below
-					// and mfxRowButtonStyle's padding); change them together
-					React.createElement("span", {
-						"data-mfx-tree-stub": "",
-						style: {
-							position: "absolute", left: "6px", top: "50%",
-							width: (MFX_TREE_CELL - 6 + 10) + "px", height: "1px",
-							background: MFX_TREE_LINE
-						}
-					})));
+				}, elbowKids));
 				return React.createElement("span", {
 					"data-mfx-tree-rail": level,
 					"aria-hidden": "true",
@@ -2646,7 +2662,6 @@ function mfxTr(hans, hant, en) {
 						chain.unshift({
 							id: cursor,
 							title: row.displayTitle || cursor,
-							subagent: row.origin === "subagent",
 							running: !!row.running
 						});
 						if (row.origin !== "subagent" || !row.parentId) break;
@@ -2775,6 +2790,16 @@ function mfxTr(hans, hant, en) {
 					if (!open) return undefined;
 					var sessions = ctx.sessions;
 					if (!sessions) return undefined;
+					// Snapshot the seats THIS open takes. The cleanup must
+					// close exactly these: by the time it runs, the seed may
+					// already have re-populated the ref for the NEXT session,
+					// and closing from the live map would strand the old
+					// family's subscriptions on legacy hosts.
+					var seated = [rootId];
+					var pid;
+					for (pid in expandedRef.current) {
+						if (seated.indexOf(pid) < 0) seated.push(pid);
+					}
 					try {
 						var catalog = catalogs[rootId];
 						if (catalog === undefined || catalog.state === "error" || catalog.state === "loading") {
@@ -2792,17 +2817,15 @@ function mfxTr(hans, hant, en) {
 						// seat per ancestor — only on legacy hosts though:
 						// host 0.2 has no setSubagentCatalogOpen at all and
 						// pushes membership via projection frames.
-						for (var pid in expandedRef.current) {
+						for (pid in expandedRef.current) {
 							if (typeof sessions.setSubagentCatalogOpen === "function") sessions.setSubagentCatalogOpen(pid, true);
 						}
 					} catch (e) {}
 					return function () {
 						if (typeof sessions.setSubagentCatalogOpen !== "function") return undefined;
-						var pid;
-						for (pid in expandedRef.current) {
-							try { sessions.setSubagentCatalogOpen(pid, false); } catch (e) {}
+						for (var i = 0; i < seated.length; i++) {
+							try { sessions.setSubagentCatalogOpen(seated[i], false); } catch (e) {}
 						}
-						try { sessions.setSubagentCatalogOpen(rootId, false); } catch (e) {}
 					};
 				}, [open, rootId]);
 
@@ -2941,9 +2964,10 @@ function mfxTr(hans, hant, en) {
 				// `trail` is the guide state inherited from the ancestors:
 				// trail[c] is true when the ancestor at column c has a
 				// following sibling, i.e. when its vertical runs on through
-				// this row. Every row appends its own "has a follower" bit
-				// before descending, which is what keeps a nested level
-				// aligned under its branch.
+				// this row. Only a row that DESCENDS appends its own
+				// "has a follower" bit (`!last` below) — a leaf row's bit
+				// would claim a trunk that nothing continues, which is why
+				// the recursion site, not the row, owns the append.
 				function branchRows(pid, level, out, trail) {
 					trail = trail || [];
 					var cat = catalogs[pid];
@@ -3024,7 +3048,14 @@ function mfxTr(hans, hant, en) {
 						}
 						var st = tree.stats[model.id] || { count: 0, running: 0 };
 						var isExpanded = !!expandedRef.current[model.id];
+						// `last` is computed over `models` — live rows and
+						// catalog-only rows merged. The depth-0 rows are the
+						// root's children and the root draws no row of its
+						// own, so "is this row its parent's successor" never
+						// bites here; a change that draws the root as a row
+						// must revisit this.
 						var last = i === models.length - 1;
+						var first = i === 0;
 						var isCurrentRow = model.id === sessionId;
 						out.push(React.createElement("div", {
 							key: "c" + model.id,
@@ -3034,7 +3065,7 @@ function mfxTr(hans, hant, en) {
 							"aria-current": isCurrentRow ? "true" : undefined,
 							style: { display: "flex", alignItems: "center" }
 						},
-							mfxTreeRail(level, trail, last),
+							mfxTreeRail(level, trail, last, first),
 							React.createElement("button", {
 								type: "button",
 								style: mfxRowButtonStyle,
