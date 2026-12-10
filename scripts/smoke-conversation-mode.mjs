@@ -4891,6 +4891,53 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+
+// T112: the operator's wake-all RELEASES a parked conversation that is already
+// on the backup (fallback mode) — the automatic tick holds it (a release could
+// land on a still-drained plan), but an explicit action means "come back now".
+// This is what unsticks the wall of 等待套餐 the operator reported.
+{
+  CFG.conversationModeStrategy = 'fallback'
+  CFG.conversationModeWakeBatch = 5
+  setPlan('zai', 'fiveHour', { percent: 100, resetsAt: new Date(NOW + 3600_000).toISOString() })
+  const aMapV2 = new Map()
+  const v2 = privateAgent('parked-112', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+  v2.selection = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }
+  v2.status = 'idle'
+  v2.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+  aMapV2.set('parked-112', v2)
+  const ctxV2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapV2.get(id), list: () => [...aMapV2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: planWindows }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineV2 = installConversationMode(ctxV2, ctxV2.logger(), () => CFG,
+    { appendPluginRecord: hostAppendPluginRecord })
+  // Drive it into the reported state: demoted onto the tail, then parked.
+  await engineV2.handleFailure('parked-112', { code: 'QUOTA', message: 'quota' })
+  await engineV2.handleFailure('parked-112', { code: 'QUOTA', message: 'quota' })
+  const parkedFirst = engineV2.inspect().waiting.some(w => w.sessionId === 'parked-112')
+  const followedBefore = v2.followed.length
+  const summary = await engineV2.wakeAllAbnormal()
+  A('T112 the parked-and-demoted state exists (precondition)',
+    parkedFirst === true,
+    JSON.stringify(engineV2.inspect().waiting.map(w => w.sessionId)))
+  A('T112 wake-all releases the parked conversation that is already on the backup',
+    engineV2.inspect().waiting.every(w => w.sessionId !== 'parked-112')
+      && v2.followed.length > followedBefore,
+    JSON.stringify({ waiting: engineV2.inspect().waiting.map(w => w.sessionId),
+      followed: v2.followed.length, summary }))
+  engineV2.dispose()
+  CFG.conversationModeWakeBatch = 1
+  planWindows = {}
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
