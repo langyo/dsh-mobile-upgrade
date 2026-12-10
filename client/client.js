@@ -3662,6 +3662,12 @@ function mfxTr(hans, hant, en) {
 							setBusy(false);
 							setReviveResult(null);
 							if (!body || body.ok !== true) {
+								// A failed re-fetch closes the stale panel too: a
+								// submit from a snapshot the UI just declared
+								// unreadable would fire ids the operator cannot
+								// verify.
+								setReviveList(null);
+								setReviveSel({});
 								setNotice({ text: cmT("会话列表没能读取。", "會話列表沒能讀取。", "The session list could not be read."), warn: true });
 								return;
 							}
