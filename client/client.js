@@ -2395,17 +2395,24 @@ function mfxTr(hans, hant, en) {
 			// segment labels drop and the chip degrades to bare counts
 			// (dots + numbers) instead of clipping — the standard responsive
 			// collapse, never a clipped badge.
+			// Each segment reads ACTIVE/TOTAL ("2/6 agents"): the total alone
+			// could not say whether anything is actually working, which is
+			// the one question a glance at the header has to answer. The
+			// active number is green while it is non-zero (grey at zero —
+			// an idle family must not shout), the total stays plain, and the
+			// blinking dot keeps meaning "this segment has life in it".
 			function mfxCountsChip(rootStats, liveJobs, jobsTotal) {
 				var segs = [];
 				if (rootStats.count > 0) {
 					segs.push({
-						n: rootStats.count, live: rootStats.running > 0,
+						active: rootStats.running, total: rootStats.count,
+						live: rootStats.running > 0,
 						label: mfxT("代理", "代理", " agents")
 					});
 				}
 				if (jobsTotal > 0) {
 					segs.push({
-						n: liveJobs > 0 ? liveJobs : jobsTotal, live: liveJobs > 0,
+						active: liveJobs, total: jobsTotal, live: liveJobs > 0,
 						label: mfxT("任务", "任務", " jobs")
 					});
 				}
@@ -2417,6 +2424,7 @@ function mfxTr(hans, hant, en) {
 					}, "·"));
 					kids.push(React.createElement("span", {
 						key: "seg" + i,
+						"data-mfx-count-seg": segs[i].active + "/" + segs[i].total,
 						style: { display: "inline-flex", alignItems: "center", gap: "3px", minWidth: "0" }
 					},
 						segs[i].live ? React.createElement("span", {
@@ -2426,11 +2434,26 @@ function mfxTr(hans, hant, en) {
 								background: MFX_RUNNING, boxShadow: "0 0 0 2px " + MFX_RUNNING + "40"
 							}
 						}) : null,
-						React.createElement("span", { style: { flex: "none" } }, String(segs[i].n)),
+						React.createElement("span", { style: { flex: "none" } },
+							React.createElement("span", {
+								"data-mfx-count-active": segs[i].active,
+								style: {
+									color: segs[i].active > 0 ? MFX_RUNNING : "inherit",
+									opacity: segs[i].active > 0 ? "1" : ".6"
+								}
+							}, String(segs[i].active)),
+							React.createElement("span", {
+								"aria-hidden": "true",
+								style: { opacity: ".45", padding: "0 1px" }
+							}, "/"),
+							React.createElement("span", {
+								"data-mfx-count-total": segs[i].total
+							}, String(segs[i].total))),
 						React.createElement("span", { className: "mfx-count-label", style: { flex: "none" } }, segs[i].label)));
 				}
 				return React.createElement("span", {
 					"data-mfx-counts": "1",
+					title: mfxT("活跃/总数", "活躍/總數", "active / total"),
 					style: {
 						flex: "none", display: "inline-flex", alignItems: "center",
 						gap: "4px", padding: "2px 6px", borderRadius: "8px", overflow: "hidden",

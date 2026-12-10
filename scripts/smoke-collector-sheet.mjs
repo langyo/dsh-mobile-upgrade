@@ -325,6 +325,18 @@ async function main() {
   A('the pill is a button that opens the sheet', !!pill && pill.type === 'button' && typeof pill.props.onClick === 'function')
   A('the sheet is closed until the pill is tapped', first((el) => el.props.role === 'dialog', flatten(tree)) === null)
 
+  // the pill's counts chip reads ACTIVE/TOTAL, active in green when non-zero
+  const chip = first((el) => el.props['data-mfx-counts'] !== undefined, flatten(tree))
+  A('the pill carries the counts chip', chip !== null)
+  const chipSegs = all((el) => el.props['data-mfx-count-seg'] !== undefined, flatten(chip))
+  A('the agents segment reads active/total', chipSegs.length === 1 && chipSegs[0].props['data-mfx-count-seg'] === '1/6',
+    chipSegs.map((el) => el.props['data-mfx-count-seg']).join(',') || 'none')
+  const chipActive = first((el) => el.props['data-mfx-count-active'] !== undefined, flatten(chipSegs[0]))
+  const chipTotal = first((el) => el.props['data-mfx-count-total'] !== undefined, flatten(chipSegs[0]))
+  A('the active count is green while something runs',
+    chipActive !== undefined && chipActive.props.children === '1' && chipActive.props.style.color === '#34a853')
+  A('the total count stays plain', chipTotal !== undefined && chipTotal.props.children === '6')
+
   pill.props.onClick()
   tree = renderComponent(CollectorPill, props)
   const dialog = first((el) => el.props.role === 'dialog', flatten(tree))
