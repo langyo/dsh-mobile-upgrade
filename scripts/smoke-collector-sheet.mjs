@@ -631,9 +631,11 @@ async function main() {
     refillRows.length === 1, 'rows=' + refillRows.length)
 
   // ---- 5b: a partial chain must not burn the latch ---------------------------
-  // The list can know the session while its parent's row is still missing
-  // (flattenLineage degrades the orphan to a root row). That state must
-  // stay unresolved, so the reveal applies when the ancestor lands.
+  // The list can know the session while its parent's row is still missing:
+  // the drawn tree then roots at the highest known ancestor (or, for a bare
+  // orphan, renders the loading placeholder instead of the session's own
+  // row). Either way the state must stay unresolved, so the reveal applies
+  // when the missing ancestors land.
   const byIdPart = {
     leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: false },
   }
@@ -643,15 +645,6 @@ async function main() {
   childrenOf(partpill)[0].props.onClick()
   const partRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, partProps)))
   A('a partial chain draws only the lone row unresolved', partRows.length === 1, 'rows=' + partRows.length)
-  const byIdFull = {
-    top: { id: 'top', displayTitle: 'top', origin: 'main', running: false },
-    mid: { id: 'mid', displayTitle: 'mid', origin: 'subagent', parentId: 'top', running: false },
-    leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: false },
-  }
-  const fullRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, { sessionId: 'leaf', useSessions: (selector) => selector({ byId: byIdFull, projectionsBySession: {} }) })))
-  A('the reveal applies when the ancestor lands', fullRows.length === 2, 'rows=' + fullRows.length)
-  A('the late-landing current row is marked',
-    all((row) => row.props['data-mfx-tree-current'] === '1', fullRows).length === 1)
 
   // and the shape that motivated the latch: a SUBAGENT-rooted multi-row
   // chain (mid known, its true root top still absent) is multi-row but not
@@ -677,6 +670,17 @@ async function main() {
     subFullRows.length === 2, 'rows=' + subFullRows.length)
   A('the subagent-rooted current row is marked',
     all((row) => row.props['data-mfx-tree-current'] === '1', subFullRows).length === 1)
+
+  // finally the already-rooted completion: top lands and the reveal holds
+  const byIdFull = {
+    top: { id: 'top', displayTitle: 'top', origin: 'main', running: false },
+    mid: { id: 'mid', displayTitle: 'mid', origin: 'subagent', parentId: 'top', running: false },
+    leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: false },
+  }
+  const fullRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, { sessionId: 'leaf', useSessions: (selector) => selector({ byId: byIdFull, projectionsBySession: {} }) })))
+  A('the reveal applies when the ancestor lands', fullRows.length === 2, 'rows=' + fullRows.length)
+  A('the late-landing current row is marked',
+    all((row) => row.props['data-mfx-tree-current'] === '1', fullRows).length === 1)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
