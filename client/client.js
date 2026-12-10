@@ -3642,6 +3642,21 @@ function mfxTr(hans, hant, en) {
 				var reviveResult = reviveResultPair[0];
 				var setReviveResult = reviveResultPair[1];
 
+				// Escape closes the revive dialog. A keydown handler on the overlay
+				// div never fires (focus stays on the trigger button outside it),
+				// so this follows the sibling sheet's document-level pattern.
+				React.useEffect(function () {
+					if (reviveList === null) return undefined;
+					var onKey = function (e) {
+						if (e.key !== "Escape") return
+						setReviveList(null)
+						setReviveSel({})
+						setReviveResult(null)
+					}
+					document.addEventListener("keydown", onKey)
+					return function () { document.removeEventListener("keydown", onKey) }
+				}, [reviveList]);
+
 				function fetchReviveList() {
 					if (busy || runLatch) return;
 					runLatch = true;
@@ -4180,7 +4195,6 @@ function mfxTr(hans, hant, en) {
 						? h("div", {
 							role: "dialog", "aria-modal": "true",
 								"aria-label": cmT("批量唤醒会话", "批量喚醒會話", "Batch revive sessions"),
-								onKeyDown: function (e) { if (e.key === "Escape") { setReviveList(null); setReviveSel({}); setReviveResult(null); } },
 							style: {
 								position: "fixed", inset: 0, zIndex: 60,
 								background: "rgba(0,0,0,0.4)",

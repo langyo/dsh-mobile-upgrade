@@ -4777,6 +4777,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const engineL2 = installConversationMode(ctxL, ctxL.logger(), () => CFG,
     { appendPluginRecord: hostAppendPluginRecord })
   const clientSrcL = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostSrcL = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
   const list = await engineL2.sessionList()
   A('T110 the confirmation window renders as a sub-level dialog with status dots and titles',
     /role:\s*"dialog"\s*,\s*"aria-modal"\s*:\s*"true"/.test(clientSrcL)
@@ -4784,7 +4785,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && /session\.state === 'waiting' \? MFX_WARN/.test(clientSrcL)
       && /session\.state === 'error' \? MFX_ERROR/.test(clientSrcL)
       && /session\.title/.test(clientSrcL)
-      && /reviveSel\[session\.id\] === true/.test(clientSrcL),
+      && /reviveSel\[session\.id\] === true/.test(clientSrcL)
+      && /document\.addEventListener\("keydown"/.test(clientSrcL)
+      && /e\.key !== "Escape"/.test(clientSrcL),
     'dialog + dot colors + titles + selection wiring')
   A('T110 the session list is non-subagent, newest first',
     list.ok === true && list.sessions.length === 2
@@ -4831,6 +4834,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   }
   const engineO = installConversationMode(ctxO, ctxO.logger(), () => CFG,
     { appendPluginRecord: hostAppendPluginRecord })
+  const hostSrcL = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
   const listO = await engineO.sessionList()
   A('T111 the session list sorts a reversed corpus newest-first',
     listO.ok === true && listO.sessions.length === 2
@@ -4880,8 +4884,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const bad = await engineF2.sessionList()
   void bad
   A('T111 the sessions route failure carries the sessions collection',
-    listF.ok === false || Array.isArray(listF.sessions),
-    JSON.stringify(listF))
+    /engine-unavailable', sessions: \[\] \}\)\)/.test(hostSrcL),
+    'route fallback carries sessions: []')
   engineF2.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
