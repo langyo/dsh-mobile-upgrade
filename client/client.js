@@ -4211,7 +4211,10 @@ function mfxTr(hans, hant, en) {
 									// The status dot uses the host's own vocabulary and
 									// alias colors: running = dark, waiting = warn
 									// (yellow), error = red, done/idle = success (blue).
-									var dotColor = mfxJobColor(session.state);
+									var dotColor = session.state === 'running' ? MFX_RUNNING
+										: session.state === 'waiting' ? MFX_WARN
+										: session.state === 'error' ? MFX_ERROR
+										: MFX_IDLE;
 									var stateLabel = {
 										running: "运行中", waiting: "等待回话", error: "异常中断",
 										done: "已结束", idle: "空闲",
