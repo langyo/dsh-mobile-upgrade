@@ -5868,6 +5868,63 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionQueryFace = undefined
 }
 
+// T141: the aborted end-kind is a named failure too. An immediate reject
+// (`turn/end{aborted}` inside the watch window) ran nothing the operator
+// cares about — counting it as 已开始工作 is the same flattery as counting
+// an `error` (T135 covers that shape; this covers its aborted twin).
+{
+  const abortedEngine = (() => {
+    const agentsAB = new Map()
+    sessionQueryFace = {
+      listSessions: async () => [],
+      readSession: async (id) => ({ session: { id }, events: [] }),
+    }
+    sessionControllerFace = {
+      resolveAgent: async (id) => {
+        const agent = privateAgent(id, { provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+        agent.session.log = agent.session.__events
+        agent.status = 'idle'
+        agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+        agent.followup = () => {
+          agent.status = 'running'
+          queueMicrotask(() => {
+            agent.session.append('turn/start', { turn: 5 })
+            agent.session.append('turn/end', { turn: 5, reason: { kind: 'aborted' } })
+            agent.status = 'idle'
+          })
+        }
+        agentsAB.set(id, agent)
+        return { agent }
+      },
+    }
+    const ctxAB = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => agentsAB.get(id), list: () => [...agentsAB.values()] }
+        if (n === 'sessionQuery') return sessionQueryFace
+        if (n === 'sessionController') return sessionControllerFace
+        return undefined
+      },
+      on: (k, fn) => { on(ctxAB, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxAB.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    return installConversationMode(ctxAB, ctxAB.logger(), () => CFG,
+      { appendPluginRecord: hostAppendPluginRecord })
+  })()
+  const aborted = await abortedEngine.reviveByIds(['abort-141'])
+  A('T141 a turn that dies aborted inside the watch window is not started work',
+    aborted.results.length === 1
+      && aborted.results[0].ok === false
+      && aborted.results[0].started === false
+      && aborted.results[0].reason === 'aborted'
+      && aborted.revived === 0,
+    JSON.stringify(aborted))
+  abortedEngine.dispose()
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
