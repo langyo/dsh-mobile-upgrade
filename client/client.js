@@ -2716,6 +2716,11 @@ function mfxTr(hans, hant, en) {
 					branchBySessionRef.current[sessionId] = { set: {}, resolved: false };
 				}
 				var branchEntry = branchBySessionRef.current[sessionId];
+				// Known narrow edge, accepted: a chain that resolves shallow
+				// first (this session known, its parent's row still missing)
+				// keeps the shallow set — the ancestors' reveal is skipped
+				// for that session. flattenLineage degrades orphans to root
+				// rows, so the drawn tree stays correct either way.
 				if (lineage.length > 1 && !branchEntry.resolved) {
 					var seeded = branchEntry.set;
 					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {

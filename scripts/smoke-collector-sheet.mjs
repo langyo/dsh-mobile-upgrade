@@ -404,6 +404,16 @@ async function main() {
   A('the counts chip names the pair for assistive tech',
     typeof chip.props['aria-label'] === 'string' && chip.props['aria-label'].indexOf('1 / 6 agents') !== -1,
     chip.props['aria-label'])
+  // the pill's own accessible name overrides its subtree, so the folded
+  // pair must appear in it (section 11 has fed the jobs rows by then)
+  const namedTree = flatten(renderComponent(CollectorPill, props))
+  const namedPill = first((el) => el.props['data-mfx-collector'] !== undefined, namedTree)
+  const namedButton = namedPill === null ? null : childrenOf(namedPill)[0]
+  A('the pill accessible name carries the active/total pair',
+    namedButton !== null && typeof namedButton.props['aria-label'] === 'string'
+      && namedButton.props['aria-label'].indexOf('agents') !== -1
+      && namedButton.props['aria-label'].indexOf('jobs') !== -1,
+    namedButton === null ? 'pill missing' : namedButton.props['aria-label'])
 
   pill.props.onClick()
   tree = renderComponent(CollectorPill, props)
@@ -619,6 +629,29 @@ async function main() {
   const refillRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, coldLandedProps)))
   A('a transient list gap does not re-arm the reveal',
     refillRows.length === 1, 'rows=' + refillRows.length)
+
+  // ---- 5b: a partial chain must not burn the latch ---------------------------
+  // The list can know the session while its parent's row is still missing
+  // (flattenLineage degrades the orphan to a root row). That state must
+  // stay unresolved, so the reveal applies when the ancestor lands.
+  const byIdPart = {
+    leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: false },
+  }
+  const partProps = { sessionId: 'leaf', useSessions: (selector) => selector({ byId: byIdPart, projectionsBySession: {} }) }
+  tree = renderComponent(CollectorPill, props)
+  const partpill = first((el) => el.props['data-mfx-collector'] !== undefined, flatten(tree))
+  childrenOf(partpill)[0].props.onClick()
+  const partRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, partProps)))
+  A('a partial chain draws only the lone row unresolved', partRows.length === 1, 'rows=' + partRows.length)
+  const byIdFull = {
+    top: { id: 'top', displayTitle: 'top', origin: 'main', running: false },
+    mid: { id: 'mid', displayTitle: 'mid', origin: 'subagent', parentId: 'top', running: false },
+    leaf: { id: 'leaf', displayTitle: 'leaf', origin: 'subagent', parentId: 'mid', running: false },
+  }
+  const fullRows = all((el) => el.props['data-mfx-tree-row'] !== undefined, flatten(renderComponent(CollectorPill, { sessionId: 'leaf', useSessions: (selector) => selector({ byId: byIdFull, projectionsBySession: {} }) })))
+  A('the reveal applies when the ancestor lands', fullRows.length === 2, 'rows=' + fullRows.length)
+  A('the late-landing current row is marked',
+    all((row) => row.props['data-mfx-tree-current'] === '1', fullRows).length === 1)
 
   // ---- 5: recorded effects --------------------------------------------------
   // The tap above navigated, which closes the sheet — open it again, then
