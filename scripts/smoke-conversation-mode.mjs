@@ -6455,6 +6455,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     ren.ok === true && ren.title === '新标题' && renamed.length === 1
       && renamed[0].sessionId === 'hot-1' && renamed[0].title === '新标题',
     JSON.stringify(ren))
+  A('T150 a blank or non-string title is refused before the title face sees it',
+    (await engineV.renameSession('hot-1', '   ')).reason === 'empty title'
+      && (await engineV.renameSession('hot-1', 42)).reason === 'empty title'
+      && (await engineV.renameSession('hot-1', undefined)).reason === 'empty title'
+      && renamed.length === 1,
+    'blank/non-string titles must not reach controller.rename')
   const brief = await engineV.injectBrief('hot-2', '执行任务 X')
   A('T150 brief injection lands as a user turn on the named conversation',
     brief.ok === true && (agentsW2.get('hot-2')?.followed?.length ?? 0) === 1
@@ -6464,8 +6470,6 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T150 empty brief text is refused',
     empty.ok === false && empty.reason === 'empty text',
     JSON.stringify(empty))
-  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
-  void clientSrc
   engineV.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
