@@ -2403,7 +2403,7 @@ function mfxTr(hans, hant, en) {
 			// active number is green while it is non-zero (grey at zero —
 			// an idle family must not shout), the total stays plain, and the
 			// blinking dot keeps meaning "this segment has life in it".
-			function mfxCountsChip(rootStats, liveJobs, jobsTotal) {
+			function mfxChipSegs(rootStats, liveJobs, jobsTotal) {
 				var segs = [];
 				if (rootStats.count > 0) {
 					segs.push({
@@ -2418,6 +2418,11 @@ function mfxTr(hans, hant, en) {
 						label: mfxT("任务", "任務", " jobs")
 					});
 				}
+				return segs;
+			}
+
+			function mfxCountsChip(rootStats, liveJobs, jobsTotal) {
+				var segs = mfxChipSegs(rootStats, liveJobs, jobsTotal);
 				if (segs.length === 0) return null;
 				var kids = [];
 				for (var i = 0; i < segs.length; i++) {
@@ -2689,28 +2694,29 @@ function mfxTr(hans, hant, en) {
 				var currentTitle = (byId[sessionId] && byId[sessionId].displayTitle) || sessionId;
 
 				// A tree that lists the family but not your place in it only
-				// answers half the question. The FIRST resolved render for a
-				// session — the first time it appears with its chain known —
-				// seeds the branch set with every ANCESTOR branch between
-				// the family root and this session (its parent's branch
-				// included, its own children not), so the row you are
-				// standing on is on screen without hunting for it. The
+				// answers half the question. The first render whose chain
+				// carries ancestors (length > 1: the session itself plus a
+				// parent) seeds the branch set with every ANCESTOR branch
+				// between the family root and this session (its parent's
+				// branch included, its own children not), so the row you
+				// are standing on is on screen without hunting for it. The
 				// branch sets live in a per-session map: leaving a session
 				// and coming back restores exactly the set you left, a
 				// manual collapse sticks for the life of the mount, and a
 				// transient list gap (empty lineage — the state list-sync
-				// recovery routinely produces) keeps the set untouched, so
-				// neither the gap nor the refill re-seeds. Every session
-				// gets its own entry on first sight (even before the list
-				// resolves), so a branch tap during a gap mutates an entry
-				// that persists instead of a throwaway shared object.
+				// recovery routinely produces) or a partial chain (the
+				// session known, its parent not yet) keeps the entry
+				// unresolved, so the reveal still applies when the chain
+				// lands. Every session gets its own entry on first sight,
+				// so a branch tap during a gap mutates an entry that
+				// persists instead of a throwaway shared object.
 				var branchBySessionRef = React.useRef(null);
 				if (branchBySessionRef.current === null) branchBySessionRef.current = {};
 				if (branchBySessionRef.current[sessionId] === undefined) {
 					branchBySessionRef.current[sessionId] = { set: {}, resolved: false };
 				}
 				var branchEntry = branchBySessionRef.current[sessionId];
-				if (lineage.length > 0 && !branchEntry.resolved) {
+				if (lineage.length > 1 && !branchEntry.resolved) {
 					var seeded = branchEntry.set;
 					for (var reveal = 1; reveal < lineage.length - 1; reveal++) {
 						seeded[lineage[reveal].id] = 1;
@@ -3334,7 +3340,19 @@ function mfxTr(hans, hant, en) {
 							type: "button",
 							onClick: openSheet,
 							"aria-expanded": open,
-							"aria-label": mfxT("查看会话层级、子代理与后台任务", "檢視會話層級、子代理與背景任務", "View the session lineage, subagents and background jobs"),
+							"aria-label": (function () {
+							// the chip's visible pair is invisible to AT (the
+							// pill's own label overrides its subtree), so fold
+							// it into the pill's name
+							var base = mfxT("查看会话层级、子代理与后台任务", "檢視會話層級、子代理與背景任務", "View the session lineage, subagents and background jobs");
+							var segs = mfxChipSegs(rootStats, liveJobs, jobs.length);
+							if (segs.length === 0) return base;
+							var names = [];
+							for (var si = 0; si < segs.length; si++) {
+								names.push(segs[si].active + mfxT(" / ", " / ", " / ") + segs[si].total + segs[si].label);
+							}
+							return base + mfxT(" — ", " — ", " — ") + names.join(mfxT("，", "，", ", "));
+						})(),
 							style: {
 								flex: "1 1 auto", minWidth: 0, display: "flex", alignItems: "center",
 								gap: "8px", height: "30px", padding: "0 10px", borderRadius: "9px",

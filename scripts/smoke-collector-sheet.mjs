@@ -404,9 +404,6 @@ async function main() {
   A('the counts chip names the pair for assistive tech',
     typeof chip.props['aria-label'] === 'string' && chip.props['aria-label'].indexOf('1 / 6 agents') !== -1,
     chip.props['aria-label'])
-  A('the counts chip names the pair for assistive tech',
-    typeof chip.props['aria-label'] === 'string' && chip.props['aria-label'].indexOf('1 / 6 agents') !== -1,
-    chip.props['aria-label'])
 
   pill.props.onClick()
   tree = renderComponent(CollectorPill, props)
