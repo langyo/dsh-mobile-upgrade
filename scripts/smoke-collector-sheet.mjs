@@ -319,6 +319,15 @@ const store = { byId, projectionsBySession: {} }
 const opened = []
 const seatCalls = []
 const workspace = { openSession: (id) => { opened.push(id) } }
+// jobs feed lives on its own family-less session ('jobby') so no other
+// scenario's chip picks it up
+const jobsState = {
+  listeners: [],
+  rowsMap: {},
+  getSnapshot: () => ({ rows: jobsState.rowsMap }),
+  subscribe(fn) { jobsState.listeners.push(fn); return () => { const at = jobsState.listeners.indexOf(fn); if (at >= 0) jobsState.listeners.splice(at, 1) } },
+  emit() { for (const fn of jobsState.listeners.slice()) fn() },
+}
 const sessions = {
   subagentAddress: () => null,
   setSubagentCatalogOpen(pid, value) { seatCalls.push([pid, value]) },
@@ -333,7 +342,11 @@ const ctx = {
     register(options, component) { registered.set(options.id, component); return options },
   },
   sessions,
-  get(name) { return name === 'uiWorkspace' ? workspace : undefined },
+  get(name) {
+    if (name === 'uiWorkspace') return workspace
+    if (name === 'jobs') return { state: jobsState }
+    return undefined
+  },
 }
 
 async function main() {
@@ -378,7 +391,8 @@ async function main() {
   const chipTotal = first((el) => el.props['data-mfx-count-total'] !== undefined, flatten(chipSegs[0]))
   A('the active count is green while something runs',
     chipActive !== undefined && chipActive.props.children === '1' && chipActive.props.style.color === '#34a853')
-  A('the total count stays plain', chipTotal !== undefined && chipTotal.props.children === '6')
+  A('the total count stays plain',
+    chipTotal !== undefined && chipTotal.props.children === '6' && chipTotal.props.style === undefined)
 
   pill.props.onClick()
   tree = renderComponent(CollectorPill, props)
@@ -608,7 +622,7 @@ async function main() {
   // ---- 6: a one-child family draws no hanging vertical ----------------------
   const byId3 = {
     root: { id: 'root', displayTitle: 'root', origin: 'main', running: false },
-    solo: { id: 'solo', displayTitle: 'solo', origin: 'subagent', parentId: 'root', running: true },
+    solo: { id: 'solo', displayTitle: 'solo', origin: 'subagent', parentId: 'root', running: false },
   }
   const soloProps = { sessionId: 'solo', useSessions: (selector) => selector({ byId: byId3, projectionsBySession: {} }) }
   // the replay above closed the sheet (the session-switch effect runs on
@@ -735,6 +749,45 @@ async function main() {
   A('and the drain closes it on the switch',
     seatCalls.some(([pid, value]) => pid === 'p' && value === false),
     JSON.stringify(seatCalls))
+
+  // ---- 10: the chip's quiet states ------------------------------------------
+  // zero-active: the active number goes grey (inherit + .6) instead of
+  // shouting green, and the total carries no style of its own
+  const soloChip = first((el) => el.props['data-mfx-counts'] !== undefined, flatten(renderComponent(CollectorPill, soloProps)))
+  const soloActive = first((el) => el.props['data-mfx-count-active'] !== undefined, flatten(soloChip))
+  A('a zero-active chip goes grey instead of shouting',
+    soloActive !== null && soloActive.props.children === '0'
+      && soloActive.props.style.color === 'inherit'
+      && soloActive.props.style.opacity === '.6',
+    soloActive ? JSON.stringify(soloActive.props.style) : 'active missing')
+  const soloTotal = first((el) => el.props['data-mfx-count-total'] !== undefined, flatten(soloChip))
+  A('the solo total carries no style of its own', soloTotal !== null && soloTotal.props.style === undefined)
+
+  // collapsing a tap-opened ready branch closes its seat immediately
+  childrenOf(tapRows[0])[2].props.onClick()
+  A('collapsing the branch closes its seat right away',
+    seatCalls.some(([pid, value]) => pid === 'p' && value === false),
+    JSON.stringify(seatCalls))
+
+  // ---- 11: the jobs segment ---------------------------------------------------
+  // The jobs subscription is mount-only and its selector closes over the
+  // mounted session — so the honest way to test the jobs segment is to feed
+  // rows for the MOUNTED session and emit, exactly as the host does when a
+  // background job starts in the session you are looking at.
+  jobsState.rowsMap['s-b1'] = [
+    { id: 'j1', kind: 'bash', label: 'sleep 90', status: 'running', startedAt: 1_000_000_000_000 - 60_000 },
+    { id: 'j2', kind: 'bash', label: 'sleep 30', status: 'running', startedAt: 1_000_000_000_000 - 5_000 },
+    { id: 'j3', kind: 'bash', label: 'finished', status: 'completed', startedAt: 1_000_000_000_000 - 90_000, finishedAt: 1_000_000_000_000 - 30_000 },
+  ]
+  jobsState.emit()
+  const jobChip = first((el) => el.props['data-mfx-counts'] !== undefined, flatten(renderComponent(CollectorPill, props)))
+  const jobSegs = all((el) => el.props['data-mfx-count-seg'] !== undefined, flatten(jobChip))
+  A('the chip grows a jobs segment reading active/total',
+    jobSegs.length === 2 && jobSegs[1].props['data-mfx-count-seg'] === '2/3',
+    jobSegs.map((el) => el.props['data-mfx-count-seg']).join(',') || 'none')
+  const jobActive = first((el) => el.props['data-mfx-count-active'] !== undefined, flatten(jobSegs[1]))
+  A('the jobs active count is green while jobs run',
+    jobActive !== null && jobActive.props.children === '2' && jobActive.props.style.color === '#34a853')
 }
 main().then(() => {
   console.log(failures === 0 ? '\ncollector sheet: all assertions passed' : '\ncollector sheet: ' + failures + ' failure(s)')
