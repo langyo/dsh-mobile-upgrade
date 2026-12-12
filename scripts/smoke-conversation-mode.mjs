@@ -6597,6 +6597,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // Statement-level wiring is checked on comment-stripped source so a `//` in
   // front of a line cannot keep the string alive.
   const codeOnly = clientSrc.replace(/^[ \t]*\/\/.*$/gm, '')
+  // The same string value whether the source spelled it with single or double
+  // quotes: only the characters inside the quotes are the contract.
+  const codeFlat = codeOnly.replace(/\\"/g, '"')
   const open = 'hstyle.textContent = ['
   const from = clientSrc.indexOf(open)
   const to = clientSrc.indexOf('].join("\\n")', from)
@@ -6606,6 +6609,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const css = new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))()
     .join('\n')
     .replace(/\/\*[\s\S]*?\*\//g, '')
+    // Spelling is not identity: attribute-value quotes, spaces around the
+    // attribute operator and around an important flag are CSS syntax, not meaning.
+    .replace(/!\s+important/g, '!important')
+    .replace(/\[\s*([a-z-]+)\s*([*^$|]?)\s*=\s*([^"'\]\s]+)\]/gi, '[$1$2="$3"]')
   const matchBrace = (text, brace) => {
     let depth = 0
     for (let index = brace; index < text.length; index += 1) {
@@ -6672,18 +6679,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 the narrow-screen hide covers only the header row',
     merged(rowBlocks.filter(insideNarrow)).get('display') === 'none',
     'the block hides the header row; the slash menu keeps its own line')
-  // A crumbs selector is any selector that mentions the class fragment, in any
-  // CSS spelling (quoted or not, attribute or class). Each occurrence must sit
-  // under the header scope, or the slash menu's row is restyled again.
-  // The match starts at the selector itself; what makes it scoped is the
-  // header ancestor written immediately in front of it.
-  const SCOPE = 'header[data-window-drag] '
-  const crumbsAt = []
-  for (const match of css.matchAll(/nav\[(?:class|class\*|class\^|class\$|class\|=)?=?["']?_crumbs["']?\]/g)) crumbsAt.push(match.index)
-  const unscoped = crumbsAt.filter((at) => css.slice(Math.max(0, at - SCOPE.length), at) !== SCOPE)
+  // A rule that touches the crumbs row — in any CSS spelling of the class
+  // fragment (singular, quoted or not, spaced operator, upper-case tag) — must
+  // sit under the header scope, or the slash menu's row is restyled again.
+  // Every selector of this stylesheet ends its own line with "{".
+  const normal = (text) => text.replace(/["']/g, '').replace(/\s+/g, ' ').toLowerCase()
+  const selectors = (css.match(/^[^{}]*\{/gm) || []).map((selector) => selector.slice(0, -1))
+  const touching = selectors.filter((selector) => normal(selector).includes('crumb'))
+  const unscoped = touching.filter((selector) => !normal(selector).includes('header[data-window-drag]'))
   A('T151 every crumbs selector is scoped to the header',
-    crumbsAt.length > 0 && unscoped.length === 0,
-    JSON.stringify({ found: crumbsAt.length, unscoped }))
+    touching.length > 0 && unscoped.length === 0,
+    JSON.stringify({ found: touching.length, unscoped }))
 
   const crumb = merged(bodies(CRUMBS + ' [class*="_crumb"]'))
   // The current session is the LAST segment: a crumbCurrent span on a root
@@ -6836,7 +6842,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     }
     const api = new Function(
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
-      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
+      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, warn: warnMissingCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
     )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
       (fn) => {
         if (options.rafThrows === true) throw new Error('no frames')
@@ -6845,7 +6851,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
         return frames.length
       },
       {
-        setTimeout: (fn) => timers.push(fn),
+        // The requested delay is part of the contract: the clock moves by it.
+        setTimeout: (fn, ms) => timers.push({ fn, ms: Number(ms) || 0 }),
         addEventListener: (type, callback) => { (windowListeners[type] = windowListeners[type] || []).push(callback) },
         removeEventListener: (type, callback) => {
           const list = windowListeners[type] || []
@@ -6858,8 +6865,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     try { api.schedule() } catch (error) { bootError = String(error).slice(0, 120) }
     const drain = (count = 12) => {
       for (let round = 0; round < count && timers.length > 0; round += 1) {
-        clock += 120
-        timers.shift()()
+        const job = timers.shift()
+        clock += job.ms
+        job.fn()
       }
     }
     drain(rounds)
@@ -6999,6 +7007,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'a header whose row is still mounting is not a renamed class')
   patient.drain()
   A('T151 the rename diagnostic fires once the budget is spent', patient.infos.length === 1, JSON.stringify(patient.infos))
+  const warnedDirectly = { row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' }, slot: null }
+  const directWarn = bootWiring(warnedDirectly, 0)
+  directWarn.api.warn()
+  directWarn.api.warn()
+  A('T151 the diagnostic itself stays silent on a page without a conversation',
+    directWarn.infos.length === 0, JSON.stringify(directWarn.infos))
   const blank = bootWiring({ row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' } })
   A('T151 the hero screen is not a renamed class',
     blank.infos.length === 0,
@@ -7076,10 +7090,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 a row that unmounted with its session raises no rename alarm',
     unmounted.infos.length === 0, JSON.stringify(unmounted.infos))
   A('T151 the click shim is scoped to the header too',
-    /target\.closest\('header\[data-window-drag\] nav\[class\*="_crumbs"\]'\)/.test(codeOnly),
+    /target\.closest\(['"]header\[data-window-drag\] nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
     'the shim is the other half of the scope fix')
   A('T151 the unscoped locator is gone from the click shim',
-    !/closest\('nav\[class\*="_crumbs"\]'\)/.test(codeOnly),
+    !/closest\(['"]nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
     'a bare locator here would walk into the slash menu row')
   A('T151 the glyph rules stay outside the narrow-screen block',
     bodies(CRUMBS + '::-webkit-scrollbar').every((block) => !insideNarrow(block))
@@ -7100,6 +7114,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   noRoHolder.row.scrollLeft = 120
   noRo.windowListeners.resize[0]()
   A('T151 the window fallback re-pins a following row', noRoHolder.row.scrollLeft === maxOf(noRoHolder.row))
+  noRoHolder.row.scrollLeft = 50
+  noRoHolder.row.listeners.scroll()
+  noRo.windowListeners.resize[0]()
+  A('T151 without ResizeObserver a window resize still leaves a reader who scrolled back alone',
+    noRoHolder.row.scrollLeft === 50, String(noRoHolder.row.scrollLeft))
   const nearEndHolder = { row: makeRow(600, 300, 0, true), header: {} }
   const nearEnd = bootWiring(nearEndHolder)
   const nearEndRow = nearEndHolder.row
@@ -7120,9 +7139,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     [bodyWatcher, navWatcher].every((watcher) => watcher.targets.every((target) => target.options === undefined
       || (target.options.attributes !== true && target.options.attributeFilter === undefined))),
     'a watcher that fires on every class change would rebuild the pin far more often than it needs to')
-  const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*'([^']+)'/)
+  const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*(['"])(.*?)\1\s*;/)
+  const selectorValue = selectorDecl === null ? '' : selectorDecl[2].replace(/\\"/g, '"')
   A('T151 the stylesheet and the scroll pin share one selector',
-    selectorDecl !== null && selectorDecl[1] === CRUMBS,
+    selectorDecl !== null && selectorValue === CRUMBS,
     'a second copy would let the scope drift between style and script')
   A('T151 adoption looks the row up by the shared selector',
     /document\.querySelector\(\s*MFX_CRUMBS_SELECTOR\s*\)/.test(codeOnly),
