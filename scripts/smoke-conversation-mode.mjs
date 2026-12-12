@@ -6672,13 +6672,24 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 the narrow-screen hide covers only the header row',
     merged(rowBlocks.filter(insideNarrow)).get('display') === 'none',
     'the block hides the header row; the slash menu keeps its own line')
-  const occurrences = css.split('nav[class*="_crumbs"]').length - 1
-  const scoped = css.split(CRUMBS).length - 1
+  // A crumbs selector is any selector that mentions the class fragment, in any
+  // CSS spelling (quoted or not, attribute or class). Each occurrence must sit
+  // under the header scope, or the slash menu's row is restyled again.
+  // The match starts at the selector itself; what makes it scoped is the
+  // header ancestor written immediately in front of it.
+  const SCOPE = 'header[data-window-drag] '
+  const crumbsAt = []
+  for (const match of css.matchAll(/nav\[(?:class|class\*|class\^|class\$|class\|=)?=?["']?_crumbs["']?\]/g)) crumbsAt.push(match.index)
+  const unscoped = crumbsAt.filter((at) => css.slice(Math.max(0, at - SCOPE.length), at) !== SCOPE)
   A('T151 every crumbs selector is scoped to the header',
-    occurrences > 0 && scoped === occurrences,
-    'the input-trigger menu renders nav._crumbs too: unscoped rules restyle its row')
+    crumbsAt.length > 0 && unscoped.length === 0,
+    JSON.stringify({ found: crumbsAt.length, unscoped }))
+
   const crumb = merged(bodies(CRUMBS + ' [class*="_crumb"]'))
-  const current = merged(bodies(CRUMBS + ' [class*="_crumbCurrent"]'))
+  // The current session is the LAST segment: a crumbCurrent span on a root
+  // session, or a lineage chip with no _crumb* class on a child. Freeze that
+  // segment, never a class inside it.
+  const current = merged(bodies(CRUMBS + ' > [class*="_crumbSeg"]:last-child'))
   A('T151 a crumb never wraps, and only the current one refuses to shrink',
     row.get('min-width') === '0'
       && crumb.get('white-space') === 'nowrap'

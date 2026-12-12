@@ -2335,13 +2335,15 @@ function mfxTr(hans, hant, en) {
 				// min-width: 0 on the row and nowrap on the crumb; repeating them guards
 				// against the host dropping either, it is not a behaviour change.
 				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { white-space: nowrap !important; }",
-				// Only the CURRENT crumb stops shrinking. Making every crumb keep its
+				// Only the LAST segment stops shrinking. Making every crumb keep its
 				// natural width overflows a row the Host fits by compressing ancestors
 				// (it squeezes each to ~20–40px), and with the scrollbar hidden a mouse
 				// user could no longer reach them: a fix for one end that breaks the
-				// other. Pinning only this one keeps the ancestors on screen and still
-				// guarantees the session you are on stays readable.
-				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumbCurrent\"] { flex: 0 0 auto !important; min-width: 0 !important; }",
+				// other. The last segment is the session you are on, whatever the Host
+				// renders there: a crumbCurrent span on a root session, or the lineage
+				// chip the subagent plugin mounts for a child (which carries no
+				// _crumb* class of its own, so a class-based rule would miss it).
+				"header[data-window-drag] nav[class*=\"_crumbs\"] > [class*=\"_crumbSeg\"]:last-child { flex: 0 0 auto !important; min-width: 0 !important; }",
 				"@media (max-width: 1023px) {",
 				// The host's own header chips fold away; the collector pill
 				// (data-mfx-collector on its root) takes the whole row. The
@@ -2373,8 +2375,8 @@ function mfxTr(hans, hant, en) {
 			].join("\n");
 			document.head.appendChild(hstyle);
 
-			// One selector, shared by the stylesheet above and the scroll pin below,
-			// so the two cannot drift apart.
+			// The scroll pin's selector. The stylesheet above spells the same scope
+			// out in its own rule text; a test pins the two together.
 			var MFX_CRUMBS_SELECTOR = 'header[data-window-drag] nav[class*="_crumbs"]';
 			var headerCrumbs = null;
 			var headerCrumbObserver = null;
