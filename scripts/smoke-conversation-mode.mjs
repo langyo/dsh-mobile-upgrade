@@ -6612,7 +6612,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     // Spelling is not identity: attribute-value quotes, spaces around the
     // attribute operator and around an important flag are CSS syntax, not meaning.
     .replace(/!\s+important/g, '!important')
+    .replace(/=\s*'([^']*)'/g, '="$1"')
     .replace(/\[\s*([a-z-]+)\s*([*^$|]?)\s*=\s*([^"'\]\s]+)\]/gi, '[$1$2="$3"]')
+  // Quotes, runs of whitespace and letter case are spelling, not meaning.
+  const normal = (text) => text.replace(/["']/g, '').replace(/\s+/g, ' ').toLowerCase()
   const matchBrace = (text, brace) => {
     let depth = 0
     for (let index = brace; index < text.length; index += 1) {
@@ -6627,22 +6630,23 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
     'the block boundaries are what splits "wide" from "narrow"')
   const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]'
-  /** Every block whose selector is exactly `selector`, in document order. */
-  const bodies = (selector) => {
-    const found = []
-    let cursor = 0
-    for (;;) {
-      const at = css.indexOf(selector, cursor)
-      if (at === -1) return found
-      cursor = at + selector.length
-      const brace = css.indexOf('{', cursor)
-      if (brace === -1) return found
-      if (css.slice(cursor, brace).trim() !== '') continue
-      const end = matchBrace(css, brace)
-      if (end === -1) return found
-      found.push({ at, body: css.slice(brace + 1, end) })
-    }
+  // Every leaf rule with the offset of its "{". Matching is by what a
+  // selector can hit, not by how it is spelled: quotes, spacing, case and an
+  // extra [aria-label] do not change the target.
+  const leafRulesAll = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map((match) => ({ selector: normal(match[1]).trim(), at: match.index + match[1].length, body: match[2] }))
+  const inNarrow = (rule) => mediaAt !== -1 && rule.at > mediaAt && rule.at < mediaEnd
+  // A selector member, with the attributes that do not change the target
+  // taken off and a wrapping :is() opened up.
+  const bare = (member) => {
+    let text = member.replace(/\[aria-label\]/g, '').trim()
+    while (/^:is\(.*\)$/.test(text)) text = text.slice(4, -1).trim()
+    return text
   }
+  const members = (rule) => rule.selector.split(',').map(bare)
+  const rulesEnding = (tail) => leafRulesAll.filter((rule) => members(rule).some((member) => tail.test(member)))
+  /** Rules whose selector ends with the crumbs nav itself (no pseudo, no descendant). */
+  const ROW_TAIL = /nav\[[^\]]*crumbs[^\]]*\]$/
   const declarations = (body) => body
     .replace(/!important/g, '')
     .split(';')
@@ -6659,8 +6663,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     }
     return map
   }
-  const insideNarrow = (block) => mediaAt !== -1 && block.at > mediaAt && block.at < mediaEnd
-  const rowBlocks = bodies(CRUMBS)
+  const rowBlocks = rulesEnding(ROW_TAIL).map((rule) => ({ at: rule.at, body: rule.body, narrow: inNarrow(rule) }))
+  const insideNarrow = (block) => block.narrow === true
   const row = merged(rowBlocks.filter((block) => !insideNarrow(block)))
   A('T151 the effective crumbs row rule scrolls and keeps its scrollbar out',
     row.get('overflow-x') === 'auto'
@@ -6674,7 +6678,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     rowBlocks.some((block) => !insideNarrow(block)),
     'inside that block the row is display:none, so a rule moved there never runs')
   A('T151 the webkit scrollbar is hidden too',
-    merged(bodies(CRUMBS + '::-webkit-scrollbar')).get('display') === 'none',
+    merged(rulesEnding(/nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/).filter((rule) => !inNarrow(rule))).get('display') === 'none',
     'Chromium/WebKit hide it here; Firefox uses scrollbar-width')
   A('T151 the narrow-screen hide covers only the header row',
     merged(rowBlocks.filter(insideNarrow)).get('display') === 'none',
@@ -6683,19 +6687,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // fragment (singular, quoted or not, spaced operator, upper-case tag) — must
   // sit under the header scope, or the slash menu's row is restyled again.
   // Every selector of this stylesheet ends its own line with "{".
-  const normal = (text) => text.replace(/["']/g, '').replace(/\s+/g, ' ').toLowerCase()
-  const selectors = (css.match(/^[^{}]*\{/gm) || []).map((selector) => selector.slice(0, -1))
-  const touching = selectors.filter((selector) => normal(selector).includes('crumb'))
-  const unscoped = touching.filter((selector) => !normal(selector).includes('header[data-window-drag]'))
+  const touching = leafRulesAll.flatMap((rule) => rule.selector.split(',')).filter((member) => member.includes('crumb'))
+  const unscoped = touching.filter((member) => !member.includes('header[data-window-drag]'))
   A('T151 every crumbs selector is scoped to the header',
     touching.length > 0 && unscoped.length === 0,
     JSON.stringify({ found: touching.length, unscoped }))
 
-  const crumb = merged(bodies(CRUMBS + ' [class*="_crumb"]'))
+  const crumb = merged(rulesEnding(/\[class\*=_crumb\]$/))
   // The current session is the LAST segment: a crumbCurrent span on a root
   // session, or a lineage chip with no _crumb* class on a child. Freeze that
   // segment, never a class inside it.
-  const current = merged(bodies(CRUMBS + ' > :last-child'))
+  const current = merged(rulesEnding(/\[class\*=_crumbs\]\s*>\s*:last-child$/))
   A('T151 a crumb never wraps, and only the current one refuses to shrink',
     row.get('min-width') === '0'
       && crumb.get('white-space') === 'nowrap'
@@ -6836,12 +6838,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       disconnect() { this.disconnected = true }
     }
     const body = {}
+    const defaultSlot = {}
     const doc = {
       querySelector(selector) {
         if (selector === 'header[data-window-drag]') return holder.header
         if (selector.includes('data-slot')) {
         return selector === 'header[data-window-drag] [data-slot="conversation.session.header.actions"]'
-          ? (holder.slot === undefined ? {} : holder.slot) : null
+          ? (holder.slot === undefined ? defaultSlot : holder.slot) : null
       }
         if (selector.includes('_crumbs')) {
           // An unscoped lookup must NOT find the row: the slash menu owns one too.
@@ -7002,6 +7005,20 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   afterHero.drain()
   A('T151 the fresh budget still fires when the row really is missing',
     afterHero.infos.length === 1, JSON.stringify(afterHero.infos.length))
+  // The wait belongs to the conversation on screen: the next session must
+  // start its own even when no lookup ran on the page in between.
+  const switching = { row: null, header: {}, slot: {} }
+  const midRun = bootWiring(switching, 0)
+  midRun.drain(5)
+  switching.header = { className: 'wSkVaW_header wSkVaW_headerBlank' }
+  switching.slot = null
+  switching.header = {}
+  switching.slot = {}
+  midRun.drain(6)
+  A('T151 the next session starts its own mount budget with no lookup in between',
+    midRun.infos.length === 0, JSON.stringify(midRun.infos))
+  midRun.drain()
+  A('T151 and that fresh budget still ends in one diagnostic', midRun.infos.length === 1, JSON.stringify(midRun.infos.length))
   const renamedHolder = { row: null, header: {} }
   const renamed = bootWiring(renamedHolder)
   A('T151 a missing row with a header on screen raises exactly one diagnostic',
@@ -7118,8 +7135,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     !/closest\(['"]nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
     'a bare locator here would walk into the slash menu row')
   A('T151 the glyph rules stay outside the narrow-screen block',
-    bodies(CRUMBS + '::-webkit-scrollbar').every((block) => !insideNarrow(block))
-      && bodies(CRUMBS + ' [class*="_crumb"]').every((block) => !insideNarrow(block)),
+    rulesEnding(/nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/).every((rule) => !inNarrow(rule))
+      && rulesEnding(/\[class\*=_crumb\]$/).every((rule) => !inNarrow(rule)),
     'inside that block only the row is hidden: a scrollbar or crumb rule moved there never applies')
   const noRoHolder = { row: makeRow(700, 200, 100, true), header: {} }
   const noRo = bootWiring(noRoHolder, 12, { noResizeObserver: true })

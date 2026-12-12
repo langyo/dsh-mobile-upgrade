@@ -2386,6 +2386,7 @@ function mfxTr(hans, hant, en) {
 			var headerCrumbResize = null;
 			var headerCrumbWarned = false;
 			var headerCrumbMissSince = null;
+			var headerCrumbScope = null;
 			var headerCrumbPinned = false;
 			var headerCrumbWidth = 0;
 			// Follow the end of the row, but never fight a reader. The ancestry is
@@ -2439,7 +2440,8 @@ function mfxTr(hans, hant, en) {
 			// has not mounted yet, or one that unmounted with its session, is not a
 			// renamed class and must not raise a rename alarm.
 			/**
-			 * Whether a conversation is open on screen at all. The Host renders its
+			 * The session chrome on screen (its actions slot), or null when no
+			 * conversation is open. Its identity tells one conversation from the next. The Host renders its
 			 * draggable header on a blank page and on other pages (plugin manager,
 			 * settings) too, so the header alone proves nothing: the session chrome's
 			 * actions slot is mounted exactly when a conversation is.
@@ -2452,7 +2454,7 @@ function mfxTr(hans, hant, en) {
 				if (String(header.className || "").indexOf("_headerBlank") !== -1) return false;
 				var chrome = null;
 				try { chrome = document.querySelector('header[data-window-drag] [data-slot="conversation.session.header.actions"]'); } catch (e) {}
-				return chrome !== null;
+				return chrome;
 			}
 			function warnMissingCrumbs() {
 				if (headerCrumbWarned) return;
@@ -2508,19 +2510,22 @@ function mfxTr(hans, hant, en) {
 				var run = function () {
 					headerCrumbPending = false;
 					adoptHeaderCrumbs();
-					if (headerCrumbs !== null) { headerCrumbMissSince = null; return; }
-					// No conversation on screen: the row is absent by design, so this is
-					// not a row that failed to mount. Clearing the start means opening a
-					// session a moment later begins a fresh wait instead of inheriting an
-					// already-spent one and reporting a rename on its first frame.
-					if (!sessionOnScreen()) { headerCrumbMissSince = null; return; }
+					if (headerCrumbs !== null) { headerCrumbMissSince = null; headerCrumbScope = null; return; }
+					// The wait belongs to the conversation on screen. No conversation (the
+					// hero page: the row is absent by design) or a different one (the next
+					// session, whose chrome is a new element) starts its own wait — even when
+					// no lookup happened to run in between, so a session opened a moment after
+					// another is never reported as a renamed class.
+					var scope = sessionOnScreen();
+					if (scope === null) { headerCrumbMissSince = null; headerCrumbScope = null; return; }
+					if (scope !== headerCrumbScope) { headerCrumbScope = scope; headerCrumbMissSince = Date.now(); }
+					else if (headerCrumbMissSince === null) headerCrumbMissSince = Date.now();
 					// One rAF can lose the race with the Host mounting the header (this
 					// plugin applies before the conversation page does). The wait is WALL
 					// CLOCK, not a frame count: the body observer calls this once per
 					// mutation batch, so a streaming turn would spend a "wait a second"
 					// budget in ~130ms and then report a normal session switch as a
 					// renamed class.
-					if (headerCrumbMissSince === null) headerCrumbMissSince = Date.now();
 					if (Date.now() - headerCrumbMissSince >= 1000) { warnMissingCrumbs(); return; }
 					try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
 				};
