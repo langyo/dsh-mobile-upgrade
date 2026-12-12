@@ -6703,6 +6703,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc)
       && /if \(readPluginConfig\(\)\.schedulerEnabled === false\) return next\(\)/.test(wiringSrc),
     'no Session policy, no authorized rung, an explicit request, a disabled ladder: leave the call alone')
+  A('T154 a tool that does not declare provider/model is left alone',
+    /const fields = ctx\.get\('tools'\)\?\.executable\?\.\('subagent', exec\.agent, exec\.toolSet\)\?\.parameters\?\.properties/.test(wiringSrc)
+      && /fields\.provider === undefined \|\| fields\.model === undefined\) return next\(\)/.test(wiringSrc),
+    'model selection off means the fields are not on the schema: stamping them would be stripped or rejected')
   A('T154 the ladder is only asked for a rung the Session authorizes',
     /scheduler\.acquire\(String\(request\.description[\s\S]{0,40}?\), eligible\)/.test(wiringSrc)
       && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc),
