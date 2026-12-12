@@ -2433,7 +2433,11 @@ function mfxTr(hans, hant, en) {
 					nav.addEventListener("scroll", noteReaderScroll, { passive: true });
 				} catch (e) {}
 				try {
-					if (typeof ResizeObserver === 'function') {
+					if (typeof ResizeObserver !== 'function') {
+						// Old browser: the same trigger through the window, so a container
+						// change still re-pins instead of silently keeping a stale offset.
+						try { window.addEventListener("resize", function () { pinHeaderCrumbs('resize'); }, { passive: true }); } catch (e) {}
+					} else {
 						// Collapsing the sidebar, dragging the window or opening the right
 						// rail changes this column without touching the row's DOM: without
 						// this the row keeps a stale offset and the current crumb is hidden

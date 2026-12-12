@@ -6706,7 +6706,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       scrollWidth,
       clientWidth,
       get scrollLeft() { return value },
-      set scrollLeft(next) { value = Math.max(0, Math.min(next, scrollWidth - clientWidth)) },
+      set scrollLeft(next) { value = Math.max(0, Math.min(next, this.scrollWidth - this.clientWidth)) },
       listeners: {},
       addEventListener(type, callback) { this.listeners[type] = callback },
     }
@@ -6737,6 +6737,29 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   stale.pin('force')
   A('T151 a detached row is dropped instead of written to',
     stale.read().row === null && detached.scrollLeft === 0)
+  // ---- the stylesheet has to REACH the document. Every assertion above reads
+  // the array literal; deleting the append would leave all of them green while
+  // the row clips exactly as before.
+  const styleBlockSource = (() => {
+    const at = clientSrc.indexOf('var hstyle = document.createElement("style")')
+    const end = clientSrc.indexOf('document.head.appendChild(hstyle);')
+    return at === -1 || end === -1 ? '' : clientSrc.slice(at, end + 'document.head.appendChild(hstyle);'.length)
+  })()
+  A('T151 the header style block is a block this test can run', styleBlockSource !== '')
+  const appended = []
+  const styleDocument = {
+    createElement: (tag) => ({ tagName: tag, id: '', textContent: '' }),
+    head: { appendChild: (node) => appended.push(node) },
+  }
+  new Function('document', styleBlockSource + '\n; return hstyle;')(styleDocument)
+  A('T151 the stylesheet actually reaches the document head',
+    appended.length === 1 && appended[0].id === 'mfx-header-style',
+    JSON.stringify(appended.map((node) => node.id)))
+  A('T151 the injected stylesheet carries the scoped scrolling rule',
+    appended.length === 1 && appended[0].textContent.includes('overflow-x: auto')
+      && appended[0].textContent.includes('header[data-window-drag] nav[class*="_crumbs"]'),
+    'the array is only a proposal until it is appended')
+
   // ---- the whole chain, not just the function: adoption, the 'force' call,
   // and the two observers. A subtest that injects state cannot notice the call
   // site being deleted, and a deleted call site leaves the row parked at the
@@ -6747,7 +6770,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     return at === -1 || end === -1 ? '' : clientSrc.slice(at, end + 'scheduleCrumbAdopt();'.length)
   })()
   A('T151 the scroll wiring is a block this test can run', wiring !== '')
-  const bootWiring = (holder) => {
+  const bootWiring = (holder, rounds = 12) => {
     const infos = []
     const timers = []
     const watchers = []
@@ -6761,20 +6784,24 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       observe(target) { this.targets.push(target) }
       disconnect() { this.disconnected = true }
     }
+    const body = {}
     const doc = {
       querySelector(selector) {
         if (selector === 'header[data-window-drag]') return holder.header
         if (selector.includes('_crumbs')) return holder.row
         return null
       },
-      body: {},
+      body,
     }
     const api = new Function(
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console',
       wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
     )(doc, FakeMutation, FakeResize, (fn) => { fn(); return 1 }, { setTimeout: (fn) => timers.push(fn) }, { info: (text) => infos.push(text) })
-    for (let round = 0; round < 12 && timers.length > 0; round += 1) timers.shift()()
-    return { api, infos, watchers }
+    const drain = (count = 12) => {
+      for (let round = 0; round < count && timers.length > 0; round += 1) timers.shift()()
+    }
+    drain(rounds)
+    return { api, infos, watchers, drain, body }
   }
   const holder = { row: makeRow(600, 300, 0, true), header: {} }
   const mounted = holder.row
@@ -6789,10 +6816,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 the container watcher is actually attached to the row',
     resizeWatcher !== undefined && resizeWatcher.targets.includes(mounted),
     'a constructed observer nobody observes never fires')
-  A('T151 the content watcher carries the characterData flag',
+  A('T151 the content watcher carries the characterData and subtree flags',
     navWatcher !== undefined
-      && navWatcher.targets.some((entry) => entry.target === mounted && entry.options !== null && entry.options.childList === true && entry.options.characterData === true),
-    'crumbs retitle without changing structure')
+      && navWatcher.targets.some((entry) => entry.target === mounted && entry.options !== null
+        && entry.options.childList === true && entry.options.subtree === true && entry.options.characterData === true),
+    'the title text lives inside the crumb, not directly under the row: without subtree a rename is invisible')
   mounted.scrollLeft = 100
   A('T151 the row listens for the reader\'s own scrolling',
     typeof mounted.listeners.scroll === 'function',
@@ -6806,9 +6834,45 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   navWatcher.callback()
   A('T151 a crumb that grows after the reader scrolled back does not drag them forward',
     mounted.scrollLeft === 100, JSON.stringify(mounted.scrollLeft))
+  const hiddenHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const hiddenRun = bootWiring(hiddenHolder)
+  const hiddenRow = hiddenHolder.row
+  const hiddenWatcher = hiddenRun.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === hiddenRow))[0]
+  hiddenRow.clientWidth = 0
+  hiddenRow.scrollWidth = 0
+  hiddenRow.scrollLeft = 0
+  hiddenWatcher.callback()
+  hiddenRow.clientWidth = 300
+  hiddenRow.scrollWidth = 700
+  hiddenRun.watchers.filter((entry) => entry.kind === 'resize')[0].callback()
+  A('T151 a row hidden by the narrow breakpoint re-pins when it comes back',
+    hiddenRow.scrollLeft === maxOf(hiddenRow),
+    JSON.stringify({ scrollLeft: hiddenRow.scrollLeft, max: maxOf(hiddenRow) }))
+  // The body watcher exists to re-adopt after the Host remounts the row. That
+  // path has no other trigger, so a body watcher whose callback does nothing
+  // must not pass.
+  const remountHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const remount = bootWiring(remountHolder)
+  const bodyWatcher = remount.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === remount.body))[0]
+  A('T151 the body watcher is observing the document body',
+    bodyWatcher !== undefined,
+    'it is the only trigger that re-adopts a remounted header')
+  remountHolder.row.isConnected = false
+  remountHolder.row = makeRow(900, 300, 0, true)
+  const replacement = remountHolder.row
+  bodyWatcher.callback()
+  A('T151 a remounted row is re-adopted through the body watcher',
+    remount.api.state().adopted === replacement && replacement.scrollLeft === maxOf(replacement),
+    JSON.stringify({ adopted: remount.api.state().adopted === replacement }))
   const renamed = bootWiring({ row: null, header: {} })
   A('T151 a missing row with a header on screen raises exactly one diagnostic',
     renamed.infos.length === 1, JSON.stringify(renamed.infos))
+  const patient = bootWiring({ row: null, header: {} }, 2)
+  A('T151 the rename diagnostic waits for the retry budget',
+    patient.infos.length === 0,
+    'a header whose row is still mounting is not a renamed class')
+  patient.drain()
+  A('T151 the rename diagnostic fires once the budget is spent', patient.infos.length === 1, JSON.stringify(patient.infos))
   const noHeader = bootWiring({ row: null, header: null })
   A('T151 no header on screen raises no diagnostic', noHeader.infos.length === 0, JSON.stringify(noHeader.infos))
   const second = makeRow(800, 300, 0, true)
