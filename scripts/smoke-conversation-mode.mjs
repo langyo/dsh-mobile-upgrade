@@ -6594,6 +6594,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 //     circuited, or missing its reader-position guard.
 {
   const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  // Statement-level wiring is checked on comment-stripped source so a `//` in
+  // front of a line cannot keep the string alive.
+  const codeOnly = clientSrc.replace(/^[ \t]*\/\/.*$/gm, '')
   const open = 'hstyle.textContent = ['
   const from = clientSrc.indexOf(open)
   const to = clientSrc.indexOf('].join("\\n")', from)
@@ -6751,7 +6754,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     createElement: (tag) => ({ tagName: tag, id: '', textContent: '' }),
     head: { appendChild: (node) => appended.push(node) },
   }
-  new Function('document', styleBlockSource + '\n; return hstyle;')(styleDocument)
+  try {
+    new Function('document', styleBlockSource + '\n; return hstyle;')(styleDocument)
+  } catch (error) {
+    A('T151 the header style block evaluates', false, String(error).slice(0, 120))
+  }
   A('T151 the stylesheet actually reaches the document head',
     appended.length === 1 && appended[0].id === 'mfx-header-style',
     JSON.stringify(appended.map((node) => node.id)))
@@ -6770,10 +6777,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     return at === -1 || end === -1 ? '' : clientSrc.slice(at, end + 'scheduleCrumbAdopt();'.length)
   })()
   A('T151 the scroll wiring is a block this test can run', wiring !== '')
-  const bootWiring = (holder, rounds = 12) => {
+  const bootWiring = (holder, rounds = 12, options = {}) => {
     const infos = []
     const timers = []
     const watchers = []
+    const windowListeners = {}
     class FakeMutation {
       constructor(callback) { this.kind = 'mutation'; this.callback = callback; this.targets = []; watchers.push(this) }
       observe(target, options) { this.targets.push({ target, options }) }
@@ -6796,12 +6804,18 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     const api = new Function(
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console',
       wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
-    )(doc, FakeMutation, FakeResize, (fn) => { fn(); return 1 }, { setTimeout: (fn) => timers.push(fn) }, { info: (text) => infos.push(text) })
+    )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
+      (fn) => { fn(); return 1 },
+      {
+        setTimeout: (fn) => timers.push(fn),
+        addEventListener: (type, callback) => { windowListeners[type] = callback },
+      },
+      { info: (text) => infos.push(text) })
     const drain = (count = 12) => {
       for (let round = 0; round < count && timers.length > 0; round += 1) timers.shift()()
     }
     drain(rounds)
-    return { api, infos, watchers, drain, body }
+    return { api, infos, watchers, drain, body, windowListeners }
   }
   const holder = { row: makeRow(600, 300, 0, true), header: {} }
   const mounted = holder.row
@@ -6887,13 +6901,47 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   unmounted.api.adopt()
   A('T151 a row that unmounted with its session raises no rename alarm',
     unmounted.infos.length === 0, JSON.stringify(unmounted.infos))
+  A('T151 the click shim is scoped to the header too',
+    /target\.closest\('header\[data-window-drag\] nav\[class\*="_crumbs"\]'\)/.test(codeOnly),
+    'the shim is the other half of the scope fix')
+  A('T151 the unscoped locator is gone from the click shim',
+    !/closest\('nav\[class\*="_crumbs"\]'\)/.test(codeOnly),
+    'a bare locator here would walk into the slash menu row')
+  A('T151 the glyph rules stay outside the narrow-screen block',
+    bodies(CRUMBS + '::-webkit-scrollbar').every((block) => !insideNarrow(block))
+      && bodies(CRUMBS + ' [class*="_crumb"]').every((block) => !insideNarrow(block)),
+    'inside that block only the row is hidden: a scrollbar or crumb rule moved there never applies')
+  const noRoHolder = { row: makeRow(700, 200, 100, true), header: {} }
+  const noRo = bootWiring(noRoHolder, 12, { noResizeObserver: true })
+  A('T151 without ResizeObserver the window still drives the re-pin',
+    typeof noRo.windowListeners.resize === 'function',
+    'an old browser would otherwise keep a stale offset silently')
+  noRoHolder.row.scrollLeft = 120
+  noRo.windowListeners.resize()
+  A('T151 the window fallback re-pins a following row', noRoHolder.row.scrollLeft === maxOf(noRoHolder.row))
+  const nearEndHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const nearEnd = bootWiring(nearEndHolder)
+  const nearEndRow = nearEndHolder.row
+  nearEndRow.scrollLeft = maxOf(nearEndRow) - 10
+  nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
+  A('T151 a row inside the follow tolerance keeps following',
+    nearEndRow.scrollLeft === maxOf(nearEndRow),
+    'the tolerance is what decides "still following"; tightening it to 0 stops following after any sub-pixel scroll')
+  const latchHolder = { row: null, header: {} }
+  const latch = bootWiring(latchHolder)
+  const latchBody = latch.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === latch.body))[0]
+  const before = latch.infos.length
+  latchBody.callback()
+  latchBody.callback()
+  A('T151 the rename diagnostic is said once, not once per body mutation',
+    before === 1 && latch.infos.length === 1, JSON.stringify({ before, after: latch.infos.length }))
+  A('T151 the body watcher ignores attribute-only churn',
+    bodyWatcher.targets.every((target) => target.options === undefined || target.options.subtree === true),
+    'it only needs to see the row come and go')
   const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*'([^']+)'/)
   A('T151 the stylesheet and the scroll pin share one selector',
     selectorDecl !== null && selectorDecl[1] === CRUMBS,
     'a second copy would let the scope drift between style and script')
-  // Statement-level wiring, checked on comment-stripped source so a `//` in
-  // front of a line cannot keep the string alive.
-  const codeOnly = clientSrc.replace(/^[ \t]*\/\/.*$/gm, '')
   A('T151 adoption looks the row up by the shared selector',
     /document\.querySelector\(\s*MFX_CRUMBS_SELECTOR\s*\)/.test(codeOnly),
     'a second selector literal would let the lookup drift from the stylesheet')
