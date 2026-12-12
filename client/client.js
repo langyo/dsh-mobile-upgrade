@@ -2313,6 +2313,16 @@ function mfxTr(hans, hant, en) {
 			var hstyle = document.createElement("style");
 			hstyle.id = "mfx-header-style";
 			hstyle.textContent = [
+				// The crumbs row is a deep lineage: root › … › current. Past a
+				// few ancestors it overflows and the host clips it, hiding the
+				// session you are standing on. Scroll it horizontally at EVERY
+				// width (a desktop header overflows too), keeping each crumb at
+				// its natural width; min-width: 0 makes the overflow happen
+				// inside the row instead of widening the header.
+				"nav[class*=\"_crumbs\"] { overflow-x: auto !important; scrollbar-width: none !important; min-width: 0 !important; }",
+				"nav[class*=\"_crumbs\"]::-webkit-scrollbar { display: none !important; }",
+				"nav[class*=\"_crumbs\"] > * { flex: 0 0 auto !important; }",
+				"nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { flex: 0 0 auto !important; white-space: nowrap !important; }",
 				"@media (max-width: 1023px) {",
 				// The host's own header chips fold away; the collector pill
 				// (data-mfx-collector on its root) takes the whole row. The

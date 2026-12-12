@@ -6572,6 +6572,32 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'four hot routes + engine delegations present in lib/index.js')
 }
 
+// T151: the header's crumbs row SCROLLS instead of clipping. A deep lineage
+// (root › … › current) used to overflow and hide the session the operator is
+// standing on. The rule must hold at EVERY width — a desktop header can
+// overflow too — so it is asserted outside the narrow-screen media block.
+// The served source carries CSS inside a JSON-ish string literal (every
+// quote escaped), so the block is de-escaped before matching.
+// MUT:crumb-scroll — deleting the rule reddens these assertions.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const styleStart = clientSrc.indexOf('mfx-header-style')
+  const styleEnd = clientSrc.indexOf('document.head.appendChild(hstyle)')
+  const styleBlock = (styleStart === -1 || styleEnd === -1 ? '' : clientSrc.slice(styleStart, styleEnd))
+    .replace(/\\/g, '')
+  A('T151 the crumbs row scrolls horizontally at every width',
+    styleBlock.includes('nav[class*="_crumbs"] { overflow-x: auto')
+      && styleBlock.includes('nav[class*="_crumbs"]::-webkit-scrollbar { display: none'),
+    'overflow-x + hidden scrollbar on the crumbs nav')
+  const rowRule = (styleBlock.match(/nav\[class\*="_crumbs"\] \{[^}]*\}/) || [''])[0]
+  const crumbRule = (styleBlock.match(/nav\[class\*="_crumbs"\] \[class\*="_crumb"\] \{[^}]*\}/) || [''])[0]
+  A('T151 a crumb keeps its natural width inside the scrolling row',
+    rowRule.includes('min-width: 0')
+      && crumbRule.includes('flex: 0 0 auto')
+      && crumbRule.includes('white-space: nowrap'),
+    JSON.stringify({ rowRule, crumbRule }))
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
