@@ -6678,9 +6678,16 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     occurrences > 0 && scoped === occurrences,
     'the input-trigger menu renders nav._crumbs too: unscoped rules restyle its row')
   const crumb = merged(bodies(CRUMBS + ' [class*="_crumb"]'))
-  A('T151 a crumb keeps its natural width inside the scrolling row',
-    row.get('min-width') === '0' && crumb.get('flex') === '0 0 auto' && crumb.get('white-space') === 'nowrap',
-    JSON.stringify([...crumb]))
+  const current = merged(bodies(CRUMBS + ' [class*="_crumbCurrent"]'))
+  A('T151 a crumb never wraps, and only the current one refuses to shrink',
+    row.get('min-width') === '0'
+      && crumb.get('white-space') === 'nowrap'
+      && crumb.get('flex') !== '0 0 auto'
+      && current.get('flex') === '0 0 auto',
+    JSON.stringify({ crumb: [...crumb], current: [...current] }))
+  A('T151 the ancestors stay on screen: the Host still compresses them',
+    crumb.get('flex') !== '0 0 auto',
+    'freezing every crumb overflows a row the Host fits, and the scrollbar is hidden')
 
   // ---- the scroll pin, executed
   const pinSource = (() => {

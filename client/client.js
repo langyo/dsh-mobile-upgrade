@@ -2313,9 +2313,11 @@ function mfxTr(hans, hant, en) {
 			var hstyle = document.createElement("style");
 			hstyle.id = "mfx-header-style";
 			hstyle.textContent = [
-				// The crumbs row is a deep lineage: root › … › current. Past a few
-				// ancestors it overflows and the host clips it — the host's own .crumbs
-				// is overflow:hidden, so the session you are standing on disappears.
+				// The crumbs row is a deep lineage: root › … › current. The Host never
+				// clips it; it squeezes every crumb down to ~20–40px, so on a deep
+				// lineage the session you are standing on becomes an unreadable
+				// ellipsis. Keeping that one at its natural width makes the row
+				// overflow, and this stylesheet turns the overflow into a scroll.
 				// Scroll it horizontally instead; min-width: 0 makes the overflow happen
 				// inside the row instead of widening the header. Below 1024px the
 				// collector pill takes this row (media block below), so what scrolls is
@@ -2332,7 +2334,14 @@ function mfxTr(hans, hant, en) {
 				// nothing in the row can shrink away. The host already declares
 				// min-width: 0 on the row and nowrap on the crumb; repeating them guards
 				// against the host dropping either, it is not a behaviour change.
-				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { flex: 0 0 auto !important; white-space: nowrap !important; }",
+				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { white-space: nowrap !important; }",
+				// Only the CURRENT crumb stops shrinking. Making every crumb keep its
+				// natural width overflows a row the Host fits by compressing ancestors
+				// (it squeezes each to ~20–40px), and with the scrollbar hidden a mouse
+				// user could no longer reach them: a fix for one end that breaks the
+				// other. Pinning only this one keeps the ancestors on screen and still
+				// guarantees the session you are on stays readable.
+				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumbCurrent\"] { flex: 0 0 auto !important; min-width: 0 !important; }",
 				"@media (max-width: 1023px) {",
 				// The host's own header chips fold away; the collector pill
 				// (data-mfx-collector on its root) takes the whole row. The
