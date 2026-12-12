@@ -7233,6 +7233,78 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   A('T151 a renamed host class leaves a diagnostic instead of failing silently',
     codeOnly.includes('header crumbs row not found'),
     'the fix rides a host class name: if the name changes, nothing else would notice')
+
+}
+
+// T152: THE SUBAGENT MODEL LADDER. The Operator's rule: prefer the first
+// rung, spill DOWN when it is full, and the last rung is unlimited unless it
+// is explicitly capped — so the ladder always terminates. A closed ladder that
+// is entirely full must HOLD instead of starting a child, and the hold must be
+// visible on the state face.
+// MUT:ladder-spill — returning the first rung unconditionally reddens these.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  let config = { schedulerEnabled: true, schedulerLadder: [
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash', limit: 2 },
+    { provider: 'zai-coding-cn', model: 'glm-5.4', limit: 1 },
+  ] }
+  let clock = 1000
+  const scheduler = createScheduler(() => config, () => clock)
+
+  const first = scheduler.pick()
+  A('T152 the first rung wins while it has room',
+    first.provider === 'zai-coding-cn' && first.model === 'glm-5.3-flash',
+    JSON.stringify(first))
+
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const spilled = scheduler.pick()
+  A('T152 a full rung spills DOWN to the next rung',
+    spilled.provider === 'zai-coding-cn' && spilled.model === 'glm-5.4',
+    JSON.stringify({ spilled, state: scheduler.inspect() }))
+
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.4' })
+  A('T152 a closed ladder reports that it admits no more',
+    scheduler.pick() === undefined && scheduler.admitsMore() === false,
+    JSON.stringify(scheduler.inspect()))
+
+  clock = 2500
+  let granted = null
+  void scheduler.acquire('review the parser').then((route) => { granted = route })
+  await drainAll()
+  A('T152 a closed-and-full ladder HOLDS the delegation instead of starting it',
+    granted === null && scheduler.inspect().held.length === 1,
+    JSON.stringify(scheduler.inspect()))
+
+  // A slot frees on the TOP rung: the held delegation must take THAT rung even
+  // though the lower one is also free — priority order, not arrival order.
+  scheduler.release({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await drainAll()
+  A('T152 a freed slot wakes the held delegation by priority order',
+    granted !== null && granted.model === 'glm-5.3-flash'
+      && scheduler.inspect().held.length === 0,
+    JSON.stringify({ granted, state: scheduler.inspect() }))
+  scheduler.release({ provider: 'zai-coding-cn', model: 'glm-5.4' })
+
+  // An open ladder (last rung uncapped) NEVER holds.
+  config = { schedulerEnabled: true, schedulerLadder: [
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash', limit: 1 },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+  ] }
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const openPick = scheduler.pick()
+  A('T152 an uncapped last rung always admits, so the ladder never holds',
+    openPick.provider === 'celestia' && openPick.model === 'deepseek-v4.1-flash-1017'
+      && scheduler.admitsMore() === true,
+    JSON.stringify(openPick))
+
+  // Disabled: the getter face must fall back, and nothing is queued.
+  config = { schedulerEnabled: false, schedulerLadder: [{ provider: 'x', model: 'y' }] }
+  A('T152 a disabled scheduler still answers a route (the getter cannot block)',
+    scheduler.preview() !== undefined,
+    JSON.stringify(scheduler.preview()))
+
+  scheduler.dispose()
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
