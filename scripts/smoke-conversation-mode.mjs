@@ -6624,7 +6624,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     }
     return -1
   }
-  const mediaAt = css.indexOf('@media (max-width: 1023px)')
+  // Any media condition that narrows at 1023px, however it is qualified.
+  const mediaHit = css.match(/@media[^{]*?\([^{}]*max-width:\s*1023px[^{}]*\)/)
+  const mediaAt = mediaHit === null ? -1 : mediaHit.index
   const mediaOpen = mediaAt === -1 ? -1 : css.indexOf('{', mediaAt)
   const mediaEnd = mediaOpen === -1 ? -1 : matchBrace(css, mediaOpen)
   A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
@@ -6641,10 +6643,24 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const bare = (member) => {
     let text = member.replace(/\[aria-label\]/g, '').trim()
     while (/^:is\(.*\)$/.test(text)) text = text.slice(4, -1).trim()
+    text = text.replace(/:is\(([^()]*)\)/g, '$1').replace(/:where\(([^()]*)\)/g, '$1')
     return text
   }
   const members = (rule) => rule.selector.split(',').map(bare)
-  const rulesEnding = (tail) => leafRulesAll.filter((rule) => members(rule).some((member) => tail.test(member)))
+  /** Specificity of one selector member: ids, then classes/attributes/pseudo-classes, then elements. */
+  const specificity = (member) => {
+    const noAttrs = member.replace(/\[[^\]]*\]/g, '')
+    const noPseudo = noAttrs.replace(/::[\w-]+(\([^)]*\))?/g, '')
+    const ids = (member.match(/#[\w-]+/g) || []).length
+    const attrs = (member.match(/\[[^\]]*\]/g) || []).length
+    const classes = (noAttrs.match(/\.[\w-]+/g) || []).length
+    const pseudoClasses = (noPseudo.match(/:[\w-]+/g) || []).length
+    const elements = (noPseudo.replace(/:[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
+    return ids * 100 + (attrs + classes + pseudoClasses) * 10 + elements
+  }
+  const rulesEnding = (tail) => leafRulesAll
+    .filter((rule) => members(rule).some((member) => tail.test(member)))
+    .map((rule) => ({ ...rule, spec: Math.max(...members(rule).filter((member) => tail.test(member)).map(specificity)), important: /!\s*important/.test(rule.body) }))
   /** Rules whose selector ends with the crumbs nav itself (no pseudo, no descendant). */
   const ROW_TAIL = /nav\[[^\]]*crumbs[^\]]*\]$/
   const declarations = (body) => body
@@ -6653,23 +6669,31 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     .map((entry) => entry.replace(/\s+/g, ' ').trim().replace(/\s*:\s*/, ': '))
     .filter((entry) => entry !== '')
   /** Later declarations win, like the cascade inside and across blocks. */
+  // Later declarations win — unless an earlier one is the only important rule
+  // or sits on a more specific selector, exactly like the cascade.
   const merged = (blocks) => {
     const map = new Map()
-    for (const block of blocks) {
+    blocks.forEach((block, order) => {
+      const rank = [block.important === true ? 1 : 0, block.spec ?? 0, order]
       for (const entry of declarations(block.body)) {
         const split = entry.indexOf(': ')
-        map.set(entry.slice(0, split), entry.slice(split + 2))
+        const key = entry.slice(0, split)
+        const held = map.get(key)
+        if (held === undefined || rank[0] > held.rank[0]
+          || (rank[0] === held.rank[0] && (rank[1] > held.rank[1] || (rank[1] === held.rank[1] && rank[2] > held.rank[2])))) {
+          map.set(key, { value: entry.slice(split + 2), rank })
+        }
       }
-    }
-    return map
+    })
+    return new Map([...map].map(([key, held]) => [key, held.value]))
   }
-  const rowBlocks = rulesEnding(ROW_TAIL).map((rule) => ({ at: rule.at, body: rule.body, narrow: inNarrow(rule) }))
+  const rowBlocks = rulesEnding(ROW_TAIL).map((rule) => ({ at: rule.at, body: rule.body, narrow: inNarrow(rule), spec: rule.spec, important: rule.important }))
   const insideNarrow = (block) => block.narrow === true
   const row = merged(rowBlocks.filter((block) => !insideNarrow(block)))
   A('T151 the effective crumbs row rule scrolls and keeps its scrollbar out',
     row.get('overflow-x') === 'auto'
       && row.get('scrollbar-width') === 'none'
-      && row.get('overscroll-behavior-x') === 'contain',
+      && (row.get('overscroll-behavior-x') ?? row.get('overscroll-behavior')) === 'contain',
     JSON.stringify([...row]))
   A('T151 the row is never hidden at full width',
     row.get('display') !== 'none',
@@ -6830,8 +6854,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     appended.length === 1 && appended[0].id === 'mfx-header-style',
     JSON.stringify(appended.map((node) => node.id)))
   A('T151 the injected stylesheet carries the scoped scrolling rule',
-    appended.length === 1 && appended[0].textContent.includes('overflow-x: auto')
-      && appended[0].textContent.includes('header[data-window-drag] nav[class*="_crumbs"]'),
+    appended.length === 1 && normal(appended[0].textContent).includes('overflow-x: auto')
+      && normal(appended[0].textContent).includes('header[data-window-drag] nav[class*=_crumbs]'),
     'the array is only a proposal until it is appended')
 
   // ---- the whole chain, not just the function: adoption, the 'force' call,
