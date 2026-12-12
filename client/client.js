@@ -2322,8 +2322,8 @@ function mfxTr(hans, hant, en) {
 				// keeps compressing them. Only past that does the row overflow, and the
 				// scroll below is the fallback for that case.
 				// Scroll it horizontally instead; min-width: 0 makes the overflow happen
-				// inside the row instead of widening the header. Below 1024px the
-				// collector pill takes this row (media block below), so what scrolls is
+				// collector pill takes this row (media block below), so the row only
+				// exists on the wide header — which is where it was squeezed to an ellipsis.
 				// the wide header — which is exactly where the clipping was visible.
 				//
 				// SCOPED to the header's own breadcrumb. A bare nav[class*="_crumbs"]
