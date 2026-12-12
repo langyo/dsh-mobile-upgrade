@@ -6755,6 +6755,39 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     eligibleRungs([], allowed, {}).length === 0 && eligibleRungs(undefined, allowed, {}).length === 0)
 }
 
+// T156: THE EDITOR AND THE HOST READ THE SAME TEXT, behaviourally. A presence
+// pin lets the two grammars drift; this runs real text through both parsers.
+{
+  const extract = (source, head) => {
+    const at = source.indexOf(head)
+    if (at === -1) return ''
+    let depth = 0
+    for (let index = source.indexOf('{', at); index < source.length; index += 1) {
+      if (source[index] === '{') depth += 1
+      else if (source[index] === '}' && (depth -= 1) === 0) return source.slice(at, index + 1)
+    }
+    return ''
+  }
+  const clientText = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostText = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const parseInEditor = new Function(extract(clientText, 'function cmParseLadder(') + '\n; return cmParseLadder')()
+  const textOf = new Function(extract(clientText, 'function cmLadderText(') + '\n; return cmLadderText')()
+  const parseOnHost = new Function('logger', extract(hostText, 'function parseLadderConfig(') + '\n; return parseLadderConfig')({ warn() {}, info() {} })
+  // The editor keeps an empty row for the operator to fill in; the host has no
+  // such thing, so blank rows are not part of the comparison.
+  const rungsOf = (rows) => rows
+    .filter((row) => row.provider !== '' || row.model !== '')
+    .map((row) => [row.provider, row.model, row.limit || null])
+  const sample = 'celestia/glm-5.3-flash*6\nnot a rung\ncelestia/deepseek-v4.1-flash-1017\n\ncelestia/sensenova-6.8-flash*0'
+  const edited = textOf(parseInEditor(sample))
+  A('T156 an edited ladder survives the round trip to its line text',
+    edited === 'celestia/glm-5.3-flash*6\ncelestia/deepseek-v4.1-flash-1017\ncelestia/sensenova-6.8-flash',
+    JSON.stringify(edited))
+  A('T156 the host reads the same rungs out of what the editor wrote',
+    JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)) === JSON.stringify(rungsOf(parseInEditor(edited))),
+    JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)))
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 

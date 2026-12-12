@@ -3739,7 +3739,12 @@ function mfxTr(hans, hant, en) {
 			}
 			/** Render rungs back to the host's line format. */
 			function cmLadderText(rows) {
-				return rows.map(function (row) {
+				// A row the operator has not filled in yet is a placeholder, not a
+				// rung: writing it out would store a literal "/" line that the host
+				// then warns about on every read.
+				return rows.filter(function (row) {
+					return row.provider !== "" || row.model !== "";
+				}).map(function (row) {
 					return row.provider + "/" + row.model + (row.limit ? "*" + row.limit : "");
 				}).join("\n");
 			}
