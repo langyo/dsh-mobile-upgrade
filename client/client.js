@@ -2364,6 +2364,62 @@ function mfxTr(hans, hant, en) {
 			].join("\n");
 			document.head.appendChild(hstyle);
 
+			// One selector, shared by the stylesheet above and the scroll pin below,
+			// so the two cannot drift apart.
+			var MFX_CRUMBS_SELECTOR = 'header[data-window-drag] nav[class*="_crumbs"]';
+			// The row opens on its CURRENT end. The ancestry is [root, …, current]
+			// and overflow-x starts at 0, so on a deep lineage the session you are
+			// standing on sits off-screen — and the scrollbar is hidden, so nothing
+			// hints that it is there. Re-pin whenever the row's contents change (the
+			// same rule the panel's own breadcrumb follows).
+			var headerCrumbs = null;
+			var headerCrumbObserver = null;
+			var headerCrumbWarned = false;
+			function pinHeaderCrumbs() {
+				if (headerCrumbs === null || !headerCrumbs.isConnected) return;
+				try { headerCrumbs.scrollLeft = headerCrumbs.scrollWidth; } catch (e) {}
+			}
+			function adoptHeaderCrumbs() {
+				var nav = null;
+				try { nav = document.querySelector(MFX_CRUMBS_SELECTOR); } catch (e) {}
+				if (nav === headerCrumbs) return;
+				headerCrumbs = nav;
+				if (headerCrumbObserver !== null) {
+					try { headerCrumbObserver.disconnect(); } catch (e) {}
+					headerCrumbObserver = null;
+				}
+				if (nav === null) {
+					// The Host renamed its class: the row silently goes back to clipping.
+					// One trace is better than hoping somebody notices the regression.
+					if (!headerCrumbWarned) {
+						headerCrumbWarned = true;
+						try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
+					}
+					return;
+				}
+				try {
+					headerCrumbObserver = new MutationObserver(pinHeaderCrumbs);
+					headerCrumbObserver.observe(nav, { childList: true, subtree: true, characterData: true });
+				} catch (e) {}
+				pinHeaderCrumbs();
+			}
+			var headerCrumbPending = false;
+			function scheduleCrumbAdopt() {
+				if (headerCrumbPending) return;
+				headerCrumbPending = true;
+				try { requestAnimationFrame(function () { headerCrumbPending = false; adoptHeaderCrumbs(); }); }
+				catch (e) { headerCrumbPending = false; adoptHeaderCrumbs(); }
+			}
+			try {
+				// This body observer only re-finds the row after the Host remounts it;
+				// once the row is tracked, its own observer drives the pin.
+				new MutationObserver(function () {
+					if (headerCrumbs !== null && headerCrumbs.isConnected) return;
+					scheduleCrumbAdopt();
+				}).observe(document.body, { childList: true, subtree: true });
+			} catch (e) {}
+			scheduleCrumbAdopt();
+
 			var narrowHeaderMQ = null;
 			try { narrowHeaderMQ = window.matchMedia("(max-width: 1023px)"); } catch (e) {}
 			function useMfxNarrow() {
