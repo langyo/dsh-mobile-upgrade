@@ -2313,23 +2313,33 @@ function mfxTr(hans, hant, en) {
 			var hstyle = document.createElement("style");
 			hstyle.id = "mfx-header-style";
 			hstyle.textContent = [
-				// The crumbs row is a deep lineage: root › … › current. Past a
-				// few ancestors it overflows and the host clips it, hiding the
-				// session you are standing on. Scroll it horizontally at EVERY
-				// width (a desktop header overflows too), keeping each crumb at
-				// its natural width; min-width: 0 makes the overflow happen
-				// inside the row instead of widening the header.
-				"nav[class*=\"_crumbs\"] { overflow-x: auto !important; scrollbar-width: none !important; min-width: 0 !important; }",
-				"nav[class*=\"_crumbs\"]::-webkit-scrollbar { display: none !important; }",
-				"nav[class*=\"_crumbs\"] > * { flex: 0 0 auto !important; }",
-				"nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { flex: 0 0 auto !important; white-space: nowrap !important; }",
+				// The crumbs row is a deep lineage: root › … › current. Past a few
+				// ancestors it overflows and the host clips it — the host's own .crumbs
+				// is overflow:hidden, so the session you are standing on disappears.
+				// Scroll it horizontally instead; min-width: 0 makes the overflow happen
+				// inside the row instead of widening the header. Below 1024px the
+				// collector pill takes this row (media block below), so what scrolls is
+				// the wide header — which is exactly where the clipping was visible.
+				//
+				// SCOPED to the header's own breadcrumb. A bare nav[class*="_crumbs"]
+				// also matches the slash menu's folder breadcrumb (dsh-client-ui-input-
+				// trigger renders nav._crumbs, aria-label 目录导航), whose row wraps by
+				// design: unscoped, that row starts scrolling and its crumbs stop
+				// shrinking. The ancestor is the host's own header attribute.
+				"header[data-window-drag] nav[class*=\"_crumbs\"] { overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important; min-width: 0 !important; }",
+				"header[data-window-drag] nav[class*=\"_crumbs\"]::-webkit-scrollbar { display: none !important; }",
+				// One selector covers the wrapper span and the crumb inside it, so
+				// nothing in the row can shrink away. The host already declares
+				// min-width: 0 on the row and nowrap on the crumb; repeating them guards
+				// against the host dropping either, it is not a behaviour change.
+				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { flex: 0 0 auto !important; white-space: nowrap !important; }",
 				"@media (max-width: 1023px) {",
 				// The host's own header chips fold away; the collector pill
 				// (data-mfx-collector on its root) takes the whole row. The
 				// slot outlet renders one display:contents anchor
 				// div[data-slot=...] around the entry list, so the sibling
 				// chips are the anchor's children, not the container's.
-				"  nav[class*=\"_crumbs\"] { display: none !important; }",
+				"  header[data-window-drag] nav[class*=\"_crumbs\"] { display: none !important; }",
 				"  [class*=\"_headerActions\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
 				"  [data-slot=\"conversation.session.header.actions\"] > *:not([data-mfx-collector])",
 				"  { display: none !important; }",

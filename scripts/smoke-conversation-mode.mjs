@@ -6574,28 +6574,49 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 
 // T151: the header's crumbs row SCROLLS instead of clipping. A deep lineage
 // (root › … › current) used to overflow and hide the session the operator is
-// standing on. The rule must hold at EVERY width — a desktop header can
-// overflow too — so it is asserted outside the narrow-screen media block.
-// The served source carries CSS inside a JSON-ish string literal (every
-// quote escaped), so the block is de-escaped before matching.
-// MUT:crumb-scroll — deleting the rule reddens these assertions.
+// standing on. The style block is EVALUATED, not grepped: a rule that survives
+// only as a comment, or that has moved inside the narrow-screen media block
+// (where the row is display:none), must not pass. The row is scoped to the
+// Host's own header so the slash menu's nav._crumbs keeps its wrapping row.
+// MUT:crumb-scroll — M1 (rules moved into the media block), M4 (rules
+// commented out), and dropping the ancestor scope all redden this block.
 {
   const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
-  const styleStart = clientSrc.indexOf('mfx-header-style')
-  const styleEnd = clientSrc.indexOf('document.head.appendChild(hstyle)')
-  const styleBlock = (styleStart === -1 || styleEnd === -1 ? '' : clientSrc.slice(styleStart, styleEnd))
-    .replace(/\\/g, '')
-  A('T151 the crumbs row scrolls horizontally at every width',
-    styleBlock.includes('nav[class*="_crumbs"] { overflow-x: auto')
-      && styleBlock.includes('nav[class*="_crumbs"]::-webkit-scrollbar { display: none'),
+  const open = 'hstyle.textContent = ['
+  const from = clientSrc.indexOf(open)
+  const to = clientSrc.indexOf('].join("\\n")', from)
+  A('T151 the header style is a literal list this test can evaluate', from !== -1 && to > from,
+    'a grep cannot tell a rule from a comment or tell which block it sits in')
+  const rules = new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))()
+  const css = rules.join('\n')
+  const mediaAt = css.indexOf('@media (max-width: 1023px)')
+  const wide = mediaAt === -1 ? css : css.slice(0, mediaAt)
+  const narrow = mediaAt === -1 ? '' : css.slice(mediaAt)
+  A('T151 the crumbs row scrolls horizontally where the row is visible',
+    wide.includes('overflow-x: auto') && wide.includes('scrollbar-width: none')
+      && wide.includes('::-webkit-scrollbar { display: none'),
     'overflow-x + hidden scrollbar on the crumbs nav')
-  const rowRule = (styleBlock.match(/nav\[class\*="_crumbs"\] \{[^}]*\}/) || [''])[0]
-  const crumbRule = (styleBlock.match(/nav\[class\*="_crumbs"\] \[class\*="_crumb"\] \{[^}]*\}/) || [''])[0]
+  const narrowCrumbRules = narrow.match(/header\[data-window-drag\] nav\[class\*="_crumbs"\] \{[^}]*\}/g) || []
+  A('T151 the scrolling rule stays OUTSIDE the narrow-screen block',
+    mediaAt > 0 && !narrowCrumbRules.some((rule) => rule.includes('overflow-x')),
+    'inside that block the row is display:none, so a rule moved there never runs')
+  const occurrences = css.split('nav[class*="_crumbs"]').length - 1
+  const scoped = css.split('header[data-window-drag] nav[class*="_crumbs"]').length - 1
+  A('T151 every crumbs selector is scoped to the header',
+    occurrences > 0 && scoped === occurrences,
+    'the input-trigger menu renders nav._crumbs too: unscoped rules restyle its row')
+  A('T151 the narrow-screen hide carries the same scope',
+    mediaAt > 0 && narrow.includes('header[data-window-drag] nav[class*="_crumbs"] { display: none'),
+    'unscoped, the <=1023px rule hid the slash menu breadcrumb line')
+  const crumbRule = (wide.match(/header\[data-window-drag\] nav\[class\*="_crumbs"\] \[class\*="_crumb"\] \{[^}]*\}/) || [''])[0]
   A('T151 a crumb keeps its natural width inside the scrolling row',
-    rowRule.includes('min-width: 0')
+    wide.includes('min-width: 0')
       && crumbRule.includes('flex: 0 0 auto')
       && crumbRule.includes('white-space: nowrap'),
-    JSON.stringify({ rowRule, crumbRule }))
+    JSON.stringify({ crumbRule }))
+  A('T151 the row does not chain a horizontal scroll into the document',
+    wide.includes('overscroll-behavior-x: contain'),
+    'a touchpad fling at the row end would otherwise navigate history')
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
