@@ -6975,7 +6975,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const otherPage = bootWiring({ row: null, header: {}, slot: null })
   A('T151 a page with a draggable header but no conversation is not a renamed class',
     otherPage.infos.length === 0,
-    'the plugin manager and the task manager draw the same kind of header with no session in it')
+    'the plugin manager draws the same kind of draggable header with no session in it')
   const renamedBody = renamed.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === renamed.body))[0]
   renamedHolder.row = makeRow(600, 300, 0, true)
   renamedBody.callback()
@@ -7030,10 +7030,16 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 re-adopting a new row detaches the previous watchers',
     resizeWatcher.disconnected === true && navWatcher.disconnected === true && second.scrollLeft === maxOf(second),
     'the client lives for the whole tab: leaking a watcher per session switch adds up')
-  const unmount = { row: makeRow(600, 300, 0, true), header: {} }
+  // A session that ends takes its chrome with it: the header goes blank and
+  // the actions slot is gone. The budget must run out WITHOUT an alarm.
+  const unmount = { row: makeRow(600, 300, 0, true), header: {}, slot: {} }
   const unmounted = bootWiring(unmount)
   unmount.row = null
+  unmount.header = { className: 'wSkVaW_header wSkVaW_headerBlank' }
+  unmount.slot = null
   unmounted.api.adopt()
+  unmounted.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === unmounted.body))[0].callback()
+  unmounted.drain()
   A('T151 a row that unmounted with its session raises no rename alarm',
     unmounted.infos.length === 0, JSON.stringify(unmounted.infos))
   A('T151 the click shim is scoped to the header too',
