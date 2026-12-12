@@ -6950,6 +6950,21 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const settledBody = settled.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === settled.body))[0]
   for (let round = 0; round < 5; round += 1) settledBody.callback()
   A('T151 body churn while the row is connected queues nothing', settled.frames.length === 0, String(settled.frames.length))
+  // A hero page has no row by design. Spending the mount budget there used to
+  // leave the start timestamp behind, so opening a real session reported a
+  // renamed class on its first frame, before the row had a chance to mount.
+  const heroRun = { row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' }, slot: null }
+  const afterHero = bootWiring(heroRun)
+  heroRun.header = {}
+  heroRun.slot = {}
+  afterHero.api.schedule()
+  afterHero.drain(1)
+  A('T151 opening a session after a hero page starts a fresh mount budget',
+    afterHero.infos.length === 0,
+    JSON.stringify({ infos: afterHero.infos, note: 'the hero page must not leave a spent budget behind' }))
+  afterHero.drain()
+  A('T151 the fresh budget still fires when the row really is missing',
+    afterHero.infos.length === 1, JSON.stringify(afterHero.infos.length))
   const renamedHolder = { row: null, header: {} }
   const renamed = bootWiring(renamedHolder)
   A('T151 a missing row with a header on screen raises exactly one diagnostic',

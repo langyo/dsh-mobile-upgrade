@@ -2420,21 +2420,25 @@ function mfxTr(hans, hant, en) {
 			// spent, and only when a session header is actually on screen. A row that
 			// has not mounted yet, or one that unmounted with its session, is not a
 			// renamed class and must not raise a rename alarm.
-			function warnMissingCrumbs() {
-				if (headerCrumbWarned) return;
+			/**
+			 * Whether a conversation is open on screen at all. The Host renders its
+			 * draggable header on a blank page and on other pages (plugin manager,
+			 * settings) too, so the header alone proves nothing: the session chrome's
+			 * actions slot is mounted exactly when a conversation is.
+			 */
+			function sessionOnScreen() {
 				var header = null;
 				try { header = document.querySelector("header[data-window-drag]"); } catch (e) {}
-				if (header === null) return;
-				// The Host renders this header on a blank page too (hero screen, a session
-				// that has not started): there the crumbs row is ABSENT BY DESIGN, so the
-				// "renamed class" story does not apply. The blank flag is the Host's own.
-				if (String(header.className || "").indexOf("_headerBlank") !== -1) return;
-				// Other pages (plugin manager, task manager) draw a draggable header
-				// with no session in it. The session chrome is what proves a
-				// conversation is open, and its actions slot is mounted exactly then.
+				if (header === null) return false;
+				// The Host flags the blank page itself; there the row is absent by design.
+				if (String(header.className || "").indexOf("_headerBlank") !== -1) return false;
 				var chrome = null;
 				try { chrome = document.querySelector('header[data-window-drag] [data-slot="conversation.session.header.actions"]'); } catch (e) {}
-				if (chrome === null) return;
+				return chrome !== null;
+			}
+			function warnMissingCrumbs() {
+				if (headerCrumbWarned) return;
+				if (!sessionOnScreen()) return;
 				headerCrumbWarned = true;
 				try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
 			}
@@ -2487,6 +2491,11 @@ function mfxTr(hans, hant, en) {
 					headerCrumbPending = false;
 					adoptHeaderCrumbs();
 					if (headerCrumbs !== null) { headerCrumbMissSince = null; return; }
+					// No conversation on screen: the row is absent by design, so this is
+					// not a row that failed to mount. Clearing the start means opening a
+					// session a moment later begins a fresh wait instead of inheriting an
+					// already-spent one and reporting a rename on its first frame.
+					if (!sessionOnScreen()) { headerCrumbMissSince = null; return; }
 					// One rAF can lose the race with the Host mounting the header (this
 					// plugin applies before the conversation page does). The wait is WALL
 					// CLOCK, not a frame count: the body observer calls this once per
