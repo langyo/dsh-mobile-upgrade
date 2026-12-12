@@ -2371,7 +2371,7 @@ function mfxTr(hans, hant, en) {
 			var headerCrumbObserver = null;
 			var headerCrumbResize = null;
 			var headerCrumbWarned = false;
-			var headerCrumbMissSince = 0;
+			var headerCrumbMissSince = null;
 			var headerCrumbPinned = false;
 			var headerCrumbWidth = 0;
 			// Follow the end of the row, but never fight a reader. The ancestry is
@@ -2423,6 +2423,12 @@ function mfxTr(hans, hant, en) {
 				// that has not started): there the crumbs row is ABSENT BY DESIGN, so the
 				// "renamed class" story does not apply. The blank flag is the Host's own.
 				if (String(header.className || "").indexOf("_headerBlank") !== -1) return;
+				// Other pages (plugin manager, task manager) draw a draggable header
+				// with no session in it. The session chrome is what proves a
+				// conversation is open, and its actions slot is mounted exactly then.
+				var chrome = null;
+				try { chrome = document.querySelector('header[data-window-drag] [data-slot="conversation.session.header.actions"]'); } catch (e) {}
+				if (chrome === null) return;
 				headerCrumbWarned = true;
 				try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
 			}
@@ -2462,6 +2468,9 @@ function mfxTr(hans, hant, en) {
 						headerCrumbResize.observe(nav);
 					}
 				} catch (e) {}
+				// A row that is back re-arms the rename diagnostic: one false alarm must
+				// not silence the next real one.
+				headerCrumbWarned = false;
 				pinHeaderCrumbs('force');
 			}
 			var headerCrumbPending = false;
@@ -2471,14 +2480,14 @@ function mfxTr(hans, hant, en) {
 				var run = function () {
 					headerCrumbPending = false;
 					adoptHeaderCrumbs();
-					if (headerCrumbs !== null) { headerCrumbMissSince = 0; return; }
+					if (headerCrumbs !== null) { headerCrumbMissSince = null; return; }
 					// One rAF can lose the race with the Host mounting the header (this
 					// plugin applies before the conversation page does). The wait is WALL
 					// CLOCK, not a frame count: the body observer calls this once per
 					// mutation batch, so a streaming turn would spend a "wait a second"
 					// budget in ~130ms and then report a normal session switch as a
 					// renamed class.
-					if (headerCrumbMissSince === 0) headerCrumbMissSince = Date.now();
+					if (headerCrumbMissSince === null) headerCrumbMissSince = Date.now();
 					if (Date.now() - headerCrumbMissSince >= 1000) { warnMissingCrumbs(); return; }
 					try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
 				};

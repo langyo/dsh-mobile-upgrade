@@ -6782,6 +6782,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     const timers = []
     const watchers = []
     const windowListeners = {}
+    const frames = []
     let clock = 0
     class FakeMutation {
       constructor(callback) { this.kind = 'mutation'; this.callback = callback; this.targets = []; watchers.push(this) }
@@ -6797,7 +6798,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     const doc = {
       querySelector(selector) {
         if (selector === 'header[data-window-drag]') return holder.header
-        if (selector.includes('_crumbs')) return holder.row
+        if (selector.includes('data-slot')) return holder.slot === undefined ? {} : holder.slot
+        if (selector.includes('_crumbs')) {
+          // An unscoped lookup must NOT find the row: the slash menu owns one too.
+          return selector.startsWith('header[data-window-drag]') ? holder.row : null
+        }
         return null
       },
       body,
@@ -6806,7 +6811,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
       wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
     )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
-      (fn) => { fn(); return 1 },
+      (fn) => {
+        if (options.rafThrows === true) throw new Error('no frames')
+        if (options.queueFrames !== true) { fn(); return 1 }
+        frames.push(fn)
+        return frames.length
+      },
       {
         setTimeout: (fn) => timers.push(fn),
         addEventListener: (type, callback) => { (windowListeners[type] = windowListeners[type] || []).push(callback) },
@@ -6824,7 +6834,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       }
     }
     drain(rounds)
-    return { api, infos, watchers, drain, body, windowListeners }
+    return { api, infos, watchers, drain, body, windowListeners, frames }
   }
   const holder = { row: makeRow(600, 300, 0, true), header: {} }
   const mounted = holder.row
@@ -6904,7 +6914,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 crossing the narrow-screen breakpoint does not forget where the reader was',
     breakpointRow.scrollLeft === 100,
     'a hidden row reports 0 for everything, which reads as "at the end" and drags the reader forward on the way back')
-  const renamed = bootWiring({ row: null, header: {} })
+  const renamedHolder = { row: null, header: {} }
+  const renamed = bootWiring(renamedHolder)
   A('T151 a missing row with a header on screen raises exactly one diagnostic',
     renamed.infos.length === 1, JSON.stringify(renamed.infos))
   const busy = bootWiring({ row: null, header: {} }, 0)
@@ -6925,6 +6936,41 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'the Host renders the header on a blank page too; the crumbs row is absent by design there')
   const noHeader = bootWiring({ row: null, header: null })
   A('T151 no header on screen raises no diagnostic', noHeader.infos.length === 0, JSON.stringify(noHeader.infos))
+  const otherPage = bootWiring({ row: null, header: {}, slot: null })
+  A('T151 a page with a draggable header but no conversation is not a renamed class',
+    otherPage.infos.length === 0,
+    'the plugin manager and the task manager draw the same kind of header with no session in it')
+  const renamedBody = renamed.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === renamed.body))[0]
+  renamedHolder.row = makeRow(600, 300, 0, true)
+  renamedBody.callback()
+  renamedHolder.row.isConnected = false
+  renamedHolder.row = null
+  renamedBody.callback()
+  renamed.drain(1)
+  A('T151 a row that came back restarts the mount budget', renamed.infos.length === 1, JSON.stringify(renamed.infos.length))
+  renamed.drain()
+  A('T151 and re-arms the rename diagnostic for the next real one', renamed.infos.length === 2, JSON.stringify(renamed.infos.length))
+  const detachedHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const detachedRun = bootWiring(detachedHolder)
+  detachedHolder.row.isConnected = false
+  const pinnedBefore = detachedRun.api.state().pinned
+  detachedHolder.row.listeners.scroll()
+  A('T151 a detached row cannot report the reader as following',
+    detachedRun.api.state().pinned === pinnedBefore,
+    'a detached node reports zeroes, which read as "at the end"')
+  const noFrames = bootWiring({ row: makeRow(600, 300, 0, true), header: {} }, 12, { rafThrows: true })
+  A('T151 adoption still runs when requestAnimationFrame is unavailable',
+    noFrames.api.state().adopted !== null && noFrames.api.state().adopted.scrollLeft === maxOf(noFrames.api.state().adopted))
+  const queued = bootWiring({ row: null, header: {} }, 0, { queueFrames: true })
+  const queuedBody = queued.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === queued.body))[0]
+  const framesAfterBoot = queued.frames.length
+  for (let round = 0; round < 5; round += 1) queuedBody.callback()
+  const framesAfterBurst = queued.frames.length
+  queued.frames.shift()()
+  for (let round = 0; round < 5; round += 1) queuedBody.callback()
+  A('T151 a burst of body mutations queues one lookup per frame, not one per mutation',
+    framesAfterBoot === 1 && framesAfterBurst === 1 && queued.frames.length === 1,
+    JSON.stringify({ framesAfterBoot, framesAfterBurst, after: queued.frames.length }))
   const sameRow = { row: makeRow(600, 300, 0, true), header: {} }
   const sameRun = bootWiring(sameRow)
   const watched = sameRow.row
@@ -7009,7 +7055,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && /new ResizeObserver\(function \(\) \{ pinHeaderCrumbs\('resize'\); \}\)/.test(codeOnly),
     'the row retitles without resizing, and resizes without retitling: both must re-pin')
   A('T151 a late header is retried for a wall-clock second, not a frame count',
-    /headerCrumbMissSince === 0/.test(codeOnly)
+    /headerCrumbMissSince === null/.test(codeOnly)
       && /Date\.now\(\) - headerCrumbMissSince >= 1000/.test(codeOnly)
       && /window\.setTimeout\(scheduleCrumbAdopt, 120\)/.test(codeOnly),
     'a frame-count budget is spent in ~130ms during a streaming turn, then a normal session switch is reported as a renamed class')
