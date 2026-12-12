@@ -6712,6 +6712,35 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const crumbRules = leafRules.filter((rule) => rule.selector.includes('crumb'))
   const freezingPosition = crumbRules.filter((rule) => refusing(rule) && /:last-child/.test(rule.selector))
   const freezingOthers = crumbRules.filter((rule) => refusing(rule) && !/:last-child/.test(rule.selector))
+  // After the cascade, per target: the flex longhand counts too, and a later
+  // rule on the same target wins over an earlier one unless the earlier one is
+  // the only important rule. "Ancestor" is anything under the row carrying the
+  // crumb class; "last position" is anything ending in :last-child.
+  const shrinkOf = (rule) => {
+    const map = merged([rule])
+    let value
+    const flex = map.get('flex')
+    if (flex !== undefined) {
+      const parts = flex.split(' ')
+      value = parts.length === 3 ? Number(parts[1]) : 1
+    }
+    if (map.get('flex-shrink') !== undefined) value = Number(map.get('flex-shrink'))
+    return value
+  }
+  const important = (rule) => /!\s*important/.test(rule.body)
+  const effectiveShrink = (targets) => {
+    let chosen
+    for (const rule of leafRulesAll) {
+      if (!members(rule).some(targets)) continue
+      if (chosen === undefined || important(rule) || !important(chosen)) chosen = rule
+    }
+    return chosen === undefined ? 1 : (shrinkOf(chosen) ?? 1)
+  }
+  const ancestorsShrink = effectiveShrink((member) => member.includes('[class*=_crumb]') && !/:last-child$/.test(member))
+  const lastShrink = effectiveShrink((member) => /:last-child$/.test(member))
+  A('T151 after the cascade the ancestors still shrink and only the last position does not',
+    ancestorsShrink !== 0 && lastShrink === 0,
+    JSON.stringify({ ancestorsShrink, lastShrink }))
   A('T151 only the last position refuses to shrink — no rule freezes the ancestors',
     freezingOthers.length === 0 && freezingPosition.length > 0,
     JSON.stringify({ others: freezingOthers.map((rule) => rule.selector), last: freezingPosition.length }))
@@ -6733,6 +6762,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     var headerCrumbs = state.row
     var headerCrumbPinned = state.pinned
     var headerCrumbWidth = state.width
+    var MFX_CRUMBS_FOLLOW_SLACK = 4
     ${pinSource}
     return { pin: pinHeaderCrumbs, read: function () { return { pinned: headerCrumbPinned, width: headerCrumbWidth, row: headerCrumbs } } }
   `)({ row, pinned, width })
@@ -7161,8 +7191,14 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const nearEndHolder = { row: makeRow(600, 300, 0, true), header: {} }
   const nearEnd = bootWiring(nearEndHolder)
   const nearEndRow = nearEndHolder.row
-  nearEndRow.scrollLeft = maxOf(nearEndRow) - 10
+  nearEndRow.scrollLeft = maxOf(nearEndRow) - 2
   nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
+  nearEndRow.scrollLeft = maxOf(nearEndRow) - 30
+  nearEndRow.listeners.scroll()
+  nearEndRow.scrollWidth = nearEndRow.scrollWidth + 100
+  nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
+  A('T151 a reader who stepped back one compressed ancestor is not a follower',
+    nearEndRow.scrollLeft === maxOf(nearEndRow) - 130, String(nearEndRow.scrollLeft))
   A('T151 a row inside the follow tolerance keeps following',
     nearEndRow.scrollLeft === maxOf(nearEndRow),
     'the tolerance is what decides "still following"; tightening it to 0 stops following after any sub-pixel scroll')

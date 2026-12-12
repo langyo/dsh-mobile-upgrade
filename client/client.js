@@ -2317,9 +2317,10 @@ function mfxTr(hans, hant, en) {
 				// clips it; it squeezes every crumb down to the width of its text, so on
 				// a deep lineage the session you are standing on becomes an unreadable
 				// ellipsis. Keeping that one at its natural width is the fix: the row
-				// still fits (measured up to ~120 ancestors), so the ancestors stay on
-				// screen and the Host keeps compressing them. Only past that does the
-				// row overflow, and the scroll below is the fallback for that case.
+				// still fits until roughly a hundred ancestors (about a hundred at 1180px,
+				// more on a wider screen), so the ancestors stay in the row and the Host
+				// keeps compressing them. Only past that does the row overflow, and the
+				// scroll below is the fallback for that case.
 				// Scroll it horizontally instead; min-width: 0 makes the overflow happen
 				// inside the row instead of widening the header. Below 1024px the
 				// collector pill takes this row (media block below), so what scrolls is
@@ -2387,6 +2388,10 @@ function mfxTr(hans, hant, en) {
 			var headerCrumbWarned = false;
 			var headerCrumbMissSince = null;
 			var headerCrumbScope = null;
+			// How far from the end still counts as following. Sub-pixel rounding is all
+			// it has to absorb: a compressed ancestor is 20–35px wide, and a wider slack
+			// would call a reader who stepped back one ancestor a follower.
+			var MFX_CRUMBS_FOLLOW_SLACK = 4;
 			var headerCrumbPinned = false;
 			var headerCrumbWidth = 0;
 			// Follow the end of the row, but never fight a reader. The ancestry is
@@ -2416,7 +2421,7 @@ function mfxTr(hans, hant, en) {
 				var width = el.scrollWidth;
 				var grew = width > headerCrumbWidth;
 				headerCrumbWidth = width;
-				var atEnd = el.scrollWidth - el.clientWidth - el.scrollLeft <= 24;
+				var atEnd = el.scrollWidth - el.clientWidth - el.scrollLeft <= MFX_CRUMBS_FOLLOW_SLACK;
 				var follow = mode === 'force' || atEnd || (headerCrumbPinned === true && (grew || mode === 'resize'));
 				if (!follow) { headerCrumbPinned = false; return; }
 				try { el.scrollLeft = el.scrollWidth; } catch (e) { return; }
@@ -2433,7 +2438,7 @@ function mfxTr(hans, hant, en) {
 				// as "at the end". Browsers do not fire scroll while hidden today;
 				// one that does must not flip the reader back to following.
 				if (el.clientWidth === 0) return;
-				headerCrumbPinned = el.scrollWidth - el.clientWidth - el.scrollLeft <= 24;
+				headerCrumbPinned = el.scrollWidth - el.clientWidth - el.scrollLeft <= MFX_CRUMBS_FOLLOW_SLACK;
 			}
 			// Say once that the Host's row is gone: only after the retry budget is
 			// spent, and only when a session header is actually on screen. A row that
