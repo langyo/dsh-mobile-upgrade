@@ -2413,6 +2413,10 @@ function mfxTr(hans, hant, en) {
 				var header = null;
 				try { header = document.querySelector("header[data-window-drag]"); } catch (e) {}
 				if (header === null) return;
+				// The Host renders this header on a blank page too (hero screen, a session
+				// that has not started): there the crumbs row is ABSENT BY DESIGN, so the
+				// "renamed class" story does not apply. The blank flag is the Host's own.
+				if (String(header.className || "").indexOf("_headerBlank") !== -1) return;
 				headerCrumbWarned = true;
 				try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
 			}

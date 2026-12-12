@@ -6887,6 +6887,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'a header whose row is still mounting is not a renamed class')
   patient.drain()
   A('T151 the rename diagnostic fires once the budget is spent', patient.infos.length === 1, JSON.stringify(patient.infos))
+  const blank = bootWiring({ row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' } })
+  A('T151 the hero screen is not a renamed class',
+    blank.infos.length === 0,
+    'the Host renders the header on a blank page too; the crumbs row is absent by design there')
   const noHeader = bootWiring({ row: null, header: null })
   A('T151 no header on screen raises no diagnostic', noHeader.infos.length === 0, JSON.stringify(noHeader.infos))
   const second = makeRow(800, 300, 0, true)
