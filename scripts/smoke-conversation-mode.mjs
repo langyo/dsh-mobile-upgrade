@@ -6696,15 +6696,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     })
   /**
    * A member targets the crumbs ROW when the nav compound is the end of the
-   * subject: after "nav" come only attribute selectors or :not() lists, one of
-   * which names the crumbs class fragment. A pseudo-element or a combinator
-   * means something else is the target.
+   * subject: after "nav" come only attribute selectors, class names or :not()
+   * lists, one of which names the crumbs class fragment — or nothing at all,
+   * when the member is simply every nav under the session header. A
+   * pseudo-element or a combinator means something else is the target.
    */
   const targetsRow = (text) => {
     const at = text.lastIndexOf('nav')
     if (at === -1) return false
     const tail = text.slice(at + 3)
-    return /crumbs/.test(tail) && /^(?:\[[^\]]*\]|:not\([^()]*\))*$/.test(tail)
+    if (tail === '') return text.includes('header[data-window-drag]')
+    return /crumbs/.test(tail) && /^(?:\[[^\]]*\]|\.[\w-]+|:not\([^()]*\))*$/.test(tail)
   }
   const declarations = (body) => body
     .replace(/!important/g, '')
@@ -6828,10 +6830,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     var headerCrumbs = state.row
     var headerCrumbPinned = state.pinned
     var headerCrumbWidth = state.width
-    var MFX_CRUMBS_FOLLOW_SLACK = 4
+    var MFX_CRUMBS_FOLLOW_SLACK = Number((state.source.match(/MFX_CRUMBS_FOLLOW_SLACK = (\d+)/) || [])[1])
     ${pinSource}
     return { pin: pinHeaderCrumbs, read: function () { return { pinned: headerCrumbPinned, width: headerCrumbWidth, row: headerCrumbs } } }
-  `)({ row, pinned, width })
+  `)({ row, pinned, width, source: clientSrc })
   // A row that clamps like a browser: `scrollLeft = scrollWidth` and
   // `scrollLeft = scrollWidth - clientWidth` are then the same position, so an
   // equivalent rewrite stays green and only a wrong target reddens.
