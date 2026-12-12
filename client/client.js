@@ -2367,27 +2367,43 @@ function mfxTr(hans, hant, en) {
 			// One selector, shared by the stylesheet above and the scroll pin below,
 			// so the two cannot drift apart.
 			var MFX_CRUMBS_SELECTOR = 'header[data-window-drag] nav[class*="_crumbs"]';
-			// The row opens on its CURRENT end. The ancestry is [root, …, current]
-			// and overflow-x starts at 0, so on a deep lineage the session you are
-			// standing on sits off-screen — and the scrollbar is hidden, so nothing
-			// hints that it is there. Re-pin whenever the row's contents change (the
-			// same rule the panel's own breadcrumb follows).
 			var headerCrumbs = null;
 			var headerCrumbObserver = null;
+			var headerCrumbResize = null;
 			var headerCrumbWarned = false;
-			function pinHeaderCrumbs() {
-				if (headerCrumbs === null || !headerCrumbs.isConnected) return;
-				try { headerCrumbs.scrollLeft = headerCrumbs.scrollWidth; } catch (e) {}
+			var headerCrumbAttempts = 0;
+			var headerCrumbPinned = false;
+			var headerCrumbWidth = 0;
+			// Follow the end of the row, but never fight a reader. The ancestry is
+			// [root, …, current] and the scrollbar is hidden, so a reader who scrolled
+			// back to an ancestor has no cue that anything moved; a title update must
+			// not drag them forward. Three modes:
+			//   'force'  — a fresh row or a session switch: open on the current crumb;
+			//   'mutate' — the row's contents changed: follow only while already at the
+			//              end, or when the row grew while we were following it;
+			//   'resize' — the container changed width: keep following, but only if we
+			//              were following before the reader touched it.
+			function pinHeaderCrumbs(mode) {
+				var el = headerCrumbs;
+				if (el === null || el.isConnected !== true) { headerCrumbs = null; return; }
+				var width = el.scrollWidth;
+				var grew = width > headerCrumbWidth;
+				headerCrumbWidth = width;
+				var atEnd = el.scrollWidth - el.clientWidth - el.scrollLeft <= 24;
+				var follow = mode === 'force' || atEnd || (headerCrumbPinned === true && (grew || mode === 'resize'));
+				if (!follow) { headerCrumbPinned = false; return; }
+				try { el.scrollLeft = el.scrollWidth; } catch (e) { return; }
+				headerCrumbPinned = true;
 			}
 			function adoptHeaderCrumbs() {
 				var nav = null;
 				try { nav = document.querySelector(MFX_CRUMBS_SELECTOR); } catch (e) {}
 				if (nav === headerCrumbs) return;
 				headerCrumbs = nav;
-				if (headerCrumbObserver !== null) {
-					try { headerCrumbObserver.disconnect(); } catch (e) {}
-					headerCrumbObserver = null;
-				}
+				if (headerCrumbObserver !== null) { try { headerCrumbObserver.disconnect(); } catch (e) {} headerCrumbObserver = null; }
+				if (headerCrumbResize !== null) { try { headerCrumbResize.disconnect(); } catch (e) {} headerCrumbResize = null; }
+				headerCrumbPinned = false;
+				headerCrumbWidth = 0;
 				if (nav === null) {
 					// The Host renamed its class: the row silently goes back to clipping.
 					// One trace is better than hoping somebody notices the regression.
@@ -2397,22 +2413,43 @@ function mfxTr(hans, hant, en) {
 					}
 					return;
 				}
+				headerCrumbAttempts = 0;
 				try {
-					headerCrumbObserver = new MutationObserver(pinHeaderCrumbs);
+					headerCrumbObserver = new MutationObserver(function () { pinHeaderCrumbs('mutate'); });
 					headerCrumbObserver.observe(nav, { childList: true, subtree: true, characterData: true });
 				} catch (e) {}
-				pinHeaderCrumbs();
+				try {
+					if (typeof ResizeObserver === 'function') {
+						// Collapsing the sidebar, dragging the window or opening the right
+						// rail changes this column without touching the row's DOM: without
+						// this the row keeps a stale offset and the current crumb is hidden
+						// with no scrollbar to hint at it.
+						headerCrumbResize = new ResizeObserver(function () { pinHeaderCrumbs('resize'); });
+						headerCrumbResize.observe(nav);
+					}
+				} catch (e) {}
+				pinHeaderCrumbs('force');
 			}
 			var headerCrumbPending = false;
 			function scheduleCrumbAdopt() {
 				if (headerCrumbPending) return;
 				headerCrumbPending = true;
-				try { requestAnimationFrame(function () { headerCrumbPending = false; adoptHeaderCrumbs(); }); }
-				catch (e) { headerCrumbPending = false; adoptHeaderCrumbs(); }
+				var run = function () {
+					headerCrumbPending = false;
+					adoptHeaderCrumbs();
+					// One rAF can lose the race with the Host mounting the header (this
+					// plugin applies before the conversation page does), so retry a
+					// bounded number of times instead of assuming the first frame wins.
+					if (headerCrumbs === null && headerCrumbAttempts < 8) {
+						headerCrumbAttempts += 1;
+						try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
+					}
+				};
+				try { requestAnimationFrame(run); } catch (e) { run(); }
 			}
 			try {
 				// This body observer only re-finds the row after the Host remounts it;
-				// once the row is tracked, its own observer drives the pin.
+				// once the row is tracked, its own observers drive the pin.
 				new MutationObserver(function () {
 					if (headerCrumbs !== null && headerCrumbs.isConnected) return;
 					scheduleCrumbAdopt();

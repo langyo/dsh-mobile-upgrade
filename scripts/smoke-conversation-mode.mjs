@@ -6572,22 +6572,26 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'four hot routes + engine delegations present in lib/index.js')
 }
 
-// T151: the header's crumbs row SCROLLS instead of clipping. A deep lineage
-// (root › … › current) used to overflow and hide the session the operator is
-// standing on. The style block is EVALUATED here, not grepped:
-//   * a rule that survives only as a comment cannot pass;
-//   * a rule moved inside the narrow-screen block cannot pass (the row is
-//     display:none there);
-//   * declarations are compared as an unordered, !important-free set, so a
-//     semantically identical reformat stays green;
-//   * the LAST matching rule wins in CSS, so a later contradiction fails even
-//     when an earlier rule says the right thing.
-// The row is scoped to the Host's own header so the slash menu's nav._crumbs
-// keeps its wrapping row.
-// MUT:crumb-scroll — rules moved into the media block, rules commented out,
-// the ancestor scope dropped, overflow-x flipped to hidden, and a later
-// contradicting rule all redden this block; reordering declarations and
-// writing `overflow-x:auto!important` do not.
+// T151: the header's crumbs row SCROLLS instead of clipping, and OPENS ON the
+// current session. A deep lineage (root › … › current) used to overflow and
+// hide the session the operator is standing on: the Host's .crumbs is
+// overflow:hidden and its parent is overflow:clip, so there is no scroll
+// container to inherit.
+//
+// What this block defends, and how:
+//   * the stylesheet is EVALUATED, so a rule that survives only as a `//`
+//     comment is gone, and a CSS /* */ comment is stripped as text;
+//   * the narrow-screen block is found by BRACE MATCHING, so a rule appended
+//     AFTER it is a top-level rule, not a narrow-screen one;
+//   * declarations are merged in document order (later wins, like CSS), so an
+//     unrelated extra rule changes nothing and a same-block contradiction does;
+//   * the row must not end up hidden, which is the "stop scrolling by removing
+//     the row" regression;
+//   * every crumbs selector must carry the header scope, so the slash menu's
+//     nav._crumbs keeps its own wrapping row;
+//   * the scroll pin is EXECUTED against fake rows, because a substring match
+//     cannot tell a live assignment from one that is commented out, short
+//     circuited, or missing its reader-position guard.
 {
   const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
   const open = 'hstyle.textContent = ['
@@ -6595,68 +6599,162 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const to = clientSrc.indexOf('].join("\\n")', from)
   A('T151 the header style is a literal list this test can evaluate', from !== -1 && to > from,
     'a grep cannot tell a rule from a comment, nor which block a rule sits in')
-  const rules = new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))()
-  const css = rules.join('\n')
+  // CSS comments are text: a rule inside /* */ never applies.
+  const css = new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))()
+    .join('\n')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+  const matchBrace = (text, brace) => {
+    let depth = 0
+    for (let index = brace; index < text.length; index += 1) {
+      if (text[index] === '{') depth += 1
+      else if (text[index] === '}') { depth -= 1; if (depth === 0) return index }
+    }
+    return -1
+  }
   const mediaAt = css.indexOf('@media (max-width: 1023px)')
-  const wide = mediaAt === -1 ? css : css.slice(0, mediaAt)
-  const narrow = mediaAt === -1 ? '' : css.slice(mediaAt)
+  const mediaOpen = mediaAt === -1 ? -1 : css.indexOf('{', mediaAt)
+  const mediaEnd = mediaOpen === -1 ? -1 : matchBrace(css, mediaOpen)
+  A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
+    'the block boundaries are what splits "wide" from "narrow"')
   const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"]'
-  /** Every declaration block in `source` whose selector is exactly `selector`. */
-  const bodies = (source, selector) => {
+  /** Every block whose selector is exactly `selector`, in document order. */
+  const bodies = (selector) => {
     const found = []
     let cursor = 0
     for (;;) {
-      const at = source.indexOf(selector, cursor)
+      const at = css.indexOf(selector, cursor)
       if (at === -1) return found
       cursor = at + selector.length
-      const brace = source.indexOf('{', cursor)
-      if (brace === -1 || source.slice(cursor, brace).trim() !== '') continue
-      const end = source.indexOf('}', brace)
+      const brace = css.indexOf('{', cursor)
+      if (brace === -1) return found
+      if (css.slice(cursor, brace).trim() !== '') continue
+      const end = matchBrace(css, brace)
       if (end === -1) return found
-      found.push(source.slice(brace + 1, end))
+      found.push({ at, body: css.slice(brace + 1, end) })
     }
   }
-  /** One block as an ordered declaration list: !important and padding removed. */
   const declarations = (body) => body
     .replace(/!important/g, '')
     .split(';')
     .map((entry) => entry.replace(/\s+/g, ' ').trim().replace(/\s*:\s*/, ': '))
     .filter((entry) => entry !== '')
-  const rowBodies = bodies(wide, CRUMBS)
-  const row = declarations(rowBodies[rowBodies.length - 1] ?? '')
+  /** Later declarations win, like the cascade inside and across blocks. */
+  const merged = (blocks) => {
+    const map = new Map()
+    for (const block of blocks) {
+      for (const entry of declarations(block.body)) {
+        const split = entry.indexOf(': ')
+        map.set(entry.slice(0, split), entry.slice(split + 2))
+      }
+    }
+    return map
+  }
+  const insideNarrow = (block) => mediaAt !== -1 && block.at > mediaAt && block.at < mediaEnd
+  const rowBlocks = bodies(CRUMBS)
+  const row = merged(rowBlocks.filter((block) => !insideNarrow(block)))
   A('T151 the effective crumbs row rule scrolls and keeps its scrollbar out',
-    row.includes('overflow-x: auto')
-      && row.includes('scrollbar-width: none')
-      && row.includes('overscroll-behavior-x: contain'),
-    JSON.stringify(row))
-  A('T151 the webkit scrollbar is hidden too',
-    declarations(bodies(wide, CRUMBS + '::-webkit-scrollbar').pop() ?? '').includes('display: none'),
-    'Chromium/WebKit hide it here; Firefox uses scrollbar-width')
-  A('T151 the scrolling rule stays OUTSIDE the narrow-screen block',
-    mediaAt > 0
-      && bodies(narrow, CRUMBS).every((body) => !declarations(body).some((entry) => entry.startsWith('overflow-x'))),
+    row.get('overflow-x') === 'auto'
+      && row.get('scrollbar-width') === 'none'
+      && row.get('overscroll-behavior-x') === 'contain',
+    JSON.stringify([...row]))
+  A('T151 the row is never hidden at full width',
+    row.get('display') !== 'none',
+    'hiding the row is the "fix it by removing it" regression')
+  A('T151 the scrolling rule is not inside the narrow-screen block',
+    rowBlocks.some((block) => !insideNarrow(block)),
     'inside that block the row is display:none, so a rule moved there never runs')
+  A('T151 the webkit scrollbar is hidden too',
+    merged(bodies(CRUMBS + '::-webkit-scrollbar')).get('display') === 'none',
+    'Chromium/WebKit hide it here; Firefox uses scrollbar-width')
+  A('T151 the narrow-screen hide covers only the header row',
+    merged(rowBlocks.filter(insideNarrow)).get('display') === 'none',
+    'the block hides the header row; the slash menu keeps its own line')
   const occurrences = css.split('nav[class*="_crumbs"]').length - 1
   const scoped = css.split(CRUMBS).length - 1
   A('T151 every crumbs selector is scoped to the header',
     occurrences > 0 && scoped === occurrences,
     'the input-trigger menu renders nav._crumbs too: unscoped rules restyle its row')
-  A('T151 the narrow-screen hide carries the same scope',
-    declarations(bodies(narrow, CRUMBS).pop() ?? '').includes('display: none'),
-    'unscoped, the <=1023px rule hid the slash menu breadcrumb line')
-  const crumb = declarations(bodies(wide, CRUMBS + ' [class*="_crumb"]').pop() ?? '')
+  const crumb = merged(bodies(CRUMBS + ' [class*="_crumb"]'))
   A('T151 a crumb keeps its natural width inside the scrolling row',
-    row.includes('min-width: 0') && crumb.includes('flex: 0 0 auto') && crumb.includes('white-space: nowrap'),
-    JSON.stringify({ row, crumb }))
-  A('T151 the row opens on the CURRENT crumb, not on the root',
-    clientSrc.includes('headerCrumbs.scrollLeft = headerCrumbs.scrollWidth')
-      && /headerCrumbObserver = new MutationObserver\(pinHeaderCrumbs\)/.test(clientSrc),
-    'overflow-x opens at scrollLeft 0 with the scrollbar hidden: without the pin the session you are on sits off-screen and nothing hints at it')
+    row.get('min-width') === '0' && crumb.get('flex') === '0 0 auto' && crumb.get('white-space') === 'nowrap',
+    JSON.stringify([...crumb]))
+
+  // ---- the scroll pin, executed
+  const pinSource = (() => {
+    const at = clientSrc.indexOf('function pinHeaderCrumbs(')
+    if (at === -1) return ''
+    const brace = clientSrc.indexOf('{', at)
+    const end = brace === -1 ? -1 : matchBrace(clientSrc, brace)
+    return end === -1 ? '' : clientSrc.slice(at, end + 1)
+  })()
+  A('T151 the scroll pin is a function this test can run', pinSource !== '',
+    'a substring match cannot tell a live assignment from a dead one')
+  const loadPin = (row, pinned, width) => new Function('state', `
+    var headerCrumbs = state.row
+    var headerCrumbPinned = state.pinned
+    var headerCrumbWidth = state.width
+    ${pinSource}
+    return { pin: pinHeaderCrumbs, read: function () { return { pinned: headerCrumbPinned, width: headerCrumbWidth, row: headerCrumbs } } }
+  `)({ row, pinned, width })
+  // A row that clamps like a browser: `scrollLeft = scrollWidth` and
+  // `scrollLeft = scrollWidth - clientWidth` are then the same position, so an
+  // equivalent rewrite stays green and only a wrong target reddens.
+  const makeRow = (scrollWidth, clientWidth, scrollLeft, isConnected) => {
+    let value = scrollLeft
+    return {
+      isConnected,
+      scrollWidth,
+      clientWidth,
+      get scrollLeft() { return value },
+      set scrollLeft(next) { value = Math.max(0, Math.min(next, scrollWidth - clientWidth)) },
+    }
+  }
+  const maxOf = (row) => Math.max(0, row.scrollWidth - row.clientWidth)
+  const wideRow = makeRow(600, 300, 0, true)
+  const fresh = loadPin(wideRow, false, 0)
+  fresh.pin('force')
+  A('T151 the row opens on the CURRENT crumb', wideRow.scrollLeft === maxOf(wideRow), JSON.stringify(wideRow.scrollLeft))
+  wideRow.scrollLeft = 120
+  fresh.pin('mutate')
+  A('T151 a reader who scrolled back to an ancestor is not dragged to the end',
+    wideRow.scrollLeft === 120,
+    'the Host retitles crumbs on every list tick, so this would fight the reader constantly')
+  const growing = makeRow(700, 300, 300, true)
+  const follower = loadPin(growing, true, 600)
+  follower.pin('mutate')
+  A('T151 a row that grows while it is following stays on the current crumb',
+    growing.scrollLeft === maxOf(growing), JSON.stringify(growing.scrollLeft))
+  const narrowed = makeRow(700, 200, 250, true)
+  const onResize = loadPin(narrowed, true, 700)
+  onResize.pin('resize')
+  A('T151 a narrowed container re-pins instead of keeping a stale offset',
+    narrowed.scrollLeft === maxOf(narrowed),
+    'collapsing the sidebar or opening the right rail changes this column without touching the row')
+  const detached = makeRow(600, 300, 0, false)
+  const stale = loadPin(detached, true, 0)
+  stale.pin('force')
+  A('T151 a detached row is dropped instead of written to',
+    stale.read().row === null && detached.scrollLeft === 0)
+  const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*'([^']+)'/)
   A('T151 the stylesheet and the scroll pin share one selector',
-    clientSrc.includes("var MFX_CRUMBS_SELECTOR = '" + CRUMBS + "'"),
+    selectorDecl !== null && selectorDecl[1] === CRUMBS,
     'a second copy would let the scope drift between style and script')
+  // Statement-level wiring, checked on comment-stripped source so a `//` in
+  // front of a line cannot keep the string alive.
+  const codeOnly = clientSrc.replace(/^[ \t]*\/\/.*$/gm, '')
+  A('T151 adoption looks the row up by the shared selector',
+    /document\.querySelector\(\s*MFX_CRUMBS_SELECTOR\s*\)/.test(codeOnly),
+    'a second selector literal would let the lookup drift from the stylesheet')
+  A('T151 content changes drive the pin, container changes drive it too',
+    /new MutationObserver\(function \(\) \{ pinHeaderCrumbs\('mutate'\); \}\)/.test(codeOnly)
+      && /headerCrumbObserver\.observe\(nav, \{[^}]*characterData: true/.test(codeOnly)
+      && /new ResizeObserver\(function \(\) \{ pinHeaderCrumbs\('resize'\); \}\)/.test(codeOnly),
+    'the row retitles without resizing, and resizes without retitling: both must re-pin')
+  A('T151 adoption is scheduled at load, not left to wait for a mutation',
+    (codeOnly.match(/^[ \t]*scheduleCrumbAdopt\(\);\s*$/gm) || []).length >= 2,
+    'the header may already be mounted when this plugin applies: the observer alone only reacts to a later mutation')
   A('T151 a renamed host class leaves a diagnostic instead of failing silently',
-    clientSrc.includes('header crumbs row not found'),
+    codeOnly.includes('header crumbs row not found'),
     'the fix rides a host class name: if the name changes, nothing else would notice')
 }
 
