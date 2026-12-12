@@ -2386,6 +2386,12 @@ function mfxTr(hans, hant, en) {
 			function pinHeaderCrumbs(mode) {
 				var el = headerCrumbs;
 				if (el === null || el.isConnected !== true) { headerCrumbs = null; return; }
+				// A hidden row reports 0 for every metric, so "distance to the end"
+				// is 0 and would read as "the reader is following". That silently
+				// forgets where the reader was when the screen crosses the
+				// narrow-screen breakpoint and the row comes back. Keep the state
+				// untouched while the row is not laid out.
+				if (el.clientWidth === 0) { headerCrumbWidth = el.scrollWidth; return; }
 				var width = el.scrollWidth;
 				var grew = width > headerCrumbWidth;
 				headerCrumbWidth = width;
@@ -2420,6 +2426,12 @@ function mfxTr(hans, hant, en) {
 				headerCrumbWarned = true;
 				try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
 			}
+			// Named so the fallback listener can be taken off again: an anonymous
+			// one piles up one per session switch on a browser without
+			// ResizeObserver.
+			function noteContainerChange() {
+				pinHeaderCrumbs('resize');
+			}
 			function adoptHeaderCrumbs() {
 				var nav = null;
 				try { nav = document.querySelector(MFX_CRUMBS_SELECTOR); } catch (e) {}
@@ -2427,6 +2439,7 @@ function mfxTr(hans, hant, en) {
 				headerCrumbs = nav;
 				if (headerCrumbObserver !== null) { try { headerCrumbObserver.disconnect(); } catch (e) {} headerCrumbObserver = null; }
 				if (headerCrumbResize !== null) { try { headerCrumbResize.disconnect(); } catch (e) {} headerCrumbResize = null; }
+				try { window.removeEventListener("resize", noteContainerChange); } catch (e) {}
 				headerCrumbPinned = false;
 				headerCrumbWidth = 0;
 				if (nav === null) return;
@@ -2439,7 +2452,7 @@ function mfxTr(hans, hant, en) {
 					if (typeof ResizeObserver !== 'function') {
 						// Old browser: the same trigger through the window, so a container
 						// change still re-pins instead of silently keeping a stale offset.
-						try { window.addEventListener("resize", function () { pinHeaderCrumbs('resize'); }, { passive: true }); } catch (e) {}
+						try { window.addEventListener("resize", noteContainerChange, { passive: true }); } catch (e) {}
 					} else {
 						// Collapsing the sidebar, dragging the window or opening the right
 						// rail changes this column without touching the row's DOM: without

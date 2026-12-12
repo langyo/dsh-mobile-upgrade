@@ -6809,7 +6809,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       (fn) => { fn(); return 1 },
       {
         setTimeout: (fn) => timers.push(fn),
-        addEventListener: (type, callback) => { windowListeners[type] = callback },
+        addEventListener: (type, callback) => { (windowListeners[type] = windowListeners[type] || []).push(callback) },
+        removeEventListener: (type, callback) => {
+          const list = windowListeners[type] || []
+          const at = list.indexOf(callback)
+          if (at >= 0) list.splice(at, 1)
+        },
       },
       { info: (text) => infos.push(text) }, { now: () => clock })
     const drain = (count = 12) => {
@@ -6882,6 +6887,23 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 a remounted row is re-adopted through the body watcher',
     remount.api.state().adopted === replacement && replacement.scrollLeft === maxOf(replacement),
     JSON.stringify({ adopted: remount.api.state().adopted === replacement }))
+  const breakpointHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const breakpoint = bootWiring(breakpointHolder)
+  const breakpointRow = breakpointHolder.row
+  breakpointRow.scrollLeft = 100
+  breakpoint.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === breakpointRow))[0].callback()
+  const breakpointResize = breakpoint.watchers.filter((entry) => entry.kind === 'resize')[0]
+  breakpointRow.clientWidth = 0
+  breakpointRow.scrollWidth = 0
+  breakpointRow.scrollLeft = 0
+  breakpointResize.callback()
+  breakpointRow.clientWidth = 300
+  breakpointRow.scrollWidth = 700
+  breakpointRow.scrollLeft = 100
+  breakpointResize.callback()
+  A('T151 crossing the narrow-screen breakpoint does not forget where the reader was',
+    breakpointRow.scrollLeft === 100,
+    'a hidden row reports 0 for everything, which reads as "at the end" and drags the reader forward on the way back')
   const renamed = bootWiring({ row: null, header: {} })
   A('T151 a missing row with a header on screen raises exactly one diagnostic',
     renamed.infos.length === 1, JSON.stringify(renamed.infos))
@@ -6942,10 +6964,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const noRoHolder = { row: makeRow(700, 200, 100, true), header: {} }
   const noRo = bootWiring(noRoHolder, 12, { noResizeObserver: true })
   A('T151 without ResizeObserver the window still drives the re-pin',
-    typeof noRo.windowListeners.resize === 'function',
+    (noRo.windowListeners.resize || []).length === 1,
     'an old browser would otherwise keep a stale offset silently')
+  noRoHolder.row = makeRow(700, 200, 100, true)
+  noRo.api.adopt()
+  noRoHolder.row = makeRow(700, 200, 100, true)
+  noRo.api.adopt()
+  A('T151 the window fallback does not pile up one listener per session switch',
+    (noRo.windowListeners.resize || []).length === 1,
+    'the fallback used to be an anonymous function nothing could remove')
   noRoHolder.row.scrollLeft = 120
-  noRo.windowListeners.resize()
+  noRo.windowListeners.resize[0]()
   A('T151 the window fallback re-pins a following row', noRoHolder.row.scrollLeft === maxOf(noRoHolder.row))
   const nearEndHolder = { row: makeRow(600, 300, 0, true), header: {} }
   const nearEnd = bootWiring(nearEndHolder)
