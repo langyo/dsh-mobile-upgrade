@@ -3946,7 +3946,7 @@ function mfxTr(hans, hant, en) {
 				return rows.filter(function (row) {
 					return row.provider !== "" && row.model !== "";
 				}).map(function (row) {
-					return row.provider + "/" + row.model + (row.limit ? "*" + row.limit : "");
+					return row.provider + "/" + row.model + (row.limit > 0 ? "*" + row.limit : "");
 				}).join("\n");
 			}
 			/** The lane the host half should be using right now. */

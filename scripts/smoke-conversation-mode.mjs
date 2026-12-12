@@ -7352,7 +7352,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
 {
   const wiringSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
   A('T154 the scheduler hooks the awaited per-dispatch waterfall',
-    /ctx\.on\('tools\/pre-execute', onPreExecute\)/.test(wiringSrc)
+    /scoped\.on\('tools\/pre-execute', onPreExecute\)/.test(wiringSrc)
       && /exec\.arguments = \{ \.\.\.request, provider: route\.provider, model: route\.model \}/.test(wiringSrc),
     'the chosen rung is stamped on the call itself, not on a mount-time face')
   A('T154 the frozen face is gone: nothing defines or wraps a provider route face',
@@ -7379,9 +7379,11 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       && /if \(exec\?\.name === 'subagent' && result\?\.isError === true\) releasePending\(exec\)/.test(wiringSrc),
     'fail open, and a call that died before any child started frees its rung')
   A('T154 reservations are settled by the Host run boundaries',
-    /ctx\.on\('subagent\/start'/.test(wiringSrc)
-      && /ctx\.on\('subagent\/end'/.test(wiringSrc)
-      && /counted\.set\(info\.runId, live\)/.test(wiringSrc),
+    /scoped\.on\('subagent\/start'/.test(wiringSrc)
+      && /scoped\.on\('subagent\/end'/.test(wiringSrc)
+      && /counted\.set\(info\.runId, live\)/.test(wiringSrc)
+      && /scoped\.on\('subagent\/start'/.test(wiringSrc)
+      && /scoped\.on\('subagent\/end'/.test(wiringSrc),
     'start consumes the reservation, end releases the slot: the count is runId-paired')
 }
 
@@ -7534,6 +7536,38 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   const textOf = new Function(clientText.slice(at, end) + '\n; return cmLadderText')()
   const halfFilled = [{ provider: 'a', model: '' }, { provider: '', model: 'm' }]
   A('T158 a half-filled row is a placeholder, not a rung', textOf(halfFilled) === '', JSON.stringify(textOf(halfFilled)))
+  A('T158 a non-positive cap is not written back as a cap',
+    textOf([{ provider: 'a', model: 'b', limit: -3 }]) === 'a/b' && textOf([{ provider: 'a', model: 'b', limit: 0 }]) === 'a/b',
+    JSON.stringify([textOf([{ provider: 'a', model: 'b', limit: -3 }]), textOf([{ provider: 'a', model: 'b', limit: 0 }])]))
+  A('T158 a positive cap survives the round trip',
+    textOf([{ provider: 'a', model: 'b', limit: 4 }]) === 'a/b*4')
+}
+
+// T159: THE TWO WAYS A CAPPED LADDER COULD STRAND A TURN FOREVER, and the one
+// way a hand-edited config could take the hook down. Nested delegations and
+// malformed rungs are both reachable from the settings page alone.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  const closed = createScheduler(() => ({ schedulerLadder: [{ provider: 'celestia', model: 'glm-5.3-flash', limit: 1 }] }))
+  const rung = { provider: 'celestia', model: 'glm-5.3-flash' }
+  closed.take(rung)
+  A('T159 a capped-and-full ladder would hold a nested delegation forever',
+    closed.pick() === undefined && closed.inspect().held.length === 0,
+    'the hold itself is the deadlock: the slot it waits for is held by its own ancestor')
+  const broken = createScheduler(() => { throw new Error('config read failed') })
+  A('T159 a config reader that throws yields no ladder instead of taking the hook down',
+    broken.ladder().length === 0 && broken.pick() === undefined)
+  const hand = createScheduler(() => ({ schedulerLadder: [null, { provider: '', model: 'x' }, { provider: 'a', model: 'b' }] }))
+  A('T159 a malformed rung is skipped, not fatal',
+    hand.ladder().length === 1 && hand.pick().provider === 'a', JSON.stringify(hand.ladder()))
+  const src = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T159 a nested delegation is answered without queueing',
+    /const nested = exec\.agent\?\.session\?\.header\?\.origin === 'subagent'/.test(src)
+      && /route\.unqueued === true\) scheduler\.take/.test(src),
+    'with every rung capped, queueing a child that has its own children deadlocks the tree')
+  A('T159 the hooks ride the injected scope so a service re-mount cannot double them',
+    /scoped\.on\('tools\/pre-execute'/.test(src) && !/^\s{4}ctx\.on\('tools\/pre-execute'/m.test(src),
+    'the listeners used to outlive a re-mounted body, so capacity doubled')
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
