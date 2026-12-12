@@ -734,12 +734,20 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   {
     const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
     A('T11 the host half installs the engine with an unwrapping closure',
-      /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+      /const readPluginConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+        && /map\(\(\[key, value\]\) => \[key, toggleValue\(value\)\]\)/.test(hostSource)
+        && /const modeConfig = readPluginConfig/.test(hostSource)
         && /installConversationMode\(ctx, logger, modeConfig,/.test(hostSource)
         && !/installConversationMode\(ctx, logger, \(\) => config/.test(hostSource)
         // The durable writer is a package export, not a Session method.
         && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
       'wiring checked')
+    // The scheduler read the SAME unwrapped config. It used to call an
+    // undefined `readConfig`, which threw on the first Host read.
+    A('T11 the scheduler reads the shared unwrapped config, not an undefined reader',
+      /createScheduler\(\(\) => parseLadderConfig\(readPluginConfig\(\)\)\)/.test(hostSource)
+        && !/readConfig/.test(hostSource),
+      'scheduler config wiring checked')
   }
   if (dshRequire === null) {
     A('T11 host tree unavailable here — volatile-ref stage skipped', true)
@@ -6570,6 +6578,214 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && routesSrc.includes('engine.renameSession')
       && routesSrc.includes('engine.injectBrief'),
     'four hot routes + engine delegations present in lib/index.js')
+}
+
+
+// T152: THE SUBAGENT MODEL LADDER. The Operator's rule: prefer the first
+// rung, spill DOWN when it is full, and the last rung is unlimited unless it
+// is explicitly capped — so the ladder always terminates. A closed ladder that
+// is entirely full must HOLD instead of starting a child, and the hold must be
+// visible on the state face.
+// MUT:ladder-spill — returning the first rung unconditionally reddens these.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  let config = { schedulerEnabled: true, schedulerLadder: [
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash', limit: 2 },
+    { provider: 'zai-coding-cn', model: 'glm-5.4', limit: 1 },
+  ] }
+  let clock = 1000
+  const scheduler = createScheduler(() => config, () => clock)
+
+  const first = scheduler.pick()
+  A('T152 the first rung wins while it has room',
+    first.provider === 'zai-coding-cn' && first.model === 'glm-5.3-flash',
+    JSON.stringify(first))
+
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const spilled = scheduler.pick()
+  A('T152 a full rung spills DOWN to the next rung',
+    spilled.provider === 'zai-coding-cn' && spilled.model === 'glm-5.4',
+    JSON.stringify({ spilled, state: scheduler.inspect() }))
+
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.4' })
+  A('T152 a closed ladder reports that it admits no more',
+    scheduler.pick() === undefined && scheduler.admitsMore() === false,
+    JSON.stringify(scheduler.inspect()))
+
+  clock = 2500
+  let granted = null
+  void scheduler.acquire('review the parser').then((route) => { granted = route })
+  await drainAll()
+  A('T152 a closed-and-full ladder HOLDS the delegation instead of starting it',
+    granted === null && scheduler.inspect().held.length === 1,
+    JSON.stringify(scheduler.inspect()))
+
+  // A slot frees on the TOP rung: the held delegation must take THAT rung even
+  // though the lower one is also free — priority order, not arrival order.
+  scheduler.release({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await drainAll()
+  A('T152 a freed slot wakes the held delegation by priority order',
+    granted !== null && granted.model === 'glm-5.3-flash'
+      && scheduler.inspect().held.length === 0,
+    JSON.stringify({ granted, state: scheduler.inspect() }))
+  scheduler.release({ provider: 'zai-coding-cn', model: 'glm-5.4' })
+
+  // An open ladder (last rung uncapped) NEVER holds.
+  config = { schedulerEnabled: true, schedulerLadder: [
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash', limit: 1 },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+  ] }
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const openPick = scheduler.pick()
+  A('T152 an uncapped last rung always admits, so the ladder never holds',
+    openPick.provider === 'celestia' && openPick.model === 'deepseek-v4.1-flash-1017'
+      && scheduler.admitsMore() === true,
+    JSON.stringify(openPick))
+
+  // Disabled: the getter face must fall back, and nothing is queued.
+  config = { schedulerEnabled: false, schedulerLadder: [{ provider: 'x', model: 'y' }] }
+  A('T152 the ladder still answers a route when every rung is full (preview never hangs)',
+    scheduler.preview() !== undefined,
+    JSON.stringify(scheduler.preview()))
+
+  scheduler.dispose()
+}
+
+// T153: the ladder has a UI, and its ordering is user-controlled. The panel
+// section, the per-rung cap input and the reorder affordances must all be in
+// the served client, and the editor must write the SAME line text the host
+// half parses (a UI that writes a different shape would look right and do
+// nothing).
+// MUT:ladder-ui — dropping the section, the cap input or the reorder buttons
+// reddens one assertion each.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T153 the settings page renders a subagent ladder section',
+    clientSrc.includes('mfx-cm-scheduler')
+      && /\bcmT\(\s*"子代理模型阶梯"/.test(clientSrc),
+    'ladder section present with a localized title')
+  A('T153 every rung carries a concurrency cap input',
+    /type: "number", min: "1", step: "1"/.test(clientSrc)
+      && /aria-label": cmT\("并发上限 "/.test(clientSrc),
+    'per-rung numeric cap input')
+  A('T153 the rungs are reordered in place',
+    /aria-label": cmT\("上移"/.test(clientSrc)
+      && /aria-label": cmT\("下移"/.test(clientSrc)
+      && /function moveLadder\(from, to\)/.test(clientSrc),
+    'up/down reorder affordances wired to moveLadder')
+  A('T153 the editor writes the same line text the host parses',
+    /cmWrite\("schedulerLadder", cmLadderText\(rows\)\)/.test(clientSrc)
+      && hostSrc.includes("schedulerLadder: z.string()")
+      && hostSrc.includes("function parseLadderConfig("),
+    'client writes provider/model[*limit] lines; host parses the same shape')
+}
+
+// T154: THE WIRING. The ladder is applied through the Host's
+// `tools/pre-execute` waterfall — the one seam the pipeline awaits per
+// delegation — and NOT through `provider.agentRouteDefaults`, which
+// dsh-tool-subagent reads once inside its own mount() and freezes.
+{
+  const wiringSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T154 the scheduler hooks the awaited per-dispatch waterfall',
+    /ctx\.on\('tools\/pre-execute', onPreExecute\)/.test(wiringSrc)
+      && /exec\.arguments = \{ \.\.\.request, provider: route\.provider, model: route\.model \}/.test(wiringSrc),
+    'the chosen rung is stamped on the call itself, not on a mount-time face')
+  A('T154 the frozen face is gone: nothing defines or wraps a provider route face',
+    !/Object\.defineProperty\(\s*provider/.test(wiringSrc)
+      && !wiringSrc.includes("subagent/provider-added")
+      && !/agentRouteDefaults\s*[:=]/.test(wiringSrc),
+    'the getter answered the first delegation only, and wrapping the provider at add-time cannot see later reads')
+  A('T154 every unprovable case falls OPEN to the Host routing',
+    /if \(allowed === undefined\) return next\(\)/.test(wiringSrc)
+      && /if \(eligible\.length === 0\) return next\(\)/.test(wiringSrc)
+      && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc)
+      && /if \(readPluginConfig\(\)\.schedulerEnabled === false\) return next\(\)/.test(wiringSrc),
+    'no Session policy, no authorized rung, an explicit request, a disabled ladder: leave the call alone')
+  A('T154 a tool that does not declare provider/model is left alone',
+    /const fields = ctx\.get\('tools'\)\?\.executable\?\.\('subagent', exec\.agent, exec\.toolSet\)\?\.parameters\?\.properties/.test(wiringSrc)
+      && /fields\.provider === undefined \|\| fields\.model === undefined\) return next\(\)/.test(wiringSrc),
+    'model selection off means the fields are not on the schema: stamping them would be stripped or rejected')
+  A('T154 the ladder is only asked for a rung the Session authorizes',
+    /scheduler\.acquire\(String\(request\.description[\s\S]{0,40}?\), eligible\)/.test(wiringSrc)
+      && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc),
+    'stamping an unauthorized route would fail the delegation instead of routing it')
+  A('T154 a refused stamp gives the slot back instead of leaking it',
+    /could not stamp the chosen route/.test(wiringSrc)
+      && /if \(exec\?\.name === 'subagent' && result\?\.isError === true\) releasePending\(exec\)/.test(wiringSrc),
+    'fail open, and a call that died before any child started frees its rung')
+  A('T154 reservations are settled by the Host run boundaries',
+    /ctx\.on\('subagent\/start'/.test(wiringSrc)
+      && /ctx\.on\('subagent\/end'/.test(wiringSrc)
+      && /counted\.set\(info\.runId, route\)/.test(wiringSrc),
+    'start consumes the reservation, end releases the slot: the count is runId-paired')
+}
+
+// T155: THE ELIGIBILITY RULE, behaviourally. T154 says the wiring calls it;
+// these say it answers correctly. The rule is "ladder order, minus anything
+// the Session did not authorize" — an unauthorized rung would be refused by
+// the Host at preflight, turning "no room on the cheap model" into "the
+// delegation failed".
+{
+  const { eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const rungs = [
+    { provider: 'celestia', model: 'glm-5.3-flash', limit: 6 },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+  ]
+  const allowed = [
+    { provider: 'celestia', model: 'glm-5.3-flash' },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+  ]
+  A('T155 a rung the Session does not authorize is dropped, not tried',
+    JSON.stringify(eligibleRungs(rungs, allowed, {})) === JSON.stringify([rungs[0], rungs[1]]),
+    JSON.stringify(eligibleRungs(rungs, allowed, {})))
+  A('T155 ladder order survives the filter',
+    eligibleRungs(rungs, allowed, {}).map((rung) => rung.model).join(',') === 'glm-5.3-flash,deepseek-v4.1-flash-1017',
+    'the first surviving rung is still the operator\'s highest priority')
+  A('T155 a Session with no recorded policy yields no rungs',
+    eligibleRungs(rungs, undefined, {}).length === 0 && eligibleRungs(rungs, [], {}).length === 0,
+    'without a policy the Host only accepts the parent route, so any stamp would fail the delegation')
+  A('T155 an explicit route is the caller\'s choice, so the ladder stays out of it',
+    eligibleRungs(rungs, allowed, { provider: 'celestia', model: 'glm-5.3-flash' }).length === 0
+      && eligibleRungs(rungs, allowed, { model: 'glm-5.3-flash' }).length === 0,
+    'half a route is still the caller\'s attempt: leave the Host to judge it')
+  A('T155 an empty or absent ladder yields no rungs',
+    eligibleRungs([], allowed, {}).length === 0 && eligibleRungs(undefined, allowed, {}).length === 0)
+}
+
+// T156: THE EDITOR AND THE HOST READ THE SAME TEXT, behaviourally. A presence
+// pin lets the two grammars drift; this runs real text through both parsers.
+{
+  const extract = (source, head) => {
+    const at = source.indexOf(head)
+    if (at === -1) return ''
+    let depth = 0
+    for (let index = source.indexOf('{', at); index < source.length; index += 1) {
+      if (source[index] === '{') depth += 1
+      else if (source[index] === '}' && (depth -= 1) === 0) return source.slice(at, index + 1)
+    }
+    return ''
+  }
+  const clientText = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostText = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const parseInEditor = new Function(extract(clientText, 'function cmParseLadder(') + '\n; return cmParseLadder')()
+  const textOf = new Function(extract(clientText, 'function cmLadderText(') + '\n; return cmLadderText')()
+  const parseOnHost = new Function('logger', extract(hostText, 'function parseLadderConfig(') + '\n; return parseLadderConfig')({ warn() {}, info() {} })
+  // The editor keeps an empty row for the operator to fill in; the host has no
+  // such thing, so blank rows are not part of the comparison.
+  const rungsOf = (rows) => rows
+    .filter((row) => row.provider !== '' || row.model !== '')
+    .map((row) => [row.provider, row.model, row.limit || null])
+  const sample = 'celestia/glm-5.3-flash*6\nnot a rung\ncelestia/deepseek-v4.1-flash-1017\n\ncelestia/sensenova-6.8-flash*0'
+  const edited = textOf(parseInEditor(sample))
+  A('T156 an edited ladder survives the round trip to its line text',
+    edited === 'celestia/glm-5.3-flash*6\ncelestia/deepseek-v4.1-flash-1017\ncelestia/sensenova-6.8-flash',
+    JSON.stringify(edited))
+  A('T156 the host reads the same rungs out of what the editor wrote',
+    JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)) === JSON.stringify(rungsOf(parseInEditor(edited))),
+    JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)))
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
