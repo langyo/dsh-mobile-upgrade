@@ -6782,6 +6782,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     const timers = []
     const watchers = []
     const windowListeners = {}
+    let clock = 0
     class FakeMutation {
       constructor(callback) { this.kind = 'mutation'; this.callback = callback; this.targets = []; watchers.push(this) }
       observe(target, options) { this.targets.push({ target, options }) }
@@ -6802,7 +6803,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       body,
     }
     const api = new Function(
-      'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console',
+      'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
       wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
     )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
       (fn) => { fn(); return 1 },
@@ -6810,9 +6811,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
         setTimeout: (fn) => timers.push(fn),
         addEventListener: (type, callback) => { windowListeners[type] = callback },
       },
-      { info: (text) => infos.push(text) })
+      { info: (text) => infos.push(text) }, { now: () => clock })
     const drain = (count = 12) => {
-      for (let round = 0; round < count && timers.length > 0; round += 1) timers.shift()()
+      for (let round = 0; round < count && timers.length > 0; round += 1) {
+        clock += 120
+        timers.shift()()
+      }
     }
     drain(rounds)
     return { api, infos, watchers, drain, body, windowListeners }
@@ -6881,6 +6885,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const renamed = bootWiring({ row: null, header: {} })
   A('T151 a missing row with a header on screen raises exactly one diagnostic',
     renamed.infos.length === 1, JSON.stringify(renamed.infos))
+  const busy = bootWiring({ row: null, header: {} }, 0)
+  const busyBody = busy.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === busy.body))[0]
+  for (let round = 0; round < 20; round += 1) busyBody.callback()
+  A('T151 a busy page does not spend the mount budget in frames',
+    busy.infos.length === 0,
+    'the body observer fires once per mutation batch: a frame-count budget is gone in ~130ms of streaming')
   const patient = bootWiring({ row: null, header: {} }, 2)
   A('T151 the rename diagnostic waits for the retry budget',
     patient.infos.length === 0,
@@ -6893,6 +6903,20 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'the Host renders the header on a blank page too; the crumbs row is absent by design there')
   const noHeader = bootWiring({ row: null, header: null })
   A('T151 no header on screen raises no diagnostic', noHeader.infos.length === 0, JSON.stringify(noHeader.infos))
+  const sameRow = { row: makeRow(600, 300, 0, true), header: {} }
+  const sameRun = bootWiring(sameRow)
+  const watched = sameRow.row
+  watched.scrollLeft = 100
+  const watcherCount = sameRun.watchers.length
+  sameRun.api.adopt()
+  A('T151 re-adopting the SAME row leaves the reader where they are',
+    watched.scrollLeft === 100 && sameRun.watchers.length === watcherCount,
+    JSON.stringify({ scrollLeft: watched.scrollLeft, watchers: [watcherCount, sameRun.watchers.length] }))
+  sameRow.row = null
+  sameRun.api.adopt()
+  A('T151 a row that disappears is not observed after it is gone',
+    sameRun.watchers.filter((entry) => entry.targets.some((target) => target.target === null)).length === 0,
+    'observe(null) throws and is swallowed, leaving a half-built watcher')
   const second = makeRow(800, 300, 0, true)
   holder.row = second
   live.api.adopt()
@@ -6939,9 +6963,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   latchBody.callback()
   A('T151 the rename diagnostic is said once, not once per body mutation',
     before === 1 && latch.infos.length === 1, JSON.stringify({ before, after: latch.infos.length }))
-  A('T151 the body watcher ignores attribute-only churn',
-    bodyWatcher.targets.every((target) => target.options === undefined || target.options.subtree === true),
-    'it only needs to see the row come and go')
+  A('T151 neither watcher subscribes to attribute churn',
+    [bodyWatcher, navWatcher].every((watcher) => watcher.targets.every((target) => target.options === undefined
+      || (target.options.attributes !== true && target.options.attributeFilter === undefined))),
+    'a watcher that fires on every class change would rebuild the pin far more often than it needs to')
   const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*'([^']+)'/)
   A('T151 the stylesheet and the scroll pin share one selector',
     selectorDecl !== null && selectorDecl[1] === CRUMBS,
@@ -6954,9 +6979,11 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && /headerCrumbObserver\.observe\(nav, \{[^}]*characterData: true/.test(codeOnly)
       && /new ResizeObserver\(function \(\) \{ pinHeaderCrumbs\('resize'\); \}\)/.test(codeOnly),
     'the row retitles without resizing, and resizes without retitling: both must re-pin')
-  A('T151 a header that mounts late is retried, not given up on',
-    /headerCrumbAttempts < 8/.test(codeOnly) && /window\.setTimeout\(scheduleCrumbAdopt, 120\)/.test(codeOnly),
-    'the Host mounts the conversation page after this plugin applies')
+  A('T151 a late header is retried for a wall-clock second, not a frame count',
+    /headerCrumbMissSince === 0/.test(codeOnly)
+      && /Date\.now\(\) - headerCrumbMissSince >= 1000/.test(codeOnly)
+      && /window\.setTimeout\(scheduleCrumbAdopt, 120\)/.test(codeOnly),
+    'a frame-count budget is spent in ~130ms during a streaming turn, then a normal session switch is reported as a renamed class')
   A('T151 adoption is scheduled at load, not left to wait for a mutation',
     (codeOnly.match(/^[ \t]*scheduleCrumbAdopt\(\);\s*$/gm) || []).length >= 2,
     'the header may already be mounted when this plugin applies: the observer alone only reacts to a later mutation')

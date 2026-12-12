@@ -2371,7 +2371,7 @@ function mfxTr(hans, hant, en) {
 			var headerCrumbObserver = null;
 			var headerCrumbResize = null;
 			var headerCrumbWarned = false;
-			var headerCrumbAttempts = 0;
+			var headerCrumbMissSince = 0;
 			var headerCrumbPinned = false;
 			var headerCrumbWidth = 0;
 			// Follow the end of the row, but never fight a reader. The ancestry is
@@ -2430,8 +2430,7 @@ function mfxTr(hans, hant, en) {
 				headerCrumbPinned = false;
 				headerCrumbWidth = 0;
 				if (nav === null) return;
-				headerCrumbAttempts = 0;
-				try {
+					try {
 					headerCrumbObserver = new MutationObserver(function () { pinHeaderCrumbs('mutate'); });
 					headerCrumbObserver.observe(nav, { childList: true, subtree: true, characterData: true });
 					nav.addEventListener("scroll", noteReaderScroll, { passive: true });
@@ -2459,17 +2458,16 @@ function mfxTr(hans, hant, en) {
 				var run = function () {
 					headerCrumbPending = false;
 					adoptHeaderCrumbs();
+					if (headerCrumbs !== null) { headerCrumbMissSince = 0; return; }
 					// One rAF can lose the race with the Host mounting the header (this
-					// plugin applies before the conversation page does), so retry a
-					// bounded number of times instead of assuming the first frame wins.
-					if (headerCrumbs === null) {
-						if (headerCrumbAttempts < 8) {
-							headerCrumbAttempts += 1;
-							try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
-						} else {
-							warnMissingCrumbs();
-						}
-					}
+					// plugin applies before the conversation page does). The wait is WALL
+					// CLOCK, not a frame count: the body observer calls this once per
+					// mutation batch, so a streaming turn would spend a "wait a second"
+					// budget in ~130ms and then report a normal session switch as a
+					// renamed class.
+					if (headerCrumbMissSince === 0) headerCrumbMissSince = Date.now();
+					if (Date.now() - headerCrumbMissSince >= 1000) { warnMissingCrumbs(); return; }
+					try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
 				};
 				try { requestAnimationFrame(run); } catch (e) { run(); }
 			}
