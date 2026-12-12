@@ -6606,14 +6606,15 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 the header style is a literal list this test can evaluate', from !== -1 && to > from,
     'a grep cannot tell a rule from a comment, nor which block a rule sits in')
   // CSS comments are text: a rule inside /* */ never applies.
-  const css = new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))()
-    .join('\n')
+  // Spelling is not identity: attribute-value quotes, spaces around the
+  // attribute operator and around an important flag are CSS syntax, not meaning.
+  const spell = (text) => text
     .replace(/\/\*[\s\S]*?\*\//g, '')
-    // Spelling is not identity: attribute-value quotes, spaces around the
-    // attribute operator and around an important flag are CSS syntax, not meaning.
     .replace(/!\s+important/g, '!important')
     .replace(/=\s*'([^']*)'/g, '="$1"')
+    .replace(/=\s*"/g, '="')
     .replace(/\[\s*([a-z-]+)\s*([*^$|]?)\s*=\s*([^"'\]\s]+)\]/gi, '[$1$2="$3"]')
+  const css = spell(new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))().join('\n'))
   // Quotes, runs of whitespace and letter case are spelling, not meaning.
   const normal = (text) => text.replace(/["']/g, '').replace(/\s+/g, ' ').toLowerCase()
   const matchBrace = (text, brace) => {
@@ -6624,70 +6625,110 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     }
     return -1
   }
-  // Any media condition that narrows at 1023px, however it is qualified.
-  const mediaHit = css.match(/@media[^{]*?\([^{}]*max-width:\s*1023px[^{}]*\)/)
+  // Any media condition that narrows at 1023px, however it is qualified or cased.
+  const mediaHit = css.match(/@media[^{]*?\([^{}]*max-width\s*:\s*1023px[^{}]*\)/i)
   const mediaAt = mediaHit === null ? -1 : mediaHit.index
   const mediaOpen = mediaAt === -1 ? -1 : css.indexOf('{', mediaAt)
   const mediaEnd = mediaOpen === -1 ? -1 : matchBrace(css, mediaOpen)
   A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
     'the block boundaries are what splits "wide" from "narrow"')
   const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]'
-  // Every leaf rule with the offset of its "{". Matching is by what a
-  // selector can hit, not by how it is spelled: quotes, spacing, case and an
-  // extra [aria-label] do not change the target.
+  // Every leaf rule with the offset of its "{". Matching is by what a selector
+  // can hit, not by how it is spelled.
   const leafRulesAll = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .map((match) => ({ selector: normal(match[1]).trim(), at: match.index + match[1].length, body: match[2] }))
   const inNarrow = (rule) => mediaAt !== -1 && rule.at > mediaAt && rule.at < mediaEnd
-  // A selector member, with the attributes that do not change the target
-  // taken off and a wrapping :is() opened up.
-  const bare = (member) => {
-    let text = member.replace(/\[aria-label\]/g, '').trim()
-    while (/^:is\(.*\)$/.test(text)) text = text.slice(4, -1).trim()
-    text = text.replace(/:is\(([^()]*)\)/g, '$1').replace(/:where\(([^()]*)\)/g, '$1')
-    return text
+  /** Selector members split at top-level commas: a comma inside :is() is not a separator. */
+  const splitMembers = (selector) => {
+    const out = []
+    let depth = 0
+    let start = 0
+    for (let index = 0; index < selector.length; index += 1) {
+      const char = selector[index]
+      if (char === '(') depth += 1
+      else if (char === ')') depth -= 1
+      else if (char === ',' && depth === 0) { out.push(selector.slice(start, index)); start = index + 1 }
+    }
+    out.push(selector.slice(start))
+    return out.map((member) => member.trim()).filter((member) => member !== '')
   }
-  const members = (rule) => rule.selector.split(',').map(bare)
-  /** Specificity of one selector member: ids, then classes/attributes/pseudo-classes, then elements. */
+  /** Open up :is() / :where() groups, innermost first, so matching sees the nav compound. */
+  const unwrap = (member) => {
+    let text = member
+    for (;;) {
+      const next = text.replace(/:is\(([^()]*)\)/g, '$1').replace(/:where\(([^()]*)\)/g, '$1')
+      if (next === text) return text
+      text = next
+    }
+  }
+  const members = (rule) => splitMembers(rule.selector).map((raw) => ({ raw, text: unwrap(raw).replace(/\[aria-label\]/g, '').trim() }))
+  /**
+   * Specificity as the cascade sees it — ids, then classes, attributes and
+   * pseudo-classes, then elements — kept as a tuple so ten classes never equal
+   * one id. :where() contributes nothing; :is() contributes what is inside it.
+   */
   const specificity = (member) => {
-    const noAttrs = member.replace(/\[[^\]]*\]/g, '')
+    const flat = member.replace(/:where\(([^()]*)\)/g, '').replace(/:is\(([^()]*)\)/g, '$1')
+    const noAttrs = flat.replace(/\[[^\]]*\]/g, '')
     const noPseudo = noAttrs.replace(/::[\w-]+(\([^)]*\))?/g, '')
-    const ids = (member.match(/#[\w-]+/g) || []).length
-    const attrs = (member.match(/\[[^\]]*\]/g) || []).length
+    const ids = (flat.match(/#[\w-]+/g) || []).length
+    const attrs = (flat.match(/\[[^\]]*\]/g) || []).length
     const classes = (noAttrs.match(/\.[\w-]+/g) || []).length
     const pseudoClasses = (noPseudo.match(/:[\w-]+/g) || []).length
     const elements = (noPseudo.replace(/:[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
-    return ids * 100 + (attrs + classes + pseudoClasses) * 10 + elements
+    return [ids, attrs + classes + pseudoClasses, elements]
   }
-  const rulesEnding = (tail) => leafRulesAll
-    .filter((rule) => members(rule).some((member) => tail.test(member)))
-    .map((rule) => ({ ...rule, spec: Math.max(...members(rule).filter((member) => tail.test(member)).map(specificity)), important: /!\s*important/.test(rule.body) }))
-  /** Rules whose selector ends with the crumbs nav itself (no pseudo, no descendant). */
-  const ROW_TAIL = /nav\[[^\]]*crumbs[^\]]*\]$/
+  /** Positive when rank a sits above rank b, compared lexicographically. */
+  const above = (a, b) => {
+    for (let index = 0; index < a.length; index += 1) {
+      if (a[index] !== b[index]) return a[index] - b[index]
+    }
+    return 0
+  }
+  const rankOf = (rule) => [rule.important === true ? 1 : 0].concat(rule.spec ?? [0, 0, 0])
+  const matching = (rule, targets) => members(rule).filter((member) => targets(member.text))
+  const rulesMatching = (targets) => leafRulesAll
+    .filter((rule) => matching(rule, targets).length > 0)
+    .map((rule) => {
+      const specs = matching(rule, targets).map((member) => specificity(member.raw))
+      return { ...rule, spec: specs.reduce((best, next) => (above(next, best) > 0 ? next : best)), important: /!\s*important/.test(rule.body) }
+    })
+  /**
+   * A member targets the crumbs ROW when the nav compound is the end of the
+   * subject: after "nav" come only attribute selectors or :not() lists, one of
+   * which names the crumbs class fragment. A pseudo-element or a combinator
+   * means something else is the target.
+   */
+  const targetsRow = (text) => {
+    const at = text.lastIndexOf('nav')
+    if (at === -1) return false
+    const tail = text.slice(at + 3)
+    return /crumbs/.test(tail) && /^(?:\[[^\]]*\]|:not\([^()]*\))*$/.test(tail)
+  }
   const declarations = (body) => body
     .replace(/!important/g, '')
     .split(';')
     .map((entry) => entry.replace(/\s+/g, ' ').trim().replace(/\s*:\s*/, ': '))
     .filter((entry) => entry !== '')
-  /** Later declarations win, like the cascade inside and across blocks. */
-  // Later declarations win — unless an earlier one is the only important rule
-  // or sits on a more specific selector, exactly like the cascade.
+  /** Later declarations win, unless an earlier one is the only important rule or sits on a more specific selector. */
   const merged = (blocks) => {
     const map = new Map()
-    blocks.forEach((block, order) => {
-      const rank = [block.important === true ? 1 : 0, block.spec ?? 0, order]
+    let order = 0
+    for (const block of blocks) {
+      const rank = rankOf(block)
       for (const entry of declarations(block.body)) {
+        order += 1
         const split = entry.indexOf(': ')
         const key = entry.slice(0, split)
         const held = map.get(key)
-        if (held === undefined || rank[0] > held.rank[0]
-          || (rank[0] === held.rank[0] && (rank[1] > held.rank[1] || (rank[1] === held.rank[1] && rank[2] > held.rank[2])))) {
-          map.set(key, { value: entry.slice(split + 2), rank })
+        if (held === undefined || above(rank, held.rank) > 0 || (above(rank, held.rank) === 0 && order > held.order)) {
+          map.set(key, { value: entry.slice(split + 2), rank, order })
         }
       }
-    })
+    }
     return new Map([...map].map(([key, held]) => [key, held.value]))
   }
-  const rowBlocks = rulesEnding(ROW_TAIL).map((rule) => ({ at: rule.at, body: rule.body, narrow: inNarrow(rule), spec: rule.spec, important: rule.important }))
+  const rowBlocks = rulesMatching(targetsRow).map((rule) => ({ at: rule.at, body: rule.body, narrow: inNarrow(rule), spec: rule.spec, important: rule.important }))
   const insideNarrow = (block) => block.narrow === true
   const row = merged(rowBlocks.filter((block) => !insideNarrow(block)))
   A('T151 the effective crumbs row rule scrolls and keeps its scrollbar out',
@@ -6702,7 +6743,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     rowBlocks.some((block) => !insideNarrow(block)),
     'inside that block the row is display:none, so a rule moved there never runs')
   A('T151 the webkit scrollbar is hidden too',
-    merged(rulesEnding(/nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/).filter((rule) => !inNarrow(rule))).get('display') === 'none',
+    merged(rulesMatching((text) => /nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/.test(text)).filter((rule) => !inNarrow(rule))).get('display') === 'none',
     'Chromium/WebKit hide it here; Firefox uses scrollbar-width')
   A('T151 the narrow-screen hide covers only the header row',
     merged(rowBlocks.filter(insideNarrow)).get('display') === 'none',
@@ -6711,17 +6752,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // fragment (singular, quoted or not, spaced operator, upper-case tag) — must
   // sit under the header scope, or the slash menu's row is restyled again.
   // Every selector of this stylesheet ends its own line with "{".
-  const touching = leafRulesAll.flatMap((rule) => rule.selector.split(',')).filter((member) => member.includes('crumb'))
+  const touching = leafRulesAll.flatMap((rule) => members(rule).map((member) => member.text)).filter((member) => member.includes('crumb'))
   const unscoped = touching.filter((member) => !member.includes('header[data-window-drag]'))
   A('T151 every crumbs selector is scoped to the header',
     touching.length > 0 && unscoped.length === 0,
     JSON.stringify({ found: touching.length, unscoped }))
 
-  const crumb = merged(rulesEnding(/\[class\*=_crumb\]$/))
+  const crumb = merged(rulesMatching((text) => /\[class\*=_crumb\]$/.test(text)))
   // The current session is the LAST segment: a crumbCurrent span on a root
   // session, or a lineage chip with no _crumb* class on a child. Freeze that
   // segment, never a class inside it.
-  const current = merged(rulesEnding(/\[class\*=_crumbs\]\s*>\s*:last-child$/))
+  const current = merged(rulesMatching((text) => /crumbs[^\]]*\]\s*>\s*:last-child$/.test(text)))
   A('T151 a crumb never wraps, and only the current one refuses to shrink',
     row.get('min-width') === '0'
       && crumb.get('white-space') === 'nowrap'
@@ -6751,12 +6792,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     if (map.get('flex-shrink') !== undefined) value = Number(map.get('flex-shrink'))
     return value
   }
-  const important = (rule) => /!\s*important/.test(rule.body)
+  // The rule the cascade would actually apply to a target: the one with the
+  // highest (importance, specificity, position); a tie goes to the later rule.
   const effectiveShrink = (targets) => {
     let chosen
-    for (const rule of leafRulesAll) {
-      if (!members(rule).some(targets)) continue
-      if (chosen === undefined || important(rule) || !important(chosen)) chosen = rule
+    for (const rule of rulesMatching(targets)) {
+      if (chosen === undefined || above(rankOf(rule), rankOf(chosen)) >= 0) chosen = rule
     }
     return chosen === undefined ? 1 : (shrinkOf(chosen) ?? 1)
   }
@@ -6854,8 +6895,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     appended.length === 1 && appended[0].id === 'mfx-header-style',
     JSON.stringify(appended.map((node) => node.id)))
   A('T151 the injected stylesheet carries the scoped scrolling rule',
-    appended.length === 1 && normal(appended[0].textContent).includes('overflow-x: auto')
-      && normal(appended[0].textContent).includes('header[data-window-drag] nav[class*=_crumbs]'),
+    appended.length === 1 && normal(spell(appended[0].textContent)).includes('overflow-x: auto')
+      && normal(spell(appended[0].textContent)).includes('header[data-window-drag] nav[class*=_crumbs]'),
     'the array is only a proposal until it is appended')
 
   // ---- the whole chain, not just the function: adoption, the 'force' call,
@@ -7189,8 +7230,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     !/closest\(['"]nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
     'a bare locator here would walk into the slash menu row')
   A('T151 the glyph rules stay outside the narrow-screen block',
-    rulesEnding(/nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/).every((rule) => !inNarrow(rule))
-      && rulesEnding(/\[class\*=_crumb\]$/).every((rule) => !inNarrow(rule)),
+    rulesMatching((text) => /nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/.test(text)).every((rule) => !inNarrow(rule))
+      && rulesMatching((text) => /\[class\*=_crumb\]$/.test(text)).every((rule) => !inNarrow(rule)),
     'inside that block only the row is hidden: a scrollbar or crumb rule moved there never applies')
   const noRoHolder = { row: makeRow(700, 200, 100, true), header: {} }
   const noRo = bootWiring(noRoHolder, 12, { noResizeObserver: true })
