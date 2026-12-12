@@ -2391,7 +2391,13 @@ function mfxTr(hans, hant, en) {
 				// forgets where the reader was when the screen crosses the
 				// narrow-screen breakpoint and the row comes back. Keep the state
 				// untouched while the row is not laid out.
-				if (el.clientWidth === 0) { headerCrumbWidth = el.scrollWidth; return; }
+				if (el.clientWidth === 0) {
+					headerCrumbWidth = el.scrollWidth;
+					// A row that mounts while hidden must still open on its current crumb
+					// once it is laid out: arm the follow without touching the offset.
+					if (mode === 'force') headerCrumbPinned = true;
+					return;
+				}
 				var width = el.scrollWidth;
 				var grew = width > headerCrumbWidth;
 				headerCrumbWidth = width;

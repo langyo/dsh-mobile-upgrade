@@ -6773,8 +6773,14 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // root — the exact symptom this change exists to remove.
   const wiring = (() => {
     const at = clientSrc.indexOf('var MFX_CRUMBS_SELECTOR')
-    const end = clientSrc.lastIndexOf('scheduleCrumbAdopt();')
-    return at === -1 || end === -1 ? '' : clientSrc.slice(at, end + 'scheduleCrumbAdopt();'.length)
+    const tail = clientSrc.indexOf('}).observe(document.body', at)
+    if (at === -1 || tail === -1) return ''
+    // The slice ends where the body observer's own try/catch closes, not at a
+    // call this test also pins: a deleted boot call must fail an assertion, not
+    // cut the block in half.
+    const close = clientSrc.indexOf('} catch (e) {}', tail)
+    if (close === -1) return ''
+    return clientSrc.slice(at, clientSrc.indexOf('\n', close))
   })()
   A('T151 the scroll wiring is a block this test can run', wiring !== '')
   const bootWiring = (holder, rounds = 12, options = {}) => {
@@ -6791,14 +6797,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     }
     class FakeResize {
       constructor(callback) { this.kind = 'resize'; this.callback = callback; this.targets = []; watchers.push(this) }
-      observe(target) { this.targets.push(target) }
+      observe(target) { this.targets.push({ target }) }
       disconnect() { this.disconnected = true }
     }
     const body = {}
     const doc = {
       querySelector(selector) {
         if (selector === 'header[data-window-drag]') return holder.header
-        if (selector.includes('data-slot')) return holder.slot === undefined ? {} : holder.slot
+        if (selector.includes('data-slot')) {
+        return selector === 'header[data-window-drag] [data-slot="conversation.session.header.actions"]'
+          ? (holder.slot === undefined ? {} : holder.slot) : null
+      }
         if (selector.includes('_crumbs')) {
           // An unscoped lookup must NOT find the row: the slash menu owns one too.
           return selector.startsWith('header[data-window-drag]') ? holder.row : null
@@ -6809,7 +6818,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     }
     const api = new Function(
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
-      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
+      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
     )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
       (fn) => {
         if (options.rafThrows === true) throw new Error('no frames')
@@ -6826,7 +6835,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
           if (at >= 0) list.splice(at, 1)
         },
       },
-      { info: (text) => infos.push(text) }, { now: () => clock })
+      { info: (text) => infos.push(text), warn: (text) => infos.push(text), log: (text) => infos.push(text) }, { now: () => clock })
+    let bootError = ''
+    try { api.schedule() } catch (error) { bootError = String(error).slice(0, 120) }
     const drain = (count = 12) => {
       for (let round = 0; round < count && timers.length > 0; round += 1) {
         clock += 120
@@ -6834,32 +6845,37 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       }
     }
     drain(rounds)
-    return { api, infos, watchers, drain, body, windowListeners, frames }
+    return { api, infos, watchers, drain, body, windowListeners, frames, timers, bootError }
   }
   const holder = { row: makeRow(600, 300, 0, true), header: {} }
   const mounted = holder.row
   const live = bootWiring(holder)
   A('T151 mounting the header parks the row on the current crumb',
     mounted.scrollLeft === maxOf(mounted),
-    JSON.stringify({ adopted: live.api.state().adopted === mounted, scrollLeft: mounted.scrollLeft }))
+    JSON.stringify({ adopted: live.api.state().adopted === mounted, scrollLeft: mounted.scrollLeft, bootError: live.bootError }))
   A('T151 a mount leaves the row in FOLLOWING state', live.api.state().pinned === true,
     'otherwise the first crumb that grows stops the row from following')
   const resizeWatcher = live.watchers.filter((entry) => entry.kind === 'resize')[0]
   const navWatcher = live.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === mounted))[0]
   A('T151 the container watcher is actually attached to the row',
-    resizeWatcher !== undefined && resizeWatcher.targets.includes(mounted),
+    resizeWatcher !== undefined && resizeWatcher.targets.some((entry) => entry.target === mounted),
     'a constructed observer nobody observes never fires')
   A('T151 the content watcher carries the characterData and subtree flags',
     navWatcher !== undefined
       && navWatcher.targets.some((entry) => entry.target === mounted && entry.options !== null
         && entry.options.childList === true && entry.options.subtree === true && entry.options.characterData === true),
     'the title text lives inside the crumb, not directly under the row: without subtree a rename is invisible')
+  mounted.clientWidth = 200
+  resizeWatcher?.callback()
+  A('T151 a container that narrows while following re-pins through its own watcher',
+    mounted.scrollLeft === maxOf(mounted), JSON.stringify({ scrollLeft: mounted.scrollLeft, max: maxOf(mounted) }))
+  mounted.clientWidth = 300
   mounted.scrollLeft = 100
   A('T151 the row listens for the reader\'s own scrolling',
     typeof mounted.listeners.scroll === 'function',
     'without it the pinned flag only refreshes when the pin itself runs')
   mounted.listeners.scroll()
-  resizeWatcher.callback()
+  resizeWatcher?.callback()
   A('T151 a sidebar toggle after the reader scrolled back does not drag them forward',
     mounted.scrollLeft === 100,
     "the pinned flag has to come from the reader's own scrolling, not from the last pin")
@@ -6877,7 +6893,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   hiddenWatcher.callback()
   hiddenRow.clientWidth = 300
   hiddenRow.scrollWidth = 700
-  hiddenRun.watchers.filter((entry) => entry.kind === 'resize')[0].callback()
+  hiddenRun.watchers.filter((entry) => entry.kind === 'resize')[0]?.callback()
   A('T151 a row hidden by the narrow breakpoint re-pins when it comes back',
     hiddenRow.scrollLeft === maxOf(hiddenRow),
     JSON.stringify({ scrollLeft: hiddenRow.scrollLeft, max: maxOf(hiddenRow) }))
@@ -6894,6 +6910,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   remountHolder.row = makeRow(900, 300, 0, true)
   const replacement = remountHolder.row
   bodyWatcher.callback()
+  A('T151 the body watcher sees nested child-list changes',
+    bodyWatcher.targets.every((entry) => entry.options !== undefined && entry.options.childList === true && entry.options.subtree === true),
+    'the header sits deep inside the app root: without subtree the watcher never fires')
   A('T151 a remounted row is re-adopted through the body watcher',
     remount.api.state().adopted === replacement && replacement.scrollLeft === maxOf(replacement),
     JSON.stringify({ adopted: remount.api.state().adopted === replacement }))
@@ -6906,14 +6925,31 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   breakpointRow.clientWidth = 0
   breakpointRow.scrollWidth = 0
   breakpointRow.scrollLeft = 0
-  breakpointResize.callback()
+  breakpointResize?.callback()
   breakpointRow.clientWidth = 300
   breakpointRow.scrollWidth = 700
   breakpointRow.scrollLeft = 100
-  breakpointResize.callback()
+  breakpointResize?.callback()
   A('T151 crossing the narrow-screen breakpoint does not forget where the reader was',
     breakpointRow.scrollLeft === 100,
     'a hidden row reports 0 for everything, which reads as "at the end" and drags the reader forward on the way back')
+  const narrowStartHolder = { row: makeRow(0, 0, 0, true), header: {} }
+  const narrowStart = bootWiring(narrowStartHolder)
+  const narrowRow = narrowStartHolder.row
+  narrowRow.clientWidth = 300
+  narrowRow.scrollWidth = 700
+  narrowStart.watchers.filter((entry) => entry.kind === 'resize')[0]?.callback()
+  A('T151 a row that mounts while hidden still opens on the current crumb once laid out',
+    narrowRow.scrollLeft === maxOf(narrowRow), JSON.stringify({ scrollLeft: narrowRow.scrollLeft, max: maxOf(narrowRow) }))
+  const spent = bootWiring({ row: null, header: {} }, 0)
+  spent.drain(9)
+  A('T151 once the mount budget is spent no retry timer is left running',
+    spent.infos.length === 1 && spent.timers.length === 0, JSON.stringify({ infos: spent.infos.length, timers: spent.timers.length }))
+  const settled = bootWiring({ row: makeRow(600, 300, 0, true), header: {} }, 0, { queueFrames: true })
+  settled.frames.shift()()
+  const settledBody = settled.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === settled.body))[0]
+  for (let round = 0; round < 5; round += 1) settledBody.callback()
+  A('T151 body churn while the row is connected queues nothing', settled.frames.length === 0, String(settled.frames.length))
   const renamedHolder = { row: null, header: {} }
   const renamed = bootWiring(renamedHolder)
   A('T151 a missing row with a header on screen raises exactly one diagnostic',
@@ -6952,11 +6988,14 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 and re-arms the rename diagnostic for the next real one', renamed.infos.length === 2, JSON.stringify(renamed.infos.length))
   const detachedHolder = { row: makeRow(600, 300, 0, true), header: {} }
   const detachedRun = bootWiring(detachedHolder)
+  detachedHolder.row.scrollLeft = 100
+  detachedHolder.row.listeners.scroll()
   detachedHolder.row.isConnected = false
-  const pinnedBefore = detachedRun.api.state().pinned
+  detachedHolder.row.scrollWidth = 0
+  detachedHolder.row.clientWidth = 0
   detachedHolder.row.listeners.scroll()
   A('T151 a detached row cannot report the reader as following',
-    detachedRun.api.state().pinned === pinnedBefore,
+    detachedRun.api.state().pinned === false,
     'a detached node reports zeroes, which read as "at the end"')
   const noFrames = bootWiring({ row: makeRow(600, 300, 0, true), header: {} }, 12, { rafThrows: true })
   A('T151 adoption still runs when requestAnimationFrame is unavailable',
@@ -7054,11 +7093,6 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && /headerCrumbObserver\.observe\(nav, \{[^}]*characterData: true/.test(codeOnly)
       && /new ResizeObserver\(function \(\) \{ pinHeaderCrumbs\('resize'\); \}\)/.test(codeOnly),
     'the row retitles without resizing, and resizes without retitling: both must re-pin')
-  A('T151 a late header is retried for a wall-clock second, not a frame count',
-    /headerCrumbMissSince === null/.test(codeOnly)
-      && /Date\.now\(\) - headerCrumbMissSince >= 1000/.test(codeOnly)
-      && /window\.setTimeout\(scheduleCrumbAdopt, 120\)/.test(codeOnly),
-    'a frame-count budget is spent in ~130ms during a streaming turn, then a normal session switch is reported as a renamed class')
   A('T151 adoption is scheduled at load, not left to wait for a mutation',
     (codeOnly.match(/^[ \t]*scheduleCrumbAdopt\(\);\s*$/gm) || []).length >= 2,
     'the header may already be mounted when this plugin applies: the observer alone only reacts to a later mutation')
