@@ -6626,7 +6626,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const mediaEnd = mediaOpen === -1 ? -1 : matchBrace(css, mediaOpen)
   A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
     'the block boundaries are what splits "wide" from "narrow"')
-  const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"]'
+  const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]'
   /** Every block whose selector is exactly `selector`, in document order. */
   const bodies = (selector) => {
     const found = []
@@ -6695,13 +6695,24 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // The current session is the LAST segment: a crumbCurrent span on a root
   // session, or a lineage chip with no _crumb* class on a child. Freeze that
   // segment, never a class inside it.
-  const current = merged(bodies(CRUMBS + ' > [class*="_crumbSeg"]:last-child'))
+  const current = merged(bodies(CRUMBS + ' > :last-child'))
   A('T151 a crumb never wraps, and only the current one refuses to shrink',
     row.get('min-width') === '0'
       && crumb.get('white-space') === 'nowrap'
       && crumb.get('flex') !== '0 0 auto'
       && current.get('flex') === '0 0 auto',
     JSON.stringify({ crumb: [...crumb], current: [...current] }))
+  // Rule by rule, not selector by selector: a second rule that freezes every
+  // segment would pass an exact-selector lookup while pushing the ancestors
+  // off screen.
+  const leafRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({ selector: normal(match[1]).trim(), body: match[2] }))
+  const refusing = (rule) => merged([rule]).get('flex') === '0 0 auto'
+  const crumbRules = leafRules.filter((rule) => rule.selector.includes('crumb'))
+  const freezingPosition = crumbRules.filter((rule) => refusing(rule) && /:last-child/.test(rule.selector))
+  const freezingOthers = crumbRules.filter((rule) => refusing(rule) && !/:last-child/.test(rule.selector))
+  A('T151 only the last position refuses to shrink — no rule freezes the ancestors',
+    freezingOthers.length === 0 && freezingPosition.length > 0,
+    JSON.stringify({ others: freezingOthers.map((rule) => rule.selector), last: freezingPosition.length }))
   A('T151 the ancestors stay on screen: the Host still compresses them',
     crumb.get('flex') !== '0 0 auto',
     'freezing every crumb overflows a row the Host fits, and the scrollbar is hidden')
@@ -7090,7 +7101,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 a row that unmounted with its session raises no rename alarm',
     unmounted.infos.length === 0, JSON.stringify(unmounted.infos))
   A('T151 the click shim is scoped to the header too',
-    /target\.closest\(['"]header\[data-window-drag\] nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
+    /target\.closest\(['"]header\[data-window-drag\] nav\[class\*="_crumbs"\]\[aria-label\]['"]\)/.test(codeFlat),
     'the shim is the other half of the scope fix')
   A('T151 the unscoped locator is gone from the click shim',
     !/closest\(['"]nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),

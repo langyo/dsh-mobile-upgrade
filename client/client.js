@@ -2168,7 +2168,7 @@ function mfxTr(hans, hant, en) {
 				try {
 					var target = ev.target;
 					if (!target || !target.closest) return;
-					var nav = target.closest('header[data-window-drag] nav[class*="_crumbs"]');
+					var nav = target.closest('header[data-window-drag] nav[class*="_crumbs"][aria-label]');
 					if (!nav) return;
 					var btn = target.closest("button");
 					if (!btn || !nav.contains(btn)) return;
@@ -2314,10 +2314,12 @@ function mfxTr(hans, hant, en) {
 			hstyle.id = "mfx-header-style";
 			hstyle.textContent = [
 				// The crumbs row is a deep lineage: root › … › current. The Host never
-				// clips it; it squeezes every crumb down to ~20–40px, so on a deep
-				// lineage the session you are standing on becomes an unreadable
-				// ellipsis. Keeping that one at its natural width makes the row
-				// overflow, and this stylesheet turns the overflow into a scroll.
+				// clips it; it squeezes every crumb down to the width of its text, so on
+				// a deep lineage the session you are standing on becomes an unreadable
+				// ellipsis. Keeping that one at its natural width is the fix: the row
+				// still fits (measured up to ~120 ancestors), so the ancestors stay on
+				// screen and the Host keeps compressing them. Only past that does the
+				// row overflow, and the scroll below is the fallback for that case.
 				// Scroll it horizontally instead; min-width: 0 makes the overflow happen
 				// inside the row instead of widening the header. Below 1024px the
 				// collector pill takes this row (media block below), so what scrolls is
@@ -2328,29 +2330,30 @@ function mfxTr(hans, hant, en) {
 				// trigger renders nav._crumbs, aria-label 目录导航), whose row wraps by
 				// design: unscoped, that row starts scrolling and its crumbs stop
 				// shrinking. The ancestor is the host's own header attribute.
-				"header[data-window-drag] nav[class*=\"_crumbs\"] { overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important; min-width: 0 !important; }",
-				"header[data-window-drag] nav[class*=\"_crumbs\"]::-webkit-scrollbar { display: none !important; }",
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important; min-width: 0 !important; }",
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label]::-webkit-scrollbar { display: none !important; }",
 				// One selector covers the wrapper span and the crumb inside it, so
 				// nothing in the row can shrink away. The host already declares
 				// min-width: 0 on the row and nowrap on the crumb; repeating them guards
 				// against the host dropping either, it is not a behaviour change.
-				"header[data-window-drag] nav[class*=\"_crumbs\"] [class*=\"_crumb\"] { white-space: nowrap !important; }",
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] [class*=\"_crumb\"] { white-space: nowrap !important; }",
 				// Only the LAST segment stops shrinking. Making every crumb keep its
-				// natural width overflows a row the Host fits by compressing ancestors
-				// (it squeezes each to ~20–40px), and with the scrollbar hidden a mouse
-				// user could no longer reach them: a fix for one end that breaks the
-				// other. The last segment is the session you are on, whatever the Host
-				// renders there: a crumbCurrent span on a root session, or the lineage
-				// chip the subagent plugin mounts for a child (which carries no
-				// _crumb* class of its own, so a class-based rule would miss it).
-				"header[data-window-drag] nav[class*=\"_crumbs\"] > [class*=\"_crumbSeg\"]:last-child { flex: 0 0 auto !important; min-width: 0 !important; }",
+				// natural width overflows a row the Host fits by compressing ancestors,
+				// and with the scrollbar hidden a mouse user could no longer reach
+				// them: a fix for one end that breaks the other. The last child is the
+				// session you are on, whatever the Host renders there: a segment span
+				// (holding a crumbCurrent, or the lineage chip the subagent plugin
+				// mounts for a child, which carries no _crumb* class of its own), or
+				// on an empty lineage the bare crumbCurrent with no segment at all.
+				// Matching the position instead of a class covers all three.
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important; }",
 				"@media (max-width: 1023px) {",
 				// The host's own header chips fold away; the collector pill
 				// (data-mfx-collector on its root) takes the whole row. The
 				// slot outlet renders one display:contents anchor
 				// div[data-slot=...] around the entry list, so the sibling
 				// chips are the anchor's children, not the container's.
-				"  header[data-window-drag] nav[class*=\"_crumbs\"] { display: none !important; }",
+				"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { display: none !important; }",
 				"  [class*=\"_headerActions\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
 				"  [data-slot=\"conversation.session.header.actions\"] > *:not([data-mfx-collector])",
 				"  { display: none !important; }",
@@ -2377,7 +2380,7 @@ function mfxTr(hans, hant, en) {
 
 			// The scroll pin's selector. The stylesheet above spells the same scope
 			// out in its own rule text; a test pins the two together.
-			var MFX_CRUMBS_SELECTOR = 'header[data-window-drag] nav[class*="_crumbs"]';
+			var MFX_CRUMBS_SELECTOR = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]';
 			var headerCrumbs = null;
 			var headerCrumbObserver = null;
 			var headerCrumbResize = null;
