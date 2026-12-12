@@ -7371,7 +7371,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       && /fields\.provider === undefined \|\| fields\.model === undefined\) return next\(\)/.test(wiringSrc),
     'model selection off means the fields are not on the schema: stamping them would be stripped or rejected')
   A('T154 the ladder is only asked for a rung the Session authorizes',
-    /scheduler\.acquire\(String\(request\.description[\s\S]{0,40}?\), eligible\)/.test(wiringSrc)
+    /scheduler\.acquire\(String\(request\.description[\s\S]{0,80}?\), eligible, exec\.signal\)/.test(wiringSrc)
       && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc),
     'stamping an unauthorized route would fail the delegation instead of routing it')
   A('T154 a refused stamp gives the slot back instead of leaking it',
@@ -7381,7 +7381,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   A('T154 reservations are settled by the Host run boundaries',
     /ctx\.on\('subagent\/start'/.test(wiringSrc)
       && /ctx\.on\('subagent\/end'/.test(wiringSrc)
-      && /counted\.set\(info\.runId, route\)/.test(wiringSrc),
+      && /counted\.set\(info\.runId, live\)/.test(wiringSrc),
     'start consumes the reservation, end releases the slot: the count is runId-paired')
 }
 
@@ -7449,6 +7449,91 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   A('T156 the host reads the same rungs out of what the editor wrote',
     JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)) === JSON.stringify(rungsOf(parseInEditor(edited))),
     JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)))
+}
+
+
+// T157: A HELD CALL MUST ANSWER ITS SIGNAL. The Host awaits the pre-execute
+// hook inside its tool pipeline, so a hold that ignored the call's abort
+// would park the whole turn until the process restarted.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  const capped = createScheduler(() => ({ schedulerLadder: [{ provider: 'celestia', model: 'glm-5.3-flash', limit: 1 }] }))
+  const signal = () => {
+    const listeners = new Set()
+    return {
+      aborted: false,
+      addEventListener(type, callback) { listeners.add(callback) },
+      removeEventListener(type, callback) { listeners.delete(callback) },
+      abort() { this.aborted = true; for (const callback of [...listeners]) callback() },
+      listeners: () => listeners.size,
+    }
+  }
+  const rung = { provider: 'celestia', model: 'glm-5.3-flash' }
+  capped.take(rung)
+  const first = signal()
+  const held = capped.acquire('waiting child', undefined, first)
+  A('T157 a delegation on a full ladder is held with its signal armed',
+    capped.inspect().held.length === 1 && first.listeners() === 1, JSON.stringify(capped.inspect().held))
+  first.abort()
+  const answer = await held
+  A('T157 an aborted hold leaves the queue and answers with no route',
+    answer === undefined && capped.inspect().held.length === 0 && first.listeners() === 0,
+    JSON.stringify({ answer, held: capped.inspect().held.length, listeners: first.listeners() }))
+  capped.release(rung)
+  A('T157 an aborted hold did not take the slot it was waiting for',
+    capped.inspect().ladder[0].live === 0 && capped.pick() !== undefined, JSON.stringify(capped.inspect().ladder))
+  const second = signal()
+  const route = await capped.acquire('next child', undefined, second)
+  A('T157 a granted call detaches its abort listener',
+    route !== undefined && route.model === 'glm-5.3-flash' && second.listeners() === 0,
+    JSON.stringify({ route, listeners: second.listeners() }))
+  second.abort()
+  A('T157 an abort after the grant changes nothing',
+    capped.inspect().ladder[0].live === 1 && capped.inspect().held.length === 0, JSON.stringify(capped.inspect()))
+  capped.release(rung)
+  capped.take(rung)
+  const gone = signal()
+  gone.aborted = true
+  const late = await capped.acquire('already cancelled', undefined, gone)
+  A('T157 a call that arrives already cancelled is never queued',
+    late === undefined && capped.inspect().held.length === 0, JSON.stringify(capped.inspect().held))
+  capped.dispose()
+}
+
+// T158: WHAT THE PARENT AGENT AND THE LOG CAN SEE, and the two counting rules
+// that keep a rung's number honest. The Host is not importable here, so these
+// are checked on the wiring source; T157 runs the hold itself.
+{
+  const src = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T158 the hold is given the call signal so Stop can release it',
+    /scheduler\.acquire\(String\(request\.description[\s\S]{0,80}?\), eligible, exec\.signal\)/.test(src),
+    'a hold that ignores its signal parks the turn until the process restarts')
+  A('T158 a child with a readable route is counted on that route, never on someone else\'s reservation',
+    /if \(live === undefined\) \{[\s\S]{0,400}?pending\.shift\(\)/.test(src)
+      && /scheduler\.take\(live\)/.test(src)
+      && !/pending\.length > 0\) index = 0/.test(src),
+    'matching a readable child to any reservation bills it to a rung it does not run on')
+  const sweepBody = (src.match(/const sweep = \(\) => \{[\s\S]*?\n    \}\n/) || [''])[0]
+  A('T158 a stale reservation keeps its slot and is only flagged',
+    sweepBody !== '' && /entry\.stale = true/.test(sweepBody) && !/release\(/.test(sweepBody),
+    'handing the slot back would let the rung take one more child than its cap')
+  A('T158 the rung every started child runs on is written to the session log',
+    /appendRecord\(session, 'agent-scheduler\/pick', \{ runId, provider: route\.provider, model: route\.model, via \}\)/.test(src),
+    'the Host records tool/call before this plugin stamps the route')
+  A('T158 the parent agent reads the ladder through a tool, not only a fenced route',
+    /name: 'agent_scheduler_state',/.test(src) && /execute\(\) \{\s*const state = readSchedulerState\?\.\(\)/.test(src),
+    'a model cannot reach a route behind the request fence without a shell')
+  const clientText = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const at = clientText.indexOf('function cmLadderText(')
+  let depth = 0
+  let end = -1
+  for (let index = clientText.indexOf('{', at); index < clientText.length; index += 1) {
+    if (clientText[index] === '{') depth += 1
+    else if (clientText[index] === '}' && (depth -= 1) === 0) { end = index + 1; break }
+  }
+  const textOf = new Function(clientText.slice(at, end) + '\n; return cmLadderText')()
+  const halfFilled = [{ provider: 'a', model: '' }, { provider: '', model: 'm' }]
+  A('T158 a half-filled row is a placeholder, not a rung', textOf(halfFilled) === '', JSON.stringify(textOf(halfFilled)))
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }

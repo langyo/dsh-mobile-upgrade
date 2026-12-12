@@ -3944,7 +3944,7 @@ function mfxTr(hans, hant, en) {
 				// rung: writing it out would store a literal "/" line that the host
 				// then warns about on every read.
 				return rows.filter(function (row) {
-					return row.provider !== "" || row.model !== "";
+					return row.provider !== "" && row.model !== "";
 				}).map(function (row) {
 					return row.provider + "/" + row.model + (row.limit ? "*" + row.limit : "");
 				}).join("\n");
