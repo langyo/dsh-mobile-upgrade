@@ -2428,6 +2428,10 @@ function mfxTr(hans, hant, en) {
 			function noteReaderScroll() {
 				var el = headerCrumbs;
 				if (el === null || el.isConnected !== true) return;
+				// Symmetric with the pin: a hidden row reports zeroes, which read
+				// as "at the end". Browsers do not fire scroll while hidden today;
+				// one that does must not flip the reader back to following.
+				if (el.clientWidth === 0) return;
 				headerCrumbPinned = el.scrollWidth - el.clientWidth - el.scrollLeft <= 24;
 			}
 			// Say once that the Host's row is gone: only after the retry budget is

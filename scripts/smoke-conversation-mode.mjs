@@ -7052,6 +7052,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   detachedHolder.row.scrollWidth = 0
   detachedHolder.row.clientWidth = 0
   detachedHolder.row.listeners.scroll()
+  const hiddenReaderHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const hiddenReader = bootWiring(hiddenReaderHolder)
+  hiddenReaderHolder.row.scrollLeft = 100
+  hiddenReaderHolder.row.listeners.scroll()
+  hiddenReaderHolder.row.clientWidth = 0
+  hiddenReaderHolder.row.scrollWidth = 0
+  hiddenReaderHolder.row.scrollLeft = 0
+  hiddenReaderHolder.row.listeners.scroll()
+  A('T151 a scroll event on a hidden row cannot report the reader as following',
+    hiddenReader.api.state().pinned === false,
+    'a hidden row reports zeroes, which read as "at the end"')
   A('T151 a detached row cannot report the reader as following',
     detachedRun.api.state().pinned === false,
     'a detached node reports zeroes, which read as "at the end"')
