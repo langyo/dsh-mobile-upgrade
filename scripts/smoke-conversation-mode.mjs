@@ -6611,9 +6611,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const spell = (text) => text
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/!\s+important/g, '!important')
+    // spaces around an attribute operator or after its equals sign are not meaning
+    .replace(/\[\s*([a-z-]+)\s*([*^$|]?)\s*=\s*/gi, '[$1$2=')
     .replace(/=\s*'([^']*)'/g, '="$1"')
-    .replace(/=\s*"/g, '="')
-    .replace(/\[\s*([a-z-]+)\s*([*^$|]?)\s*=\s*([^"'\]\s]+)\]/gi, '[$1$2="$3"]')
+    .replace(/\[([a-z-]+)([*^$|]?)=([^"'\]\s]+)\]/gi, '[$1$2="$3"]')
   const css = spell(new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))().join('\n'))
   // Quotes, runs of whitespace and letter case are spelling, not meaning.
   const normal = (text) => text.replace(/["']/g, '').replace(/\s+/g, ' ').toLowerCase()
