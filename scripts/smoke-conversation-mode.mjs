@@ -6707,6 +6707,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       clientWidth,
       get scrollLeft() { return value },
       set scrollLeft(next) { value = Math.max(0, Math.min(next, scrollWidth - clientWidth)) },
+      listeners: {},
+      addEventListener(type, callback) { this.listeners[type] = callback },
     }
   }
   const maxOf = (row) => Math.max(0, row.scrollWidth - row.clientWidth)
@@ -6735,6 +6737,92 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   stale.pin('force')
   A('T151 a detached row is dropped instead of written to',
     stale.read().row === null && detached.scrollLeft === 0)
+  // ---- the whole chain, not just the function: adoption, the 'force' call,
+  // and the two observers. A subtest that injects state cannot notice the call
+  // site being deleted, and a deleted call site leaves the row parked at the
+  // root — the exact symptom this change exists to remove.
+  const wiring = (() => {
+    const at = clientSrc.indexOf('var MFX_CRUMBS_SELECTOR')
+    const end = clientSrc.lastIndexOf('scheduleCrumbAdopt();')
+    return at === -1 || end === -1 ? '' : clientSrc.slice(at, end + 'scheduleCrumbAdopt();'.length)
+  })()
+  A('T151 the scroll wiring is a block this test can run', wiring !== '')
+  const bootWiring = (holder) => {
+    const infos = []
+    const timers = []
+    const watchers = []
+    class FakeMutation {
+      constructor(callback) { this.kind = 'mutation'; this.callback = callback; this.targets = []; watchers.push(this) }
+      observe(target, options) { this.targets.push({ target, options }) }
+      disconnect() { this.disconnected = true }
+    }
+    class FakeResize {
+      constructor(callback) { this.kind = 'resize'; this.callback = callback; this.targets = []; watchers.push(this) }
+      observe(target) { this.targets.push(target) }
+      disconnect() { this.disconnected = true }
+    }
+    const doc = {
+      querySelector(selector) {
+        if (selector === 'header[data-window-drag]') return holder.header
+        if (selector.includes('_crumbs')) return holder.row
+        return null
+      },
+      body: {},
+    }
+    const api = new Function(
+      'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console',
+      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
+    )(doc, FakeMutation, FakeResize, (fn) => { fn(); return 1 }, { setTimeout: (fn) => timers.push(fn) }, { info: (text) => infos.push(text) })
+    for (let round = 0; round < 12 && timers.length > 0; round += 1) timers.shift()()
+    return { api, infos, watchers }
+  }
+  const holder = { row: makeRow(600, 300, 0, true), header: {} }
+  const mounted = holder.row
+  const live = bootWiring(holder)
+  A('T151 mounting the header parks the row on the current crumb',
+    mounted.scrollLeft === maxOf(mounted),
+    JSON.stringify({ adopted: live.api.state().adopted === mounted, scrollLeft: mounted.scrollLeft }))
+  A('T151 a mount leaves the row in FOLLOWING state', live.api.state().pinned === true,
+    'otherwise the first crumb that grows stops the row from following')
+  const resizeWatcher = live.watchers.filter((entry) => entry.kind === 'resize')[0]
+  const navWatcher = live.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === mounted))[0]
+  A('T151 the container watcher is actually attached to the row',
+    resizeWatcher !== undefined && resizeWatcher.targets.includes(mounted),
+    'a constructed observer nobody observes never fires')
+  A('T151 the content watcher carries the characterData flag',
+    navWatcher !== undefined
+      && navWatcher.targets.some((entry) => entry.target === mounted && entry.options !== null && entry.options.childList === true && entry.options.characterData === true),
+    'crumbs retitle without changing structure')
+  mounted.scrollLeft = 100
+  A('T151 the row listens for the reader\'s own scrolling',
+    typeof mounted.listeners.scroll === 'function',
+    'without it the pinned flag only refreshes when the pin itself runs')
+  mounted.listeners.scroll()
+  resizeWatcher.callback()
+  A('T151 a sidebar toggle after the reader scrolled back does not drag them forward',
+    mounted.scrollLeft === 100,
+    "the pinned flag has to come from the reader's own scrolling, not from the last pin")
+  mounted.scrollWidth = 900
+  navWatcher.callback()
+  A('T151 a crumb that grows after the reader scrolled back does not drag them forward',
+    mounted.scrollLeft === 100, JSON.stringify(mounted.scrollLeft))
+  const renamed = bootWiring({ row: null, header: {} })
+  A('T151 a missing row with a header on screen raises exactly one diagnostic',
+    renamed.infos.length === 1, JSON.stringify(renamed.infos))
+  const noHeader = bootWiring({ row: null, header: null })
+  A('T151 no header on screen raises no diagnostic', noHeader.infos.length === 0, JSON.stringify(noHeader.infos))
+  const second = makeRow(800, 300, 0, true)
+  holder.row = second
+  live.api.adopt()
+  A('T151 re-adopting a new row detaches the previous watchers',
+    resizeWatcher.disconnected === true && navWatcher.disconnected === true && second.scrollLeft === maxOf(second),
+    'the client lives for the whole tab: leaking a watcher per session switch adds up')
+  const unmount = { row: makeRow(600, 300, 0, true), header: {} }
+  const unmounted = bootWiring(unmount)
+  unmount.row = null
+  unmounted.api.adopt()
+  A('T151 a row that unmounted with its session raises no rename alarm',
+    unmounted.infos.length === 0, JSON.stringify(unmounted.infos))
   const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*'([^']+)'/)
   A('T151 the stylesheet and the scroll pin share one selector',
     selectorDecl !== null && selectorDecl[1] === CRUMBS,
@@ -6750,6 +6838,9 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && /headerCrumbObserver\.observe\(nav, \{[^}]*characterData: true/.test(codeOnly)
       && /new ResizeObserver\(function \(\) \{ pinHeaderCrumbs\('resize'\); \}\)/.test(codeOnly),
     'the row retitles without resizing, and resizes without retitling: both must re-pin')
+  A('T151 a header that mounts late is retried, not given up on',
+    /headerCrumbAttempts < 8/.test(codeOnly) && /window\.setTimeout\(scheduleCrumbAdopt, 120\)/.test(codeOnly),
+    'the Host mounts the conversation page after this plugin applies')
   A('T151 adoption is scheduled at load, not left to wait for a mutation',
     (codeOnly.match(/^[ \t]*scheduleCrumbAdopt\(\);\s*$/gm) || []).length >= 2,
     'the header may already be mounted when this plugin applies: the observer alone only reacts to a later mutation')

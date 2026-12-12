@@ -2168,7 +2168,7 @@ function mfxTr(hans, hant, en) {
 				try {
 					var target = ev.target;
 					if (!target || !target.closest) return;
-					var nav = target.closest('nav[class*="_crumbs"]');
+					var nav = target.closest('header[data-window-drag] nav[class*="_crumbs"]');
 					if (!nav) return;
 					var btn = target.closest("button");
 					if (!btn || !nav.contains(btn)) return;
@@ -2395,6 +2395,27 @@ function mfxTr(hans, hant, en) {
 				try { el.scrollLeft = el.scrollWidth; } catch (e) { return; }
 				headerCrumbPinned = true;
 			}
+			// The reader's own scrolling is what decides "still following". Without
+			// this, the flag only refreshes when the pin itself runs, so one wheel
+			// gesture back to an ancestor leaves it set — and the next sidebar toggle
+			// (a resize) or the next crumb that grows drags the reader forward again.
+			function noteReaderScroll() {
+				var el = headerCrumbs;
+				if (el === null || el.isConnected !== true) return;
+				headerCrumbPinned = el.scrollWidth - el.clientWidth - el.scrollLeft <= 24;
+			}
+			// Say once that the Host's row is gone: only after the retry budget is
+			// spent, and only when a session header is actually on screen. A row that
+			// has not mounted yet, or one that unmounted with its session, is not a
+			// renamed class and must not raise a rename alarm.
+			function warnMissingCrumbs() {
+				if (headerCrumbWarned) return;
+				var header = null;
+				try { header = document.querySelector("header[data-window-drag]"); } catch (e) {}
+				if (header === null) return;
+				headerCrumbWarned = true;
+				try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
+			}
 			function adoptHeaderCrumbs() {
 				var nav = null;
 				try { nav = document.querySelector(MFX_CRUMBS_SELECTOR); } catch (e) {}
@@ -2404,19 +2425,12 @@ function mfxTr(hans, hant, en) {
 				if (headerCrumbResize !== null) { try { headerCrumbResize.disconnect(); } catch (e) {} headerCrumbResize = null; }
 				headerCrumbPinned = false;
 				headerCrumbWidth = 0;
-				if (nav === null) {
-					// The Host renamed its class: the row silently goes back to clipping.
-					// One trace is better than hoping somebody notices the regression.
-					if (!headerCrumbWarned) {
-						headerCrumbWarned = true;
-						try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
-					}
-					return;
-				}
+				if (nav === null) return;
 				headerCrumbAttempts = 0;
 				try {
 					headerCrumbObserver = new MutationObserver(function () { pinHeaderCrumbs('mutate'); });
 					headerCrumbObserver.observe(nav, { childList: true, subtree: true, characterData: true });
+					nav.addEventListener("scroll", noteReaderScroll, { passive: true });
 				} catch (e) {}
 				try {
 					if (typeof ResizeObserver === 'function') {
@@ -2440,9 +2454,13 @@ function mfxTr(hans, hant, en) {
 					// One rAF can lose the race with the Host mounting the header (this
 					// plugin applies before the conversation page does), so retry a
 					// bounded number of times instead of assuming the first frame wins.
-					if (headerCrumbs === null && headerCrumbAttempts < 8) {
-						headerCrumbAttempts += 1;
-						try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
+					if (headerCrumbs === null) {
+						if (headerCrumbAttempts < 8) {
+							headerCrumbAttempts += 1;
+							try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
+						} else {
+							warnMissingCrumbs();
+						}
 					}
 				};
 				try { requestAnimationFrame(run); } catch (e) { run(); }
