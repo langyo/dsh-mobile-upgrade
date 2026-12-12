@@ -6644,6 +6644,36 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   scheduler.dispose()
 }
 
+// T153: the ladder has a UI, and its ordering is user-controlled. The panel
+// section, the per-rung cap input and the reorder affordances must all be in
+// the served client, and the editor must write the SAME line text the host
+// half parses (a UI that writes a different shape would look right and do
+// nothing).
+// MUT:ladder-ui — dropping the section, the cap input or the reorder buttons
+// reddens one assertion each.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T153 the settings page renders a subagent ladder section',
+    clientSrc.includes('mfx-cm-scheduler')
+      && /\bcmT\(\s*"子代理模型阶梯"/.test(clientSrc),
+    'ladder section present with a localized title')
+  A('T153 every rung carries a concurrency cap input',
+    /type: "number", min: "1", step: "1"/.test(clientSrc)
+      && /aria-label": cmT\("并发上限 "/.test(clientSrc),
+    'per-rung numeric cap input')
+  A('T153 the rungs are reordered in place',
+    /aria-label": cmT\("上移"/.test(clientSrc)
+      && /aria-label": cmT\("下移"/.test(clientSrc)
+      && /function moveLadder\(from, to\)/.test(clientSrc),
+    'up/down reorder affordances wired to moveLadder')
+  A('T153 the editor writes the same line text the host parses',
+    /cmWrite\("schedulerLadder", cmLadderText\(rows\)\)/.test(clientSrc)
+      && hostSrc.includes("schedulerLadder: z.string()")
+      && hostSrc.includes("function parseLadderConfig("),
+    'client writes provider/model[*limit] lines; host parses the same shape')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 

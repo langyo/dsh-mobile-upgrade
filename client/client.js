@@ -3711,6 +3711,38 @@ function mfxTr(hans, hant, en) {
 				if (value === undefined && namespaceFlags) value = namespaceFlags[key];
 				return value === undefined ? fallback : value;
 			}
+			/** The scheduler ladder, as the text the host half parses. */
+			function cmReadLadder() {
+				var raw = cmField("schedulerLadder", "");
+				return typeof raw === "string" ? raw : "";
+			}
+			/**
+			 * One ladder rung per line: provider/model or provider/model*limit.
+			 * Parsed here so the editor can render rows; written back as text
+			 * because settings.update accepts scalars only.
+			 */
+			function cmParseLadder(text) {
+				var out = [];
+				var lines = String(text || "").split("\n");
+				for (var i = 0; i < lines.length; i += 1) {
+					var line = lines[i].trim();
+					if (line === "") continue;
+					var m = /^([^\s\/]+)\/([^\s*]+)(?:\*(\d+))?$/.exec(line);
+					if (m === null) { out.push({ provider: "", model: "", limit: null }); continue; }
+					out.push({
+						provider: m[1],
+						model: m[2],
+						limit: m[3] === undefined ? null : Number(m[3])
+					});
+				}
+				return out;
+			}
+			/** Render rungs back to the host's line format. */
+			function cmLadderText(rows) {
+				return rows.map(function (row) {
+					return row.provider + "/" + row.model + (row.limit ? "*" + row.limit : "");
+				}).join("\n");
+			}
 			/** The lane the host half should be using right now. */
 			function cmReadLane() {
 				var raw = null;
@@ -3773,6 +3805,7 @@ function mfxTr(hans, hant, en) {
 
 				var statePair = React.useState(function () {
 					return {
+						ladder: cmParseLadder(cmReadLadder()),
 						lane: cmReadLane(),
 						enabled: cmField("conversationModeEnabled", true) !== false,
 						mode: cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback",
@@ -3780,6 +3813,11 @@ function mfxTr(hans, hant, en) {
 				});
 				var form = statePair[0];
 				var setForm = statePair[1];
+				// Ladder rows are edited locally and written back as line text; the
+				// host half parses the same text, so one source of truth.
+				var myLadderPair = React.useState(function () { return cmParseLadder(cmReadLadder()); });
+				var myLadder = myLadderPair[0];
+				var setMyLadder = myLadderPair[1];
 				var noticePair = React.useState(function () { return { text: "", warn: false }; });
 				var notice = noticePair[0];
 				var setNotice = noticePair[1];
@@ -3793,6 +3831,16 @@ function mfxTr(hans, hant, en) {
 						var lane = cmReadLane();
 						var enabled = cmField("conversationModeEnabled", true) !== false;
 						var mode = cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback";
+						var ladderRows = cmParseLadder(cmReadLadder());
+						setMyLadder(function (prev) {
+							var same = ladderRows.length === prev.length
+								&& ladderRows.every(function (row, i) {
+									return row.provider === prev[i].provider
+										&& row.model === prev[i].model
+										&& row.limit === prev[i].limit;
+								});
+							return same ? prev : ladderRows;
+						});
 						setForm(function (prev) {
 							var sameLane = lane.length === prev.lane.length
 								&& lane.every(function (entry, i) { return entry === prev.lane[i]; });
@@ -4723,13 +4771,113 @@ function mfxTr(hans, hant, en) {
 							+ (reviveResult.failed > 0 ? "; " + reviveResult.failed + " did not start" : "") + "."))
 						: null);
 
+				// ---- subagent model ladder (↑↓ to reorder) -------------------
+				//
+				// The Host counts nothing per route and its allowlist is a
+				// membership check, so "prefer the cheap model, spill when it is
+				// busy" is this plugin's ladder. Rows are rungs in priority order;
+				// the limit is the per-route ceiling, empty = uncapped. Written
+				// back as the line text the host half parses (settings.update
+				// accepts scalars only).
+				function writeLadder(rows) {
+					setMyLadder(rows);
+					return cmWrite("schedulerLadder", cmLadderText(rows)).then(function (res) {
+						if (!res || res.ok !== true) {
+							setNotice({ text: cmT("阶梯没能写进宿主。", "階梯沒能寫進宿主。", "The ladder could not be saved."), warn: true });
+						}
+						return res;
+					});
+				}
+				function moveLadder(from, to) {
+					if (to < 0 || to >= myLadder.length || from === to) return;
+					var next = myLadder.slice();
+					var moved = next.splice(from, 1)[0];
+					next.splice(to, 0, moved);
+					void writeLadder(next);
+				}
+				var schedRows = myLadder.map(function (row, index) {
+					var UpIcon = kit.icons.IconChevronUpOutlineRegular;
+					var DownIcon = kit.icons.IconChevronDownOutlineRegular;
+					var CloseIcon = kit.icons.IconCloseOutlineRegular;
+					var isLast = index === myLadder.length - 1;
+					return h("div", {
+						key: "sched-" + index + "-" + row.provider + "/" + row.model,
+						"data-mfx-sched-index": String(index),
+						style: {
+							display: "flex", alignItems: "center", gap: "10px",
+							padding: "12px 0",
+							borderBottom: "0.5px solid var(--dsw-alias-border-l2)",
+						},
+					},
+						h("span", {
+							"aria-hidden": "true",
+							style: { flex: "none", width: "18px", textAlign: "center", color: "var(--dsw-alias-label-tertiary)" },
+						}, String(index + 1)),
+						h("span", {
+							title: row.provider + "/" + row.model,
+							style: {
+								flex: "1 1 auto", minWidth: "0", fontSize: "14px", lineHeight: "20px",
+								whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
+							},
+						}, row.provider + "/" + row.model),
+						h("input", {
+							type: "number", min: "1", step: "1",
+							"aria-label": cmT("并发上限 ", "並發上限 ", "Concurrency cap ") + (row.provider + "/" + row.model),
+							placeholder: isLast ? cmT("不限", "不限", "no cap") : cmT("上限", "上限", "cap"),
+							value: row.limit === null || row.limit === undefined ? "" : String(row.limit),
+							style: {
+								flex: "none", width: "84px", padding: "4px 6px",
+								border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "6px",
+								background: "transparent", color: "inherit", fontSize: "13px",
+							},
+							onChange: function (e) {
+								var raw = e.target.value;
+								var next = myLadder.slice();
+								var n = raw === "" ? null : Math.max(1, Math.floor(Number(raw)));
+								next[index] = { provider: row.provider, model: row.model, limit: Number.isFinite(n) ? n : null };
+								setMyLadder(next);
+							},
+							onBlur: function () { void writeLadder(myLadder); },
+						}),
+						h("span", { style: { flex: "none", display: "inline-flex", gap: "4px" } },
+							h(kit.Button, {
+								variant: "ghost", size: "sm", disabled: index === 0,
+								"aria-label": cmT("上移", "上移", "Move up"),
+								onClick: function () { moveLadder(index, index - 1); },
+							}, UpIcon === null ? "↑" : h(UpIcon, { size: 14 })),
+							h(kit.Button, {
+								variant: "ghost", size: "sm", disabled: index === myLadder.length - 1,
+								"aria-label": cmT("下移", "下移", "Move down"),
+								onClick: function () { moveLadder(index, index + 1); },
+							}, DownIcon === null ? "↓" : h(DownIcon, { size: 14 })),
+							h(kit.Button, {
+								variant: "ghost", size: "sm",
+								"aria-label": cmT("移除", "移除", "Remove"),
+								onClick: function () {
+									var next = myLadder.slice();
+									next.splice(index, 1);
+									void writeLadder(next);
+								},
+							}, CloseIcon === null ? "×" : h(CloseIcon, { size: 14 }))));
+				});
+				var schedBlock = h("div", { id: "mfx-cm-scheduler", style: { marginTop: "20px" } },
+					h("div", { style: { fontWeight: 600, fontSize: "14px", marginBottom: "4px" } },
+						cmT("子代理模型阶梯", "子代理模型階梯", "Subagent model ladder")),
+					text({ marginTop: "0" },
+						cmT("按顺序自上而下取第一个还有空位的模型；满档自动下滑；最后一档不填上限即为不限量。",
+							"按順序自上而下取第一個還有空位的模型；滿檔自動下滑；最後一檔不填上限即為不限量。",
+							"Top to bottom, the first rung with room wins; a full rung spills down; an empty cap on the last rung means unlimited.")),
+					schedRows.length === 0
+						? text({}, cmT("（阶梯为空：不干预派发）", "（階梯為空：不干預派發）", "(empty ladder: dispatch is left to the Host)"))
+						: h("div", {}, schedRows));
+
 				return h("div", {
 					id: "mfx-cm-card",
 					style: {
 						display: "flex", flexDirection: "column",
 						width: "100%", color: "var(--dsw-alias-label-primary)",
 					},
-				}, policyBlock, laneBlock, stateBlock);
+				}, policyBlock, laneBlock, schedBlock, stateBlock);
 			}
 
 			// The editor is a settings SECTION, not a row that opens a self-drawn
