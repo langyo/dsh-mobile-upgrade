@@ -6662,29 +6662,49 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       text = next
     }
   }
-  const members = (rule) => splitMembers(rule.selector).map((raw) => ({ raw, text: unwrap(raw).replace(/\[aria-label\]/g, '').trim() }))
-  /**
-   * Specificity as the cascade sees it — ids, then classes, attributes and
-   * pseudo-classes, then elements — kept as a tuple so ten classes never equal
-   * one id. :where() contributes nothing; :is() contributes what is inside it.
-   */
-  const specificity = (member) => {
-    const flat = member.replace(/:where\(([^()]*)\)/g, '').replace(/:is\(([^()]*)\)/g, '$1')
-    const noAttrs = flat.replace(/\[[^\]]*\]/g, '')
-    const noPseudo = noAttrs.replace(/::[\w-]+(\([^)]*\))?/g, '')
-    const ids = (flat.match(/#[\w-]+/g) || []).length
-    const attrs = (flat.match(/\[[^\]]*\]/g) || []).length
-    const classes = (noAttrs.match(/\.[\w-]+/g) || []).length
-    const pseudoClasses = (noPseudo.match(/:[\w-]+/g) || []).length
-    const elements = (noPseudo.replace(/:[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
-    return [ids, attrs + classes + pseudoClasses, elements]
-  }
+  // Unwrapping :is(a, b) can expose a comma list: each alternative is a target of its own.
+  const members = (rule) => splitMembers(rule.selector)
+    .flatMap((raw) => splitMembers(unwrap(raw)).map((text) => ({ raw, text: text.replace(/\[aria-label\]/g, '').trim() })))
   /** Positive when rank a sits above rank b, compared lexicographically. */
   const above = (a, b) => {
     for (let index = 0; index < a.length; index += 1) {
       if (a[index] !== b[index]) return a[index] - b[index]
     }
     return 0
+  }
+  const plus = (a, b) => a.map((value, index) => value + b[index])
+  const widest = (a, b) => (above(a, b) >= 0 ? a : b)
+  /**
+   * Specificity as the cascade sees it — ids, then classes, attributes and
+   * pseudo-classes, then elements — kept as a tuple so ten classes never equal
+   * one id. :where() contributes nothing; :is() contributes its most specific
+   * argument, not the sum of them.
+   */
+  const specificity = (member) => {
+    const group = member.match(/:is\(|:where\(/)
+    if (group !== null) {
+      const at = group.index
+      const open = at + group[0].length - 1
+      let depth = 0
+      let end = -1
+      for (let index = open; index < member.length; index += 1) {
+        if (member[index] === '(') depth += 1
+        else if (member[index] === ')' && (depth -= 1) === 0) { end = index; break }
+      }
+      if (end !== -1) {
+        const inner = splitMembers(member.slice(open + 1, end)).map(specificity)
+        const own = group[0] === ':is(' ? inner.reduce(widest, [0, 0, 0]) : [0, 0, 0]
+        return plus(plus(specificity(member.slice(0, at)), own), specificity(member.slice(end + 1)))
+      }
+    }
+    const noAttrs = member.replace(/\[[^\]]*\]/g, '')
+    const noPseudo = noAttrs.replace(/::[\w-]+(\([^)]*\))?/g, '')
+    const ids = (member.match(/#[\w-]+/g) || []).length
+    const attrs = (member.match(/\[[^\]]*\]/g) || []).length
+    const classes = (noAttrs.match(/\.[\w-]+/g) || []).length
+    const pseudoClasses = (noPseudo.match(/:(?!:)[\w-]+/g) || []).length
+    const elements = (noPseudo.replace(/:(?!:)[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
+    return [ids, attrs + classes + pseudoClasses, elements]
   }
   const rankOf = (rule) => [rule.important === true ? 1 : 0].concat(rule.spec ?? [0, 0, 0])
   const matching = (rule, targets) => members(rule).filter((member) => targets(member.text))
@@ -6697,7 +6717,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   /**
    * A member targets the crumbs ROW when the nav compound is the end of the
    * subject: after "nav" come only attribute selectors, class names or :not()
-   * lists, one of which names the crumbs class fragment — or nothing at all,
+   * lists or other pseudo-classes, one of which names the crumbs class fragment — or nothing at all,
    * when the member is simply every nav under the session header. A
    * pseudo-element or a combinator means something else is the target.
    */
@@ -6706,7 +6726,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     if (at === -1) return false
     const tail = text.slice(at + 3)
     if (tail === '') return text.includes('header[data-window-drag]')
-    return /crumbs/.test(tail) && /^(?:\[[^\]]*\]|\.[\w-]+|:not\([^()]*\))*$/.test(tail)
+    return /crumbs/.test(tail) && /^(?:\[[^\]]*\]|\.[\w-]+|:(?!:)[\w-]+(?:\([^()]*\))?)*$/.test(tail)
   }
   const declarations = (body) => body
     .replace(/!important/g, '')
@@ -6800,9 +6820,12 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const effectiveShrink = (targets) => {
     let chosen
     for (const rule of rulesMatching(targets)) {
+      // A rule that says nothing about flex is not part of this cascade, however
+      // specific it is: white-space cannot out-rank a flex-shrink.
+      if (shrinkOf(rule) === undefined) continue
       if (chosen === undefined || above(rankOf(rule), rankOf(chosen)) >= 0) chosen = rule
     }
-    return chosen === undefined ? 1 : (shrinkOf(chosen) ?? 1)
+    return chosen === undefined ? 1 : shrinkOf(chosen)
   }
   const ancestorsShrink = effectiveShrink((member) => member.includes('[class*=_crumb]') && !/:last-child$/.test(member))
   const lastShrink = effectiveShrink((member) => /:last-child$/.test(member))
@@ -6830,7 +6853,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     var headerCrumbs = state.row
     var headerCrumbPinned = state.pinned
     var headerCrumbWidth = state.width
-    var MFX_CRUMBS_FOLLOW_SLACK = Number((state.source.match(/MFX_CRUMBS_FOLLOW_SLACK = (\d+)/) || [])[1])
+    var MFX_CRUMBS_FOLLOW_SLACK = Number((state.source.match(/MFX_CRUMBS_FOLLOW_SLACK\s*=\s*(\d+(?:\.\d+)?)/) || [])[1])
     ${pinSource}
     return { pin: pinHeaderCrumbs, read: function () { return { pinned: headerCrumbPinned, width: headerCrumbWidth, row: headerCrumbs } } }
   `)({ row, pinned, width, source: clientSrc })
