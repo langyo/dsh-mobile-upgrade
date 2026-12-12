@@ -734,12 +734,20 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   {
     const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
     A('T11 the host half installs the engine with an unwrapping closure',
-      /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+      /const readPluginConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+        && /map\(\(\[key, value\]\) => \[key, toggleValue\(value\)\]\)/.test(hostSource)
+        && /const modeConfig = readPluginConfig/.test(hostSource)
         && /installConversationMode\(ctx, logger, modeConfig,/.test(hostSource)
         && !/installConversationMode\(ctx, logger, \(\) => config/.test(hostSource)
         // The durable writer is a package export, not a Session method.
         && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
       'wiring checked')
+    // The scheduler read the SAME unwrapped config. It used to call an
+    // undefined `readConfig`, which threw on the first Host read.
+    A('T11 the scheduler reads the shared unwrapped config, not an undefined reader',
+      /createScheduler\(\(\) => parseLadderConfig\(readPluginConfig\(\)\)\)/.test(hostSource)
+        && !/readConfig/.test(hostSource),
+      'scheduler config wiring checked')
   }
   if (dshRequire === null) {
     A('T11 host tree unavailable here — volatile-ref stage skipped', true)
@@ -6637,7 +6645,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 
   // Disabled: the getter face must fall back, and nothing is queued.
   config = { schedulerEnabled: false, schedulerLadder: [{ provider: 'x', model: 'y' }] }
-  A('T152 a disabled scheduler still answers a route (the getter cannot block)',
+  A('T152 the ladder still answers a route when every rung is full (preview never hangs)',
     scheduler.preview() !== undefined,
     JSON.stringify(scheduler.preview()))
 
@@ -6672,6 +6680,75 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       && hostSrc.includes("schedulerLadder: z.string()")
       && hostSrc.includes("function parseLadderConfig("),
     'client writes provider/model[*limit] lines; host parses the same shape')
+}
+
+// T154: THE WIRING. The ladder is applied through the Host's
+// `tools/pre-execute` waterfall — the one seam the pipeline awaits per
+// delegation — and NOT through `provider.agentRouteDefaults`, which
+// dsh-tool-subagent reads once inside its own mount() and freezes.
+{
+  const wiringSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T154 the scheduler hooks the awaited per-dispatch waterfall',
+    /ctx\.on\('tools\/pre-execute', onPreExecute\)/.test(wiringSrc)
+      && /exec\.arguments = \{ \.\.\.request, provider: route\.provider, model: route\.model \}/.test(wiringSrc),
+    'the chosen rung is stamped on the call itself, not on a mount-time face')
+  A('T154 the frozen face is gone: nothing defines or wraps a provider route face',
+    !/Object\.defineProperty\(\s*provider/.test(wiringSrc)
+      && !wiringSrc.includes("subagent/provider-added")
+      && !/agentRouteDefaults\s*[:=]/.test(wiringSrc),
+    'the getter answered the first delegation only, and wrapping the provider at add-time cannot see later reads')
+  A('T154 every unprovable case falls OPEN to the Host routing',
+    /if \(allowed === undefined\) return next\(\)/.test(wiringSrc)
+      && /if \(eligible\.length === 0\) return next\(\)/.test(wiringSrc)
+      && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc)
+      && /if \(readPluginConfig\(\)\.schedulerEnabled === false\) return next\(\)/.test(wiringSrc),
+    'no Session policy, no authorized rung, an explicit request, a disabled ladder: leave the call alone')
+  A('T154 the ladder is only asked for a rung the Session authorizes',
+    /scheduler\.acquire\(String\(request\.description[\s\S]{0,40}?\), eligible\)/.test(wiringSrc)
+      && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc),
+    'stamping an unauthorized route would fail the delegation instead of routing it')
+  A('T154 a refused stamp gives the slot back instead of leaking it',
+    /could not stamp the chosen route/.test(wiringSrc)
+      && /if \(exec\?\.name === 'subagent' && result\?\.isError === true\) releasePending\(exec\)/.test(wiringSrc),
+    'fail open, and a call that died before any child started frees its rung')
+  A('T154 reservations are settled by the Host run boundaries',
+    /ctx\.on\('subagent\/start'/.test(wiringSrc)
+      && /ctx\.on\('subagent\/end'/.test(wiringSrc)
+      && /counted\.set\(info\.runId, route\)/.test(wiringSrc),
+    'start consumes the reservation, end releases the slot: the count is runId-paired')
+}
+
+// T155: THE ELIGIBILITY RULE, behaviourally. T154 says the wiring calls it;
+// these say it answers correctly. The rule is "ladder order, minus anything
+// the Session did not authorize" — an unauthorized rung would be refused by
+// the Host at preflight, turning "no room on the cheap model" into "the
+// delegation failed".
+{
+  const { eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const rungs = [
+    { provider: 'celestia', model: 'glm-5.3-flash', limit: 6 },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+  ]
+  const allowed = [
+    { provider: 'celestia', model: 'glm-5.3-flash' },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+  ]
+  A('T155 a rung the Session does not authorize is dropped, not tried',
+    JSON.stringify(eligibleRungs(rungs, allowed, {})) === JSON.stringify([rungs[0], rungs[1]]),
+    JSON.stringify(eligibleRungs(rungs, allowed, {})))
+  A('T155 ladder order survives the filter',
+    eligibleRungs(rungs, allowed, {}).map((rung) => rung.model).join(',') === 'glm-5.3-flash,deepseek-v4.1-flash-1017',
+    'the first surviving rung is still the operator\'s highest priority')
+  A('T155 a Session with no recorded policy yields no rungs',
+    eligibleRungs(rungs, undefined, {}).length === 0 && eligibleRungs(rungs, [], {}).length === 0,
+    'without a policy the Host only accepts the parent route, so any stamp would fail the delegation')
+  A('T155 an explicit route is the caller\'s choice, so the ladder stays out of it',
+    eligibleRungs(rungs, allowed, { provider: 'celestia', model: 'glm-5.3-flash' }).length === 0
+      && eligibleRungs(rungs, allowed, { model: 'glm-5.3-flash' }).length === 0,
+    'half a route is still the caller\'s attempt: leave the Host to judge it')
+  A('T155 an empty or absent ladder yields no rungs',
+    eligibleRungs([], allowed, {}).length === 0 && eligibleRungs(undefined, allowed, {}).length === 0)
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
