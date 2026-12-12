@@ -7193,15 +7193,15 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   const nearEndRow = nearEndHolder.row
   nearEndRow.scrollLeft = maxOf(nearEndRow) - 2
   nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
+  A('T151 a row inside the follow tolerance keeps following',
+    nearEndRow.scrollLeft === maxOf(nearEndRow),
+    'the tolerance is what decides "still following"; tightening it to 0 stops following after any sub-pixel scroll')
   nearEndRow.scrollLeft = maxOf(nearEndRow) - 30
   nearEndRow.listeners.scroll()
   nearEndRow.scrollWidth = nearEndRow.scrollWidth + 100
   nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
   A('T151 a reader who stepped back one compressed ancestor is not a follower',
     nearEndRow.scrollLeft === maxOf(nearEndRow) - 130, String(nearEndRow.scrollLeft))
-  A('T151 a row inside the follow tolerance keeps following',
-    nearEndRow.scrollLeft === maxOf(nearEndRow),
-    'the tolerance is what decides "still following"; tightening it to 0 stops following after any sub-pixel scroll')
   const latchHolder = { row: null, header: {} }
   const latch = bootWiring(latchHolder)
   const latchBody = latch.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === latch.body))[0]
