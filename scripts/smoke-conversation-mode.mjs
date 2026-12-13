@@ -6644,17 +6644,12 @@ function firstDifference(actual, expected) {
   // The stylesheet is PINNED, not modelled. Four rules are all this feature
   // ships, so the honest guard is a canonical text they must equal: any change
   // to what the rules say or target — however it is spelled — has to be made
-  // here on purpose. Spelling that CSS treats as the same thing is normalised
-  // away first: quotes, whitespace, letter case, :is() / :where() wrapping,
-  // a qualified or differently cased media condition, declaration order, the
-  // !important flag (the Host's own rules carry none), and the one shorthand.
-  const unwrapAll = (text) => {
-    for (;;) {
-      const next = text.replace(/:is\(([^()]*)\)/g, '$1').replace(/:where\(([^()]*)\)/g, '$1')
-      if (next === text) return text
-      text = next
-    }
-  }
+  // here on purpose. Only what CSS itself treats as the same thing is normalised
+  // away first: quotes, whitespace, the case of type selectors and attribute
+  // NAMES (attribute values keep their case — they match it), :is() wrapping,
+  // declaration order, and the one shorthand. Not normalised, because they
+  // change behaviour: a :where() wrapper, a media condition other than the
+  // narrow-screen one, and the !important flag.
   const splitTop = (text) => {
     const out = []
     let depth = 0
@@ -6668,18 +6663,41 @@ function firstDifference(actual, expected) {
     out.push(text.slice(start))
     return out.map((part) => part.trim()).filter((part) => part !== '')
   }
+  const canonAttribute = (inner) => {
+    // An attribute's name is case-insensitive; its value is not.
+    const match = /^([\w-]+)\s*([*^$|~]?)\s*=\s*([\s\S]*)$/.exec(inner.trim())
+    if (match === null) return inner.trim().toLowerCase()
+    // The quotes around a value are spelling; the characters inside are not.
+    return match[1].toLowerCase() + match[2] + '=' + match[3].trim().replace(/^["']|["']$/g, '')
+  }
   const canonHeader = (text) => {
-    const flat = unwrapAll(normal(text)).trim()
-    if (flat.startsWith('@media')) {
-      const narrow = /max-width\s*:\s*1023px/.test(flat)
-      return narrow ? '@media (max-width: 1023px)' : flat
+    let flat = text.trim().replace(/\s+/g, ' ')
+    // :is() is the same selector at the same specificity; :where() is not, and stays spelled out.
+    for (;;) {
+      const next = flat.replace(/:is\(([^()]*)\)/g, '$1')
+      if (next === flat) break
+      flat = next
     }
-    return splitTop(flat).join(', ')
+    if (/^@media/i.test(flat)) {
+      // Only the bare narrow-screen condition, optionally qualified by screen, is the same condition.
+      const condition = flat.replace(/^@media\s+/i, '').trim().toLowerCase()
+      return condition === '(max-width: 1023px)' || condition === 'screen and (max-width: 1023px)'
+        ? '@media (max-width: 1023px)'
+        : '@media ' + condition
+    }
+    if (flat.startsWith('@')) return flat.toLowerCase()
+    // Type selectors, attribute names and pseudo-classes ignore case; attribute values keep theirs.
+    const values = []
+    const shielded = flat.replace(/\[([^\]]*)\]/g, (_match, inner) => { values.push(canonAttribute(inner)); return '[§' + (values.length - 1) + ']' })
+      .toLowerCase()
+    return splitTop(shielded).map((member) => member.trim()
+      .replace(/\[§(\d+)\]/g, (_match, index) => '[' + values[Number(index)] + ']')
+      .replace(/\s*([>+~])\s*/g, ' $1 ')).join(', ')
   }
   const canonDeclarations = (text) => {
     const out = []
     for (const raw of text.split(';')) {
-      let entry = normal(raw).replace(/!important/g, '').trim()
+      let entry = normal(raw).trim()
       if (entry === '') continue
       // The shorthand and the x longhand are the same promise for this row; the
       // y axis is not part of the contract.
@@ -6702,16 +6720,16 @@ function firstDifference(actual, expected) {
     }
     return out.join('\n')
   }
-  const PINNED_STYLESHEET = `header[data-window-drag] nav[class*=_crumbs][aria-label] { min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none }
-header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none }
-header[data-window-drag] nav[class*=_crumbs][aria-label] [class*=_crumb] { white-space: nowrap }
-header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0 0 auto; min-width: 0 }
-@media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { display: none }
-[class*=_headeractions] { flex: 1 1 auto; min-width: 0 }
-[data-slot=conversation.session.header.actions] > *:not([data-mfx-collector]) { display: none }
-[class*=_headerutilities] { display: none }
-[class*=_tabs] { overflow-x: auto; scrollbar-width: none }
-[class*=_tabs]::-webkit-scrollbar { display: none }
+  const PINNED_STYLESHEET = `header[data-window-drag] nav[class*=_crumbs][aria-label] { min-width: 0 !important; overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label] [class*=_crumb] { white-space: nowrap !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important }
+@media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { display: none !important }
+[class*=_headerActions] { flex: 1 1 auto !important; min-width: 0 !important }
+[data-slot=conversation.session.header.actions] > *:not([data-mfx-collector]) { display: none !important }
+[class*=_headerUtilities] { display: none !important }
+[class*=_tabs] { overflow-x: auto !important; scrollbar-width: none !important }
+[class*=_tabs]::-webkit-scrollbar { display: none !important }
 @container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`
   const canonical = canonBody(0, css.length)
   A('T151 the stylesheet is exactly the four pinned rules',
