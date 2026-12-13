@@ -6590,8 +6590,9 @@ function firstDifference(actual, expected) {
 //     comment is gone, and a CSS /* */ comment is stripped as text;
 //   * the narrow-screen block is found by BRACE MATCHING, so a rule appended
 //     AFTER it is a top-level rule, not a narrow-screen one;
-//   * declarations are merged in document order (later wins, like CSS), so an
-//     unrelated extra rule changes nothing and a same-block contradiction does;
+//   * the stylesheet is PINNED to a canonical text, so any change to what the
+//     rules say or target — however it is spelled — has to be made here on
+//     purpose; only what CSS itself treats as the same thing is normalised;
 //   * the row must not end up hidden, which is the "stop scrolling by removing
 //     the row" regression;
 //   * every crumbs selector must carry the header scope, so the slash menu's
