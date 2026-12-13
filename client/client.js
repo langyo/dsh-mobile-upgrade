@@ -2324,7 +2324,6 @@ function mfxTr(hans, hant, en) {
 				// case: the row opens on the current session, never on the root. Below
 				// 1024px this row is hidden and the collector pill takes its place (media
 				// block below).
-				// is hidden and the collector pill takes its place (media block below).
 				//
 				// SCOPED to the header's own breadcrumb. A bare nav[class*="_crumbs"]
 				// also matches the slash menu's folder breadcrumb (dsh-client-ui-input-
