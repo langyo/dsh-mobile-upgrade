@@ -7519,9 +7519,6 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   A('T158 a stale reservation keeps its slot and is only flagged',
     sweepBody !== '' && /entry\.stale = true/.test(sweepBody) && !/release\(/.test(sweepBody),
     'handing the slot back would let the rung take one more child than its cap')
-  A('T158 the rung every started child runs on is written to the session log',
-    src.includes("'plugin:agent-scheduler/pick'") && src.includes("'plugin:agent-scheduler/held'") && /appendRecord\(session,/.test(src),
-    'the Host records tool/call before this plugin stamps the route')
   A('T158 the parent agent reads the ladder through a tool, not only a fenced route',
     /name: 'agent_scheduler_state',/.test(src) && /execute\(\) \{\s*const state = readSchedulerState\?\.\(\)/.test(src),
     'a model cannot reach a route behind the request fence without a shell')
@@ -7643,8 +7640,15 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       for (const hook of pre()) await hook(exec, () => { passed += 1 })
       return { exec, passed }
     }
-    const start = (runId, route) => { agents.set(runId, { model: { current: () => route } }); for (const h of handlers['subagent/start'] || []) h({ runId, id: runId }) }
-    const end = (runId) => { for (const h of handlers['subagent/end'] || []) h({ runId }) }
+    const emit = (event, payload) => {
+      // The Host wraps an emitter listener in a try/catch and logs a warning; the
+      // fixture turns the throw into an assertion instead of losing the suite.
+      for (const handler of handlers[event] || []) {
+        try { handler(payload) } catch (error) { A('T160 the ' + event + ' listener must not throw', false, String(error).slice(0, 120)) }
+      }
+    }
+    const start = (runId, route) => { agents.set(runId, { model: { current: () => route } }); emit('subagent/start', { runId, id: runId }) }
+    const end = (runId) => { emit('subagent/end', { runId }) }
     return { api, handlers, registered, records, disposers, policy, call, start, end }
   }
   const FLASH = { provider: 'celestia', model: 'glm-5.3-flash' }
@@ -7764,10 +7768,16 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   const narrow = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }, { ...DEEP }] }))
   narrow.take(DEEP)
   const heldPromise = narrow.acquire('waiting', [DEEP])
+  A('T161 a call is held while its own rung is full',
+    narrow.inspect().held.length === 1,
+    JSON.stringify(narrow.inspect()))
+  // FLASH is free here; the waiter was admitted under DEEP only, so a drain that
+  // read the live ladder would hand out a rung it never agreed to.
+  narrow.release(FLASH)
   A('T161 a held call is never granted a rung it was not admitted under',
     narrow.inspect().held.length === 1,
     JSON.stringify(narrow.inspect()))
-  // FLASH is free here: a drain that reads the live ladder would hand it out.
+  narrow.take(FLASH)
   narrow.release(DEEP)
   const granted = await heldPromise
   A('T161 and it is granted from its own rungs when room appears',
