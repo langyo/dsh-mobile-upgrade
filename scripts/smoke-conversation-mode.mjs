@@ -7943,6 +7943,21 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     raising.config.schedulerLadder = 'celestia/glm-5.3-flash*1'
   }
   const closedBefore = closed.intervals.length
+  {
+    const held = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-held-line' }
+    held.policy.set(session, [FLASH])
+    await held.call({ session })
+    held.start('first', FLASH, session)
+    const parked = held.call({ session })
+    const line = held.records.filter((record) => record.type === 'plugin:agent-scheduler/held')[0]
+    A('T160 a hold line says which rungs it is waiting on',
+      line !== undefined && Array.isArray(line.data.waitingOn) && line.data.waitingOn[0] === 'celestia/glm-5.3-flash' && typeof line.data.description === 'string',
+      JSON.stringify(held.records))
+    held.end('first')
+    await parked
+  }
   for (const dispose of closed.disposers) dispose()
   let threw = false
   try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
@@ -8078,12 +8093,38 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const tight = createScheduler(() => narrowed)
     tight.take(DEEP)
     const waiting2 = tight.acquire('waiting on deep only', [DEEP])
-    narrowed = { schedulerLadder: [{ ...FLASH }] }
+    // Removing a rung the call was NOT admitted under changes nothing for it.
+    narrowed = { schedulerLadder: [{ ...DEEP }] }
     tight.reDrain()
     A('T161 a re-evaluation grants nothing the call was not admitted under', tight.inspect().held.length === 1, JSON.stringify(tight.inspect()))
     tight.release(DEEP)
     const got = await waiting2
     A('T161 and the waiter moves once its own rung frees', got !== undefined && got.model === 'deepseek-v4.1-flash-1017', JSON.stringify(got))
+    // A rung the call WAS admitted under that the operator deletes is not handed
+    // out: the call is released to the Host instead of parking forever.
+    let dropped = { schedulerLadder: [{ ...FLASH }, { ...DEEP }] }
+    const gone = createScheduler(() => dropped)
+    gone.take(DEEP)
+    const waiting3 = gone.acquire('admitted under deep', [DEEP])
+    dropped = { schedulerLadder: [{ ...FLASH }] }
+    gone.reDrain()
+    A('T161 a deleted rung is never handed out', gone.inspect().held.length === 0, JSON.stringify(gone.inspect()))
+    A('T161 and the call is released rather than stranded', (await waiting3) === undefined)
+  }
+  // The ceiling is what keeps a hold from deadlocking its batch: the Host awaits
+  // the whole group, so nobody else can free a slot while this call is parked.
+  {
+    const ceiling = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+    ceiling.take(FLASH)
+    A('T161 a hold has a ceiling', ceiling.HOLD_CEILING_MS > 0 && ceiling.HOLD_CEILING_MS <= 10 * 60_000, String(ceiling.HOLD_CEILING_MS))
+    const realTimer = globalThis.setTimeout
+    let fire = null
+    globalThis.setTimeout = (fn, ms) => { fire = { fn, ms }; return { unref() {} } }
+    let parked
+    try { parked = ceiling.acquire('parked') } finally { globalThis.setTimeout = realTimer }
+    A('T161 the ceiling is armed while a call waits', fire !== null && fire.ms === ceiling.HOLD_CEILING_MS && ceiling.inspect().held.length === 1, JSON.stringify({ ms: fire && fire.ms, held: ceiling.inspect().held.length }))
+    fire.fn()
+    A('T161 and when it fires the call is released instead of stalling its batch', (await parked) === undefined)
   }
   // The editor's move operands: a move that writes back to the source position is
   // a dead button.
