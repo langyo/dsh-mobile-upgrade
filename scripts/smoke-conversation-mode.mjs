@@ -7744,6 +7744,24 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const again = await blind.call({ session })
     A('T160 and the rung can be taken again afterwards', again.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(again.exec.arguments))
   }
+  // A child whose route IS readable must be matched to the reservation on THAT
+  // route: the record it writes belongs to the session that reserved it.
+  {
+    const pairing = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017*1')
+    const firstSession = {}
+    const secondSession = {}
+    pairing.policy.set(firstSession, [FLASH, DEEP])
+    pairing.policy.set(secondSession, [FLASH, DEEP])
+    await pairing.call({ session: firstSession })
+    await pairing.call({ session: secondSession })
+    // The second reservation is on the second rung; start its child by that route.
+    pairing.start('child-deep', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+    const recorded = pairing.records.filter((record) => record.data.runId === 'child-deep')
+    A('T160 a readable route is paired with its own reservation, not the oldest',
+      recorded.length === 1 && recorded[0].session === secondSession,
+      JSON.stringify(recorded.map((record) => ({ type: record.type, model: record.data.model }))))
+    pairing.end('child-deep')
+  }
   for (const dispose of closed.disposers) dispose()
   let threw = false
   try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
@@ -7801,6 +7819,19 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     await createScheduler(() => ({ schedulerLadder: [] })).acquire('nobody home') === undefined)
   A('T161 an empty rung list answers with no route',
     await createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] })).acquire('x', []) === undefined)
+  // Two waiters on the same rung: the one that arrived first is served first.
+  {
+    const queue = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+    queue.take(FLASH)
+    const firstIn = queue.acquire('first arrival')
+    const secondIn = queue.acquire('second arrival')
+    queue.release(FLASH)
+    const served = await firstIn
+    A('T161 the waiter that arrived first is served first', served !== undefined && served.model === 'glm-5.3-flash', JSON.stringify(served))
+    A('T161 and the later one is still waiting', queue.inspect().held.length === 1, JSON.stringify(queue.inspect()))
+    queue.release(served)
+    A('T161 the later one is served when its turn comes', (await secondIn) !== undefined)
+  }
   // The editor's move operands: a move that writes back to the source position is
   // a dead button.
   const clientText161 = readFileSync(join(root, 'client', 'client.js'), 'utf8')
