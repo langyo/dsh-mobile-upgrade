@@ -2313,15 +2313,17 @@ function mfxTr(hans, hant, en) {
 			var hstyle = document.createElement("style");
 			hstyle.id = "mfx-header-style";
 			hstyle.textContent = [
-				// The crumbs row is a deep lineage: root › … › current. The Host never
-				// clips it at a realistic depth; it squeezes every crumb down to the width
-				// of its text, so on a deep lineage the session you are standing on
-				// becomes an unreadable ellipsis. Keeping that one at its natural width is
-				// the fix: the row still fits until a few dozen ancestors (about thirty at
-				// 1180px, more on a wider screen), so the ancestors stay in the
-				// row and the Host keeps compressing them. Only past that does the row
-				// overflow, and the scroll below is the fallback for that case: the row
-				// opens on the current session, never on the root. Below 1024px this row
+				// The crumbs row is a deep lineage: root › … › current. The Host squeezes
+				// every crumb down to the width of its text and, once there are a few
+				// dozen ancestors, the row overflows and clips the tail — the session you
+				// are standing on. Keeping that one at its natural width is the fix: with
+				// it held, the row still fits until roughly a hundred ancestors (about a
+				// hundred at 1180px; less when a wide chip shares the header), so the
+				// ancestors stay in the row and the Host keeps compressing them. Only past
+				// that does the row overflow, and the scroll below is the fallback for that
+				// case: the row opens on the current session, never on the root. Below
+				// 1024px this row is hidden and the collector pill takes its place (media
+				// block below).
 				// is hidden and the collector pill takes its place (media block below).
 				//
 				// SCOPED to the header's own breadcrumb. A bare nav[class*="_crumbs"]
