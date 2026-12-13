@@ -7613,7 +7613,18 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       on: (event, handler) => { (handlers[event] = handlers[event] || []).push(handler) },
       effect: () => {},
     })
-    const ctx = { get: (name) => services[name], on: () => {}, inject: (deps, fn) => { const value = fn(scopedFor(deps)); if (typeof value === 'function') disposers.push(value); return value } }
+    const intervals = []
+    const ctx = {
+      get: (name) => services[name],
+      on: () => {},
+      inject: (deps, fn) => { const value = fn(scopedFor(deps)); if (typeof value === 'function') disposers.push(value); return value },
+    }
+    // The wiring re-evaluates waiters on a timer; the suite captures it instead of
+    // letting a real interval run.
+    const realSetInterval = globalThis.setInterval
+    globalThis.setInterval = (fn, ms) => { const id = { fn, ms, unref() {} }; intervals.push(id); return id }
+    const realClearInterval = globalThis.clearInterval
+    globalThis.clearInterval = (id) => { const at = intervals.indexOf(id); if (at >= 0) intervals.splice(at, 1) }
     const logger = { warn() {}, info() {} }
     const hostRequire = () => ({
       // The Host refuses a plugin record whose payload is not JSON, and a type
@@ -7629,8 +7640,9 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       },
     })
     const config = { schedulerEnabled: enabled, schedulerLadder: ladderText }
-    const api = new Function('ctx', 'logger', 'hostRequire', 'createScheduler', 'eligibleRungs', 'readPluginConfig',
-      hostSrc160.slice(a160, b160) + '\n' + hostSrc160.slice(c160, d160) + '\n;return { state: () => readSchedulerState && readSchedulerState() }')(ctx, logger, hostRequire, createScheduler, eligibleRungs, () => config)
+    const exposed = { config }
+    const api = new Function('ctx', 'logger', 'hostRequire', 'createScheduler', 'eligibleRungs', 'readPluginConfig', 'setInterval', 'clearInterval',
+      hostSrc160.slice(a160, b160) + '\n' + hostSrc160.slice(c160, d160) + '\n;return { state: () => readSchedulerState && readSchedulerState() }')(ctx, logger, hostRequire, createScheduler, eligibleRungs, () => config, globalThis.setInterval, globalThis.clearInterval)
     const pre = () => handlers['tools/pre-execute'] || []
     const call = async (over = {}) => {
       const exec = { name: 'subagent', arguments: { description: 'work', prompt: 'p' }, agent: { session: over.session || {} }, signal: over.signal || new AbortController().signal, toolSet: undefined }
@@ -7662,7 +7674,9 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       emit('subagent/start', { runId, provider: route?.provider, parentSessionId: sessionOf(session), id: runId, local: true })
     }
     const end = (runId) => { emit('subagent/end', { runId }) }
-    return { api, handlers, registered, records, disposers, policy, call, start, end }
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+    return { api, handlers, registered, records, disposers, policy, call, start, end, intervals, config: exposed.config }
   }
   const FLASH = { provider: 'celestia', model: 'glm-5.3-flash' }
   const DEEP = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }
@@ -7890,10 +7904,31 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T160 and every slot comes back after each child ends', serial.api.state().ladder.every((rung) => rung.live === 0), JSON.stringify(serial.api.state()))
     A('T160 and every started child left a record in its session', serial.records.length === 7 && serial.records.every((record) => record.session === session && record.data.via === 'ladder'), JSON.stringify(serial.records.map((record) => record.data.via)))
   }
+  A('T160 the wiring re-evaluates waiters on a timer', world.intervals.length === 1 && world.intervals[0].ms === 2000, JSON.stringify(world.intervals.map((id) => id.ms)))
+  // ...and the tick really moves a parked call once the cap is raised.
+  {
+    const raising = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-raising' }
+    raising.policy.set(session, [FLASH])
+    await raising.call({ session })
+    raising.start('held-child', FLASH, session)
+    const controller = new AbortController()
+    const parked = raising.call({ session, signal: controller.signal })
+    A('T160 the call is parked while the only rung is full', raising.api.state().held.length === 1, JSON.stringify(raising.api.state()))
+    raising.config.schedulerLadder = 'celestia/glm-5.3-flash*2'
+    raising.intervals[0].fn()
+    const moved = await parked
+    A('T160 a tick after the cap is raised moves the parked call', moved.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(moved.exec.arguments))
+    raising.end('held-child')
+    raising.config.schedulerLadder = 'celestia/glm-5.3-flash*1'
+  }
+  const closedBefore = closed.intervals.length
   for (const dispose of closed.disposers) dispose()
   let threw = false
   try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
   A('T160 a retired engine takes the state tool with it', threw)
+  A('T160 and stops its re-evaluation timer', closedBefore === 1 && closed.intervals.length === 0, JSON.stringify({ before: closedBefore, after: closed.intervals.length }))
 }
 
 
@@ -8005,12 +8040,52 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
         && rungs[2]?.model === 'sensenova-6.8-flash',
       JSON.stringify(rungs))
   }
+  // An operator who raises a cap expects the parked call to move. The ladder is
+  // read live, so a re-evaluation sees the new cap; the waiter's own admission
+  // still bounds which rungs it may take.
+  {
+    let caps = { schedulerLadder: [{ ...FLASH }] }
+    const raising = createScheduler(() => caps)
+    raising.take(FLASH)
+    const parked = raising.acquire('parked')
+    caps = { schedulerLadder: [{ ...FLASH, limit: 2 }] }
+    raising.reDrain()
+    const moved = await parked
+    A('T161 raising a cap moves a parked call on the next re-evaluation', moved !== undefined && moved.model === 'glm-5.3-flash', JSON.stringify(moved))
+    raising.release(FLASH)
+    raising.release(FLASH)
+    // A ladder narrowed meanwhile never hands out a rung the waiter was not admitted under.
+    let narrowed = { schedulerLadder: [{ ...FLASH }, { ...DEEP }] }
+    const tight = createScheduler(() => narrowed)
+    tight.take(DEEP)
+    const waiting2 = tight.acquire('waiting on deep only', [DEEP])
+    narrowed = { schedulerLadder: [{ ...FLASH }] }
+    tight.reDrain()
+    A('T161 a re-evaluation grants nothing the call was not admitted under', tight.inspect().held.length === 1, JSON.stringify(tight.inspect()))
+    tight.release(DEEP)
+    const got = await waiting2
+    A('T161 and the waiter moves once its own rung frees', got !== undefined && got.model === 'deepseek-v4.1-flash-1017', JSON.stringify(got))
+  }
   // The editor's move operands: a move that writes back to the source position is
   // a dead button.
   const clientText161 = readFileSync(join(root, 'client', 'client.js'), 'utf8')
   const moveAt = clientText161.indexOf('function moveLadder(')
   const moveEnd = clientText161.indexOf('\n\t\t\t\t}', moveAt) + '\n\t\t\t\t}'.length
   const moveLadderSource = clientText161.slice(moveAt, moveEnd)
+  // A line the operator typed wrong must survive the editor: it is kept as a row
+  // carrying its own text instead of becoming an empty placeholder that the next
+  // save drops.
+  {
+    const parseAt = clientText161.indexOf('function cmParseLadder(text)')
+    const parseEnd = clientText161.indexOf('\n\t\t\t}\n', parseAt) + '\n\t\t\t}\n'.length
+    const cmParseLadder = new Function('text', clientText161.slice(parseAt, parseEnd) + '\n;return cmParseLadder')()
+    const rows = cmParseLadder('celestia/glm-5.3-flash*6\na b/m\ncelestia/x')
+    A('T161 a line the editor cannot read keeps its own text', rows.length === 3 && rows[1].raw === 'a b/m' && rows[1].provider === '', JSON.stringify(rows))
+    const textAt = clientText161.indexOf('function cmLadderText(')
+    const textEnd = clientText161.indexOf('\n\t\t\t}\n', textAt) + '\n\t\t\t}\n'.length
+    const cmLadderText = new Function(clientText161.slice(textAt, textEnd) + '\n;return cmLadderText')()
+    A('T161 and the next save does not turn it into a route', cmLadderText(rows).includes('celestia/glm-5.3-flash*6') && !cmLadderText(rows).includes('a b'), cmLadderText(rows))
+  }
   // The cap box: an empty box, a 0, a negative or junk all mean "no cap"; none of
   // them may be quietly turned into a cap of one.
   {

@@ -3929,7 +3929,9 @@ function mfxTr(hans, hant, en) {
 					var line = lines[i].trim();
 					if (line === "") continue;
 					var m = /^([^\s\/]+)\/([^\s*]+)(?:\*(\d+))?$/.exec(line);
-					if (m === null) { out.push({ provider: "", model: "", limit: null }); continue; }
+					// A line the editor cannot read is kept as a row with its text, so the next
+					// edit does not silently delete what the operator typed.
+					if (m === null) { out.push({ provider: "", model: "", limit: null, raw: line }); continue; }
 					out.push({
 						provider: m[1],
 						model: m[2],
