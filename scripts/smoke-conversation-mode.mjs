@@ -7511,9 +7511,10 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     /scheduler\.acquire\(String\(request\.description[\s\S]{0,80}?\), eligible, exec\.signal\)/.test(src),
     'a hold that ignores its signal parks the turn until the process restarts')
   A('T158 a child with a readable route is counted on that route, never on someone else\'s reservation',
-    /if \(live === undefined\) \{[\s\S]{0,400}?pending\.shift\(\)/.test(src)
+    /if \(live === undefined\) \{[\s\S]{0,700}?pending\.findIndex\(\(entry\) => entry\.parentId === info\.parentSessionId\)/.test(src)
       && /scheduler\.take\(live\)/.test(src)
-      && !/pending\.length > 0\) index = 0/.test(src),
+      && !/pending\.length > 0\) index = 0/.test(src)
+      && !/if \(live === undefined\) \{[\s\S]{0,200}?pending\.shift\(\)/.test(src),
     'matching a readable child to any reservation bills it to a rung it does not run on')
   const sweepBody = (src.match(/const sweep = \(\) => \{[\s\S]*?\n    \}\n/) || [''])[0]
   A('T158 a stale reservation keeps its slot and is only flagged',
@@ -7780,6 +7781,9 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   {
     const blind = boot160('celestia/glm-5.3-flash*1')
     const session = {}
+    // The parent's id is on the Session header BEFORE it reserves, the way the
+    // Host's always is: the reservation carries it.
+    session.header = { id: 'parent-blind' }
     blind.policy.set(session, [FLASH])
     await blind.call({ session })
     // The reservation for the granted call is still pending here.
@@ -7958,6 +7962,65 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     held.end('first')
     await parked
   }
+  // A fork child (same parent, same route, readable) must not consume the spawn's
+  // reservation: it takes its own slot, so the cap is not broken.
+  {
+    const forked = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-fork' }
+    forked.policy.set(session, [FLASH])
+    await forked.call({ session })
+    forked.start('run-fork', FLASH, session)
+    forked.start('run-spawn', FLASH, session)
+    // The Host's start payload cannot tell a fork child from a spawned one: both
+    // carry the same parent and, when the routes coincide, the same model. So a
+    // fork child that starts first legitimately takes the slot the spawn reserved
+    // — it IS running a child — and the spawn then takes one of its own. The cap
+    // bounds what the LADDER admits; a fork is the caller's own route and sits
+    // outside it. Both children give their slot back when they end.
+    A('T160 a fork child and the spawn each hold a slot while both run', forked.api.state().ladder[0].live === 2, JSON.stringify(forked.api.state()))
+    A('T160 and the ledger still names the run each child actually runs on', forked.records.filter((record) => record.data.runId === 'run-fork').length === 1 && forked.records.filter((record) => record.data.runId === 'run-spawn').length === 1, JSON.stringify(forked.records.map((record) => [record.data.runId, record.data.via])))
+    forked.end('run-fork')
+    forked.end('run-spawn')
+    A('T160 and both slots come back when they end', forked.api.state().ladder[0].live === 0, JSON.stringify(forked.api.state()))
+  }
+  // An unreadable-route child from another session must not eat this session's
+  // reservation: it pairs with its OWN parent's, or with nothing.
+  {
+    const cross = boot160('celestia/glm-5.3-flash*1')
+    const sessionA = {}
+    const sessionB = {}
+    sessionA.header = { id: 'parent-a' }
+    sessionB.header = { id: 'parent-b' }
+    cross.policy.set(sessionA, [FLASH])
+    cross.policy.set(sessionB, [FLASH])
+    await cross.call({ session: sessionA })
+    cross.start('run-b-ext', undefined, sessionB)
+    A('T160 an unreadable-route child from another session eats no reservation', cross.records.length === 0 && cross.api.state().ladder[0].live === 1, JSON.stringify({ records: cross.records, state: cross.api.state() }))
+    cross.start('run-a', FLASH, sessionA)
+    A('T160 and the real reservation is still there for its own child', cross.records.some((record) => record.data.runId === 'run-a' && record.data.via === 'ladder'), JSON.stringify(cross.records.map((record) => [record.data.runId, record.data.via])))
+  }
+  // A ceiling release says so in the session log, as fail-open: the cap was lifted
+  // for this call, which is different from the call having had no route.
+  {
+    const lifted = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-lift' }
+    lifted.policy.set(session, [FLASH])
+    await lifted.call({ session })
+    lifted.start('held-child', FLASH, session)
+    // The suite owns the timer face: fire the ceiling by hand.
+    const realSetTimeout = globalThis.setTimeout
+    let ceiling = null
+    globalThis.setTimeout = (fn, ms) => { ceiling = { fn, ms }; return { unref() {} } }
+    let parked
+    try { parked = lifted.call({ session }) } finally { globalThis.setTimeout = realSetTimeout }
+    await new Promise((resolve) => setImmediate(resolve))
+    ceiling.fn()
+    const result = await parked
+    A('T160 a ceiling release is written down as fail-open', lifted.records.some((record) => record.type === 'plugin:agent-scheduler/fail-open' && typeof record.data.description === 'string'), JSON.stringify(lifted.records.map((record) => record.type)))
+    A('T160 and the released call is not stamped', result.exec.arguments.model === undefined, JSON.stringify(result.exec.arguments))
+  }
   for (const dispose of closed.disposers) dispose()
   let threw = false
   try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
@@ -8124,7 +8187,8 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     try { parked = ceiling.acquire('parked') } finally { globalThis.setTimeout = realTimer }
     A('T161 the ceiling is armed while a call waits', fire !== null && fire.ms === ceiling.HOLD_CEILING_MS && ceiling.inspect().held.length === 1, JSON.stringify({ ms: fire && fire.ms, held: ceiling.inspect().held.length }))
     fire.fn()
-    A('T161 and when it fires the call is released instead of stalling its batch', (await parked) === undefined)
+    const lifted = await parked
+    A('T161 and when it fires the call is released instead of stalling its batch', lifted !== undefined && lifted.failOpen === true && lifted.provider === undefined, JSON.stringify(lifted))
   }
   // The editor's move operands: a move that writes back to the source position is
   // a dead button.
