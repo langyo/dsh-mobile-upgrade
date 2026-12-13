@@ -443,6 +443,44 @@ function mfxTr(hans, hant, en) {
 				}, RestartGeneralItem);
 			});
 		}
+		// ---------- 7c. composer workspace: a blank baseline must not unpick ----------
+		// The conversation page clears its pending workspace the instant the
+		// workspace store reports "ready" with a list that does not contain it.
+		// The store's installViews() REPLACES the whole list on every baseline,
+		// and a baseline whose stream frames have not all arrived yet installs
+		// an EMPTY list — so the pick is cleared for good (the effect's clear is
+		// permanent for the page's life). Bridge that instant: keep the last
+		// non-empty list until a baseline brings items again. A real removal
+		// arrives as a remove frame (removedIds), never as an empty baseline, so
+		// this cannot resurrect a workspace the host deleted.
+		if (flag("composerws", true)) {
+			try {
+				var wsSvc = null;
+				try { if (typeof ctx.get === "function") wsSvc = ctx.get("workspaces"); } catch (e) {}
+				if (!wsSvc && ctx.workspaces) wsSvc = ctx.workspaces;
+				var wsModel = wsSvc && wsSvc.list ? wsSvc.list : wsSvc;
+				if (wsModel && typeof wsModel.installViews === "function") {
+					// The cache lives on the INSTANCE: a prototype-level closure would
+					// hand one model's list to another (a reconnect rebuilds the model).
+					var wsProto = Object.getPrototypeOf(wsModel);
+					if (!wsProto.__mfxViewsPatched) {
+						wsProto.__mfxViewsPatched = true;
+						var origInstall = wsProto.installViews;
+						wsProto.installViews = function (views) {
+							if (views === undefined || views === null || views.length === 0) {
+								var kept = this.__mfxLastViews;
+								if (kept !== undefined && kept.length > 0) return origInstall.call(this, kept);
+								return origInstall.call(this, views);
+							}
+							this.__mfxLastViews = views.slice();
+							return origInstall.call(this, views);
+						};
+					}
+					if (wsModel.__mfxLastViews === undefined) wsModel.__mfxLastViews = (wsModel.items || []).slice();
+				}
+			} catch (e) {}
+		}
+
 		// ---------- 9. self-update: a phone tab must not run yesterday's bundle ----------
 		// The client bundle is served immutable per revision, so a page loaded
 		// before an upgrade keeps running the old code until the page itself is
@@ -522,9 +560,11 @@ function mfxTr(hans, hant, en) {
 					banner = box;
 					overlayMount(box);
 				};
+				var buildCheckAborted = false;
 				var checkBuild = function () {
 					if (reloading) return;
-					var timer = setTimeout(function () { reloading = true; }, 8000);
+					if (buildCheckAborted) { buildCheckAborted = false; return; } // one skipped round, then retry
+					var timer = setTimeout(function () { buildCheckAborted = true; }, 8000);
 					fetch("/", { cache: "no-store", credentials: "same-origin" }).then(function (r) {
 						clearTimeout(timer);
 						return r.ok ? r.text() : "";
@@ -545,7 +585,7 @@ function mfxTr(hans, hant, en) {
 							return;
 						}
 						offerReload();
-					}).catch(function () { clearTimeout(timer); });
+					}).catch(function () { clearTimeout(timer); buildCheckAborted = false; });
 				};
 				setTimeout(checkBuild, 15000);
 				setInterval(checkBuild, 120000);
@@ -819,8 +859,8 @@ function mfxTr(hans, hant, en) {
 		if (flag("listsync", true)) {
 			var LS_T = function (zh, hant, en) { return mfxTr(zh, hant, en); };
 			var LS_WARN_MS = 15000;           // quiet grace before anything speaks
-			var LS_ABORT_BASE_MS = 120000;    // first deadline for one list POST
-			var LS_ABORT_MAX_MS = 960000;     // deadline growth ceiling
+			var LS_ABORT_BASE_MS = 420000; // a healthy list on a large corpus measured >300 s    // first deadline for one list POST
+			var LS_ABORT_MAX_MS = 1800000;    // deadline growth ceiling (two doublings of the base)
 			var LS_BACKOFFS = [5000, 15000, 30000, 60000, 120000];
 			var LS_STUCK_NOFETCH_MS = 480000; // pending this long with no seen request
 			var LS_RELOAD_COOLDOWN_MS = 1800000;

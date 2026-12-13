@@ -244,6 +244,10 @@ const ctx = {
   get: (name) => (name === 'connection' ? connectionFace : undefined),
 }
 
+// The abort cap is the plugin's own constant; read it rather than hardcode it.
+const LS_BASE = Number(/var LS_ABORT_BASE_MS = (\d+);/.exec(src)[1])
+const LS_MAX = Number(/var LS_ABORT_MAX_MS = (\d+);/.exec(src)[1])
+
 // ---- boot -------------------------------------------------------------------
 
 eval(src)
@@ -265,11 +269,11 @@ A('T1 manager stuck at loading/pending (faithful model)', mgrState === 'loading'
 A('T1b sync row dark inside the warn grace (7b reads snapshot live)',
   connRow().getAttribute('data-on') === '0', 'data-on=' + connRow().getAttribute('data-on'))
 
-// 2. hang past the 120s cap: abort, inflight clears, cap doubles to 240s
-advance(120000); await flush()
+// 2. hang past the cap: abort, inflight clears, cap doubles
+advance(LS_BASE); await flush()
 A('T2 cap abort fired', rawSettled.includes('aborted'), rawSettled.join(','))
 A('T2 inflight cleared after abort', windowStub.__mfxListSyncState.inflight === 0)
-A('T2 next cap doubled to 240000', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T2 next cap doubled to twice the base', windowStub.__mfxListSyncState.nextCapMs === LS_BASE * 2, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
 A('T2 failure folded to gateway/internal; phase still pending', mgrState === 'error' && mgrError.code === 'gateway/internal' && listPhase === 'pending')
 A('T2b sync row lit while stuck past the grace',
   connRow().getAttribute('data-on') === '1', 'data-on=' + connRow().getAttribute('data-on'))
@@ -281,9 +285,9 @@ A('T3 second attempt after backoff', refreshCalls === c3 + 1, 'calls=' + refresh
 
 // 4. success on a later attempt (the flag takes effect on the next pull)
 listFetchShouldSucceed = true
-advance(240000); await flush() // the hanging attempt hits its doubled cap and aborts
+advance(LS_BASE * 2 + 2000); await flush() // the hanging attempt hits its doubled cap and aborts
 A('T4 hanging attempt aborted at its doubled cap', rawSettled.filter((x) => x === 'aborted').length === 2, rawSettled.join(','))
-A('T4 cap grew to 480000', windowStub.__mfxListSyncState.nextCapMs === 480000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T4 cap grew to four times the base', windowStub.__mfxListSyncState.nextCapMs === Math.min(LS_MAX, LS_BASE * 4), 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
 advance(20000); await flush() // backoff elapses, next attempt runs the successful fetch
 await flush()
 A('T4 ready after a later successful pull', listPhase === 'ready' && mgrState === 'idle', 'phase=' + listPhase)
@@ -303,7 +307,8 @@ A('T5b sync row dark again once the list is ready',
 //    The adaptive cap is seeded nonzero (as after any recent timeout) so stage 7
 //    can tell "the proxy cut left the cap untouched" from "it was wrongly reset".
 listPhase = 'pending'; listIds = []; listFetchShouldSucceed = false; settleAfterMs = 60000
-windowStub.__mfxListSyncState.nextCapMs = 240000
+const seededCap = LS_BASE * 2
+windowStub.__mfxListSyncState.nextCapMs = seededCap
 notify()
 connStateSnap = 'connecting'
 for (const fn of connSubs) try { fn() } catch { /* stub */ }
@@ -322,7 +327,7 @@ A('T6b non-connected edge does not force the schedule',
 // 7. a proxy 504 at 60s settles; the adaptive cap is untouched by a proxy cut
 advance(60000); await flush()
 A('T7 504 settled at 60s', rawSettled.includes('504'))
-A('T7 cap untouched by a proxy cut (stays seeded 240000)', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T7 cap untouched by a proxy cut', windowStub.__mfxListSyncState.nextCapMs === seededCap, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
 
 // 7b. body-stall: headers arrive OK but the body read hangs — the deadline
 //     must cover the body phase too: abort at the cap, fold, slot released,
@@ -334,9 +339,9 @@ windowStub.__mfxListSyncState.nextCapMs = 0
 notify()
 await flush(); advance(1100); await flush()
 A('T7b stalled attempt holds the slot past its headers', mgrState === 'loading' && listPhase === 'pending', 'mgr=' + mgrState)
-advance(122000); await flush() // body deadline fires, aborts the stalled read
+advance(LS_BASE + 2000); await flush() // body deadline fires, aborts the stalled read
 A('T7b body deadline cut the stall and folded it', mgrState === 'error' && listPhase === 'pending', 'mgr=' + mgrState)
-A('T7b body timeout doubled the next cap', windowStub.__mfxListSyncState.nextCapMs === 240000, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
+A('T7b body timeout doubled the next cap', windowStub.__mfxListSyncState.nextCapMs === LS_BASE * 2, 'cap=' + windowStub.__mfxListSyncState.nextCapMs)
 A('T7b slot released after the body abort', inflightRefresh === null)
 bodyStallMode = false
 advance(20000); await flush() // a fresh attempt starts; it fails as a plain 504
