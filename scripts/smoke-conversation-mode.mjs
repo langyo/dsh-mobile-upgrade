@@ -7591,7 +7591,23 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const agents = new Map()
     const services = {
       subagents: { registerProvider() {}, getProvider() { return undefined } },
-      tools: { register: (definition) => registered.push(definition), executable: () => ({ parameters: { properties: { provider: {}, model: {} } } }) },
+      tools: {
+        // The Host validates a JSON-schema subset before a tool exists: `required`
+        // is an array on an object node and is refused anywhere else.
+        register: (definition) => {
+          const walk = (node, path) => {
+            if (node === null || typeof node !== 'object') return
+            if (Object.hasOwn(node, 'required') && !(node.type === 'object' && Array.isArray(node.required))) {
+              throw new TypeError('unsupported JSON schema: ' + path + '.required is not supported on type "' + String(node.type) + '"')
+            }
+            for (const [key, child] of Object.entries(node.properties || {})) walk(child, path + '.properties.' + key)
+            if (node.items) walk(node.items, path + '.items')
+          }
+          walk(definition.output?.schema, 'schema')
+          registered.push(definition)
+        },
+        executable: () => ({ parameters: { properties: { provider: {}, model: {} } } }),
+      },
       sessionProjections: { stateOf: (session) => policy.get(session) },
       agents: { get: (id) => agents.get(id) },
     }
@@ -7602,7 +7618,19 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     })
     const ctx = { get: (name) => services[name], on: () => {}, inject: (deps, fn) => { const value = fn(scopedFor(deps)); if (typeof value === 'function') disposers.push(value); return value } }
     const logger = { warn() {}, info() {} }
-    const hostRequire = () => ({ appendPluginRecord: (session, type, data) => records.push({ session, type, data }) })
+    const hostRequire = () => ({
+      // The Host refuses a plugin record whose payload is not JSON, and a type
+      // without the `plugin:` prefix; both are construction gates, not style.
+      appendPluginRecord: (session, type, data) => {
+        if (!/^plugin:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*$/.test(String(type))) {
+          throw new Error('plugin record type "' + type + '" must be "plugin:" followed by lowercase slash-separated segments')
+        }
+        if (Object.values(data).some((value) => value === undefined)) {
+          throw new Error('plugin record "' + type + '" carries non-JSON-serializable data')
+        }
+        records.push({ session, type, data })
+      },
+    })
     const config = { schedulerEnabled: enabled, schedulerLadder: ladderText }
     const api = new Function('ctx', 'logger', 'hostRequire', 'createScheduler', 'eligibleRungs', 'readPluginConfig',
       hostSrc160.slice(a160, b160) + '\n' + hostSrc160.slice(c160, d160) + '\n;return { state: () => readSchedulerState && readSchedulerState() }')(ctx, logger, hostRequire, createScheduler, eligibleRungs, () => config)
@@ -7682,6 +7710,35 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     } finally {
       Date.now = stamp
     }
+  }
+  // The pause has to be visible from the session it belongs to: the parent is
+  // parked inside its own tool call and cannot ask the state tool.
+  {
+    const held = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    held.policy.set(session, [FLASH])
+    await held.call({ session })
+    held.start('chain', { provider: 'celestia', model: 'glm-5.3-flash' })
+    const controller = new AbortController()
+    const parked = held.call({ session, signal: controller.signal })
+    const lines = held.records.filter((record) => record.type === 'plugin:agent-scheduler/held')
+    A('T160 a hold is written down in the session it belongs to', lines.length === 1 && lines[0].data.model === 'glm-5.3-flash' && lines[0].data.runId === undefined, JSON.stringify(held.records))
+    controller.abort()
+    await parked
+  }
+  // A child whose route cannot be read must not throw the pairing apart: the
+  // Host swallows an emitter error into a warning, and the slot never returns.
+  {
+    const blind = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    blind.policy.set(session, [FLASH])
+    await blind.call({ session })
+    // The reservation for the granted call is still pending here.
+    blind.start('unknown-route', undefined)
+    blind.end('unknown-route')
+    A('T160 a child with no readable route is paired without throwing', blind.api.state().ladder[0].live === 0, JSON.stringify(blind.api.state()))
+    const again = await blind.call({ session })
+    A('T160 and the rung can be taken again afterwards', again.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(again.exec.arguments))
   }
   for (const dispose of closed.disposers) dispose()
   let threw = false
