@@ -6572,6 +6572,13 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'four hot routes + engine delegations present in lib/index.js')
 }
 
+function firstDifference(actual, expected) {
+  const limit = Math.min(actual.length, expected.length)
+  let index = 0
+  while (index < limit && actual[index] === expected[index]) index += 1
+  return JSON.stringify({ at: index, actual: actual.slice(Math.max(0, index - 60), index + 60), expected: expected.slice(Math.max(0, index - 60), index + 60) })
+}
+
 // T151: the header's crumbs row SCROLLS instead of clipping, and OPENS ON the
 // current session. A deep lineage (root › … › current) used to overflow and
 // hide the session the operator is standing on: the Host's .crumbs is
@@ -6634,216 +6641,91 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
     'the block boundaries are what splits "wide" from "narrow"')
   const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]'
-  // Every leaf rule with the offset of its "{". Matching is by what a selector
-  // can hit, not by how it is spelled.
-  const leafRulesAll = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-    .map((match) => ({ selector: normal(match[1]).trim(), at: match.index + match[1].length, body: match[2] }))
-  const inNarrow = (rule) => mediaAt !== -1 && rule.at > mediaAt && rule.at < mediaEnd
-  /** Selector members split at top-level commas: a comma inside :is() is not a separator. */
-  const splitMembers = (selector) => {
-    const out = []
-    let depth = 0
-    let start = 0
-    for (let index = 0; index < selector.length; index += 1) {
-      const char = selector[index]
-      if (char === '(') depth += 1
-      else if (char === ')') depth -= 1
-      else if (char === ',' && depth === 0) { out.push(selector.slice(start, index)); start = index + 1 }
-    }
-    out.push(selector.slice(start))
-    return out.map((member) => member.trim()).filter((member) => member !== '')
-  }
-  /** Open up :is() / :where() groups, innermost first, so matching sees the nav compound. */
-  const unwrap = (member) => {
-    let text = member
+  // The stylesheet is PINNED, not modelled. Four rules are all this feature
+  // ships, so the honest guard is a canonical text they must equal: any change
+  // to what the rules say or target — however it is spelled — has to be made
+  // here on purpose. Spelling that CSS treats as the same thing is normalised
+  // away first: quotes, whitespace, letter case, :is() / :where() wrapping,
+  // a qualified or differently cased media condition, declaration order, the
+  // !important flag (the Host's own rules carry none), and the one shorthand.
+  const unwrapAll = (text) => {
     for (;;) {
       const next = text.replace(/:is\(([^()]*)\)/g, '$1').replace(/:where\(([^()]*)\)/g, '$1')
       if (next === text) return text
       text = next
     }
   }
-  // Unwrapping :is(a, b) can expose a comma list: each alternative is a target of its own.
-  const members = (rule) => splitMembers(rule.selector)
-    .flatMap((raw) => splitMembers(unwrap(raw)).map((text) => ({ raw, text: text.replace(/\[aria-label\]/g, '').trim() })))
-  /** Positive when rank a sits above rank b, compared lexicographically. */
-  const above = (a, b) => {
-    for (let index = 0; index < a.length; index += 1) {
-      if (a[index] !== b[index]) return a[index] - b[index]
+  const splitTop = (text) => {
+    const out = []
+    let depth = 0
+    let start = 0
+    for (let index = 0; index < text.length; index += 1) {
+      const char = text[index]
+      if (char === '(') depth += 1
+      else if (char === ')') depth -= 1
+      else if (char === ',' && depth === 0) { out.push(text.slice(start, index)); start = index + 1 }
     }
-    return 0
+    out.push(text.slice(start))
+    return out.map((part) => part.trim()).filter((part) => part !== '')
   }
-  const plus = (a, b) => a.map((value, index) => value + b[index])
-  const widest = (a, b) => (above(a, b) >= 0 ? a : b)
-  /**
-   * Specificity as the cascade sees it — ids, then classes, attributes and
-   * pseudo-classes, then elements — kept as a tuple so ten classes never equal
-   * one id. :where() contributes nothing; :is() contributes its most specific
-   * argument, not the sum of them.
-   */
-  const specificity = (member) => {
-    const group = member.match(/:is\(|:where\(/)
-    if (group !== null) {
-      const at = group.index
-      const open = at + group[0].length - 1
-      let depth = 0
-      let end = -1
-      for (let index = open; index < member.length; index += 1) {
-        if (member[index] === '(') depth += 1
-        else if (member[index] === ')' && (depth -= 1) === 0) { end = index; break }
-      }
-      if (end !== -1) {
-        const inner = splitMembers(member.slice(open + 1, end)).map(specificity)
-        const own = group[0] === ':is(' ? inner.reduce(widest, [0, 0, 0]) : [0, 0, 0]
-        return plus(plus(specificity(member.slice(0, at)), own), specificity(member.slice(end + 1)))
-      }
+  const canonHeader = (text) => {
+    const flat = unwrapAll(normal(text)).trim()
+    if (flat.startsWith('@media')) {
+      const narrow = /max-width\s*:\s*1023px/.test(flat)
+      return narrow ? '@media (max-width: 1023px)' : flat
     }
-    const noAttrs = member.replace(/\[[^\]]*\]/g, '')
-    const noPseudo = noAttrs.replace(/::[\w-]+(\([^)]*\))?/g, '')
-    const ids = (member.match(/#[\w-]+/g) || []).length
-    const attrs = (member.match(/\[[^\]]*\]/g) || []).length
-    const classes = (noAttrs.match(/\.[\w-]+/g) || []).length
-    const pseudoClasses = (noPseudo.match(/:(?!:)[\w-]+/g) || []).length
-    // A class name is not an element: drop it whole before counting type selectors.
-    const elements = (noPseudo.replace(/:(?!:)[\w-]+/g, '').replace(/\.[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
-    return [ids, attrs + classes + pseudoClasses, elements]
+    return splitTop(flat).join(', ')
   }
-  const rankOf = (rule) => [rule.important === true ? 1 : 0].concat(rule.spec ?? [0, 0, 0])
-  const matching = (rule, targets) => members(rule).filter((member) => targets(member.text))
-  const rulesMatching = (targets) => leafRulesAll
-    .filter((rule) => matching(rule, targets).length > 0)
-    .map((rule) => {
-      const specs = matching(rule, targets).map((member) => specificity(member.raw))
-      return { ...rule, spec: specs.reduce((best, next) => (above(next, best) > 0 ? next : best)), important: /!\s*important/.test(rule.body) }
-    })
-  /**
-   * A member targets the crumbs ROW when the nav compound is the end of the
-   * subject: after "nav" come only attribute selectors, class names or :not()
-   * lists or other pseudo-classes — or nothing at all,
-   * when the member is simply every nav under the session header. A
-   * pseudo-element or a combinator means something else is the target.
-   */
-  const targetsRow = (text) => {
-    const at = text.lastIndexOf('nav')
-    if (at === -1) return false
-    const tail = text.slice(at + 3)
-    if (tail === '') return text.includes('header[data-window-drag]')
-    return /^(?:\[[^\]]*\]|\.[\w-]+|:(?!:)[\w-]+(?:\([^()]*\))?)*$/.test(tail)
-  }
-  const declarations = (body) => body
-    .replace(/!important/g, '')
-    .split(';')
-    .map((entry) => entry.replace(/\s+/g, ' ').trim().replace(/\s*:\s*/, ': '))
-    .filter((entry) => entry !== '')
-  /** Later declarations win, unless an earlier one is the only important rule or sits on a more specific selector. */
-  const merged = (blocks) => {
-    const map = new Map()
-    let order = 0
-    for (const block of blocks) {
-      const rank = rankOf(block)
-      for (const entry of declarations(block.body)) {
-        order += 1
-        const split = entry.indexOf(': ')
-        const key = entry.slice(0, split)
-        const held = map.get(key)
-        if (held === undefined || above(rank, held.rank) > 0 || (above(rank, held.rank) === 0 && order > held.order)) {
-          map.set(key, { value: entry.slice(split + 2), rank, order })
-        }
-      }
+  const canonDeclarations = (text) => {
+    const out = []
+    for (const raw of text.split(';')) {
+      let entry = normal(raw).replace(/!important/g, '').trim()
+      if (entry === '') continue
+      // The shorthand and the x longhand are the same promise for this row; the
+      // y axis is not part of the contract.
+      if (entry.startsWith('overscroll-behavior:')) entry = 'overscroll-behavior-x: ' + entry.slice('overscroll-behavior:'.length).trim()
+      out.push(entry)
     }
-    return new Map([...map].map(([key, held]) => [key, held.value]))
+    return out.sort().join('; ')
   }
-  const rowBlocks = rulesMatching(targetsRow).map((rule) => ({ at: rule.at, body: rule.body, narrow: inNarrow(rule), spec: rule.spec, important: rule.important }))
-  const insideNarrow = (block) => block.narrow === true
-  const row = merged(rowBlocks.filter((block) => !insideNarrow(block)))
-  A('T151 the effective crumbs row rule scrolls and keeps its scrollbar out',
-    row.get('overflow-x') === 'auto'
-      && row.get('scrollbar-width') === 'none'
-      && (row.get('overscroll-behavior-x') ?? row.get('overscroll-behavior')) === 'contain',
-    JSON.stringify([...row]))
-  A('T151 the row is never hidden at full width',
-    row.get('display') !== 'none',
-    'hiding the row is the "fix it by removing it" regression')
-  A('T151 the scrolling rule is not inside the narrow-screen block',
-    rowBlocks.some((block) => !insideNarrow(block)),
-    'inside that block the row is display:none, so a rule moved there never runs')
-  A('T151 the webkit scrollbar is hidden too',
-    merged(rulesMatching((text) => /nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/.test(text)).filter((rule) => !inNarrow(rule))).get('display') === 'none',
-    'Chromium/WebKit hide it here; Firefox uses scrollbar-width')
-  A('T151 the narrow-screen hide covers only the header row',
-    merged(rowBlocks.filter(insideNarrow)).get('display') === 'none',
-    'the block hides the header row; the slash menu keeps its own line')
-  // A rule that touches the crumbs row — in any CSS spelling of the class
-  // fragment (singular, quoted or not, spaced operator, upper-case tag) — must
-  // sit under the header scope, or the slash menu's row is restyled again.
-  // Every selector of this stylesheet ends its own line with "{".
-  const touching = leafRulesAll.flatMap((rule) => members(rule).map((member) => member.text)).filter((member) => member.includes('crumb'))
-  const unscoped = touching.filter((member) => !member.includes('header[data-window-drag]'))
-  A('T151 every crumbs selector is scoped to the header',
-    touching.length > 0 && unscoped.length === 0,
-    JSON.stringify({ found: touching.length, unscoped }))
-
-  const crumb = merged(rulesMatching((text) => /\[class\*=_crumb\]$/.test(text)))
-  // The current session is the LAST segment: a crumbCurrent span on a root
-  // session, or a lineage chip with no _crumb* class on a child. Freeze that
-  // segment, never a class inside it.
-  const current = merged(rulesMatching((text) => /crumbs[^\]]*\]\s*>\s*:last-child$/.test(text)))
-  A('T151 a crumb never wraps, and only the current one refuses to shrink',
-    row.get('min-width') === '0'
-      && crumb.get('white-space') === 'nowrap'
-      && crumb.get('flex') !== '0 0 auto'
-      && current.get('flex') === '0 0 auto',
-    JSON.stringify({ crumb: [...crumb], current: [...current] }))
-  // Rule by rule, not selector by selector: a second rule that freezes every
-  // segment would pass an exact-selector lookup while pushing the ancestors
-  // off screen.
-  const leafRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({ selector: normal(match[1]).trim(), body: match[2] }))
-  const refusing = (rule) => merged([rule]).get('flex') === '0 0 auto'
-  const crumbRules = leafRules.filter((rule) => rule.selector.includes('crumb'))
-  const freezingPosition = crumbRules.filter((rule) => refusing(rule) && /:last-child/.test(rule.selector))
-  const freezingOthers = crumbRules.filter((rule) => refusing(rule) && !/:last-child/.test(rule.selector))
-  // After the cascade, per target: the flex longhand counts too, and a later
-  // rule on the same target wins over an earlier one unless the earlier one is
-  // the only important rule. "Ancestor" is anything under the row carrying the
-  // crumb class; "last position" is anything ending in :last-child.
-  // flex-shrink as the cascade would resolve it: the shorthand's keywords and
-  // short forms count too (none = 0 0 auto, two numbers = grow shrink).
-  const shrinkOf = (rule) => {
-    const map = merged([rule])
-    let value
-    const flex = map.get('flex')
-    if (flex !== undefined) {
-      const parts = flex.split(' ')
-      value = parts.length === 3 ? Number(parts[1])
-        : parts.length === 2 ? Number(parts[1])
-          : flex === 'none' ? 0 : 1
+  const canonBody = (start, end) => {
+    const inner = css.slice(start, end)
+    if (!inner.includes('{')) return canonDeclarations(inner)
+    const out = []
+    let at = start
+    for (;;) {
+      const open = css.indexOf('{', at)
+      if (open === -1 || open >= end) break
+      const close = matchBrace(css, open)
+      out.push(canonHeader(css.slice(at, open)) + ' { ' + canonBody(open + 1, close) + ' }')
+      at = close + 1
     }
-    if (map.get('flex-shrink') !== undefined) value = Number(map.get('flex-shrink'))
-    return value
+    return out.join('\n')
   }
-  // The rule the cascade would actually apply to a target: the one with the
-  // highest (importance, specificity, position); a tie goes to the later rule.
-  const effectiveShrink = (targets) => {
-    let chosen
-    for (const rule of rulesMatching(targets)) {
-      // A rule that says nothing about flex is not part of this cascade, however
-      // specific it is: white-space cannot out-rank a flex-shrink.
-      if (shrinkOf(rule) === undefined) continue
-      if (chosen === undefined || above(rankOf(rule), rankOf(chosen)) >= 0) chosen = rule
-    }
-    return chosen === undefined ? 1 : shrinkOf(chosen)
-  }
-  const ancestorsShrink = effectiveShrink((member) => member.includes('[class*=_crumb]') && !/:last-child$/.test(member))
-  const lastShrink = effectiveShrink((member) => /:last-child$/.test(member))
-  A('T151 after the cascade the ancestors still shrink and only the last position does not',
-    ancestorsShrink !== 0 && lastShrink === 0,
-    JSON.stringify({ ancestorsShrink, lastShrink }))
-  A('T151 only the last position refuses to shrink — no rule freezes the ancestors',
-    freezingOthers.length === 0 && freezingPosition.length > 0,
-    JSON.stringify({ others: freezingOthers.map((rule) => rule.selector), last: freezingPosition.length }))
-  A('T151 the ancestors stay on screen: the Host still compresses them',
-    crumb.get('flex') !== '0 0 auto',
-    'freezing every crumb overflows a row the Host fits, and the scrollbar is hidden')
-
+  const PINNED_STYLESHEET = `header[data-window-drag] nav[class*=_crumbs][aria-label] { min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none }
+header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none }
+header[data-window-drag] nav[class*=_crumbs][aria-label] [class*=_crumb] { white-space: nowrap }
+header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0 0 auto; min-width: 0 }
+@media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { display: none }
+[class*=_headeractions] { flex: 1 1 auto; min-width: 0 }
+[data-slot=conversation.session.header.actions] > *:not([data-mfx-collector]) { display: none }
+[class*=_headerutilities] { display: none }
+[class*=_tabs] { overflow-x: auto; scrollbar-width: none }
+[class*=_tabs]::-webkit-scrollbar { display: none }
+@container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`
+  const canonical = canonBody(0, css.length)
+  A('T151 the stylesheet is exactly the four pinned rules',
+    canonical === PINNED_STYLESHEET,
+    canonical === PINNED_STYLESHEET ? '' : 'first difference near: ' + firstDifference(canonical, PINNED_STYLESHEET))
+  const selectorsOf = (text) => text.split('\n').map((line) => line.slice(0, line.indexOf(' { '))).filter((line) => !line.startsWith('@'))
+  A('T151 every selector that touches a crumb sits under the header scope',
+    selectorsOf(canonical).filter((line) => /crumb/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
+    JSON.stringify(selectorsOf(canonical).filter((line) => /crumb/.test(line))))
+  const widePart = canonical.slice(0, canonical.indexOf('@media'))
+  A('T151 the pinned row scrolls, opens on the current session, and hides only when narrow',
+    widePart.includes('overflow-x: auto') && widePart.includes('scrollbar-width: none') && widePart.includes('> :last-child')
+      && canonical.slice(canonical.indexOf('@media')).includes('display: none'),
+    widePart)
   // ---- the scroll pin, executed
   const pinSource = (() => {
     const at = clientSrc.indexOf('function pinHeaderCrumbs(')
@@ -7261,8 +7143,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     !/closest\(['"]nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
     'a bare locator here would walk into the slash menu row')
   A('T151 the glyph rules stay outside the narrow-screen block',
-    rulesMatching((text) => /nav\[[^\]]*crumbs[^\]]*\]::-webkit-scrollbar$/.test(text)).every((rule) => !inNarrow(rule))
-      && rulesMatching((text) => /\[class\*=_crumb\]$/.test(text)).every((rule) => !inNarrow(rule)),
+    widePart.includes('::-webkit-scrollbar') && widePart.includes('[class*=_crumb]'),
     'inside that block only the row is hidden: a scrollbar or crumb rule moved there never applies')
   const noRoHolder = { row: makeRow(700, 200, 100, true), header: {} }
   const noRo = bootWiring(noRoHolder, 12, { noResizeObserver: true })
