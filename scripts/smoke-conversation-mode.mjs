@@ -7647,7 +7647,8 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
         try { handler(payload) } catch (error) { A('T160 the ' + event + ' listener must not throw', false, String(error).slice(0, 120)) }
       }
     }
-    const start = (runId, route) => { agents.set(runId, { model: { current: () => route } }); emit('subagent/start', { runId, id: runId }) }
+    // The Host's start event carries the child's session; the pairing reads it.
+    const start = (runId, route, session = undefined) => { agents.set(runId, { model: { current: () => route } }); emit('subagent/start', { runId, id: runId, session }) }
     const end = (runId) => { emit('subagent/end', { runId }) }
     return { api, handlers, registered, records, disposers, policy, call, start, end }
   }
@@ -7663,7 +7664,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   A('T160 the first delegation is stamped with the top rung', first.exec.arguments.model === 'glm-5.3-flash' && first.passed === 1, JSON.stringify(first.exec.arguments))
   const second = await world.call({ session: S1 })
   A('T160 the next delegation spills to the second rung while the first slot is taken', second.exec.arguments.model === 'deepseek-v4.1-flash-1017', JSON.stringify(second.exec.arguments))
-  world.start('r1', FLASH)
+  world.start('r1', FLASH, S1)
   A('T160 a started child is recorded on the rung it runs on', world.records.length === 1 && world.records[0].data.model === 'glm-5.3-flash' && world.records[0].data.via === 'ladder', JSON.stringify(world.records))
   world.end('r1')
   const third = await world.call({ session: S1 })
@@ -7684,7 +7685,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   const closed = boot160('celestia/glm-5.3-flash*1')
   closed.policy.set(S2, [FLASH])
   await closed.call({ session: S2 })
-  closed.start('a', FLASH)
+  closed.start('a', FLASH, S2)
   const controller = new AbortController()
   const heldPromise = closed.call({ session: S2, signal: controller.signal })
   const tool = closed.registered.find((definition) => definition.name === 'agent_scheduler_state')
@@ -7722,7 +7723,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const session = {}
     held.policy.set(session, [FLASH])
     await held.call({ session })
-    held.start('chain', { provider: 'celestia', model: 'glm-5.3-flash' })
+    held.start('chain', { provider: 'celestia', model: 'glm-5.3-flash' }, session)
     const controller = new AbortController()
     const parked = held.call({ session, signal: controller.signal })
     const lines = held.records.filter((record) => record.type === 'plugin:agent-scheduler/held')
@@ -7755,7 +7756,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     await pairing.call({ session: firstSession })
     await pairing.call({ session: secondSession })
     // The second reservation is on the second rung; start its child by that route.
-    pairing.start('child-deep', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' })
+    pairing.start('child-deep', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }, secondSession)
     const recorded = pairing.records.filter((record) => record.data.runId === 'child-deep')
     A('T160 a readable route is paired with its own reservation, not the oldest',
       recorded.length === 1 && recorded[0].session === secondSession,
@@ -7784,11 +7785,41 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const session = {}
     started.policy.set(session, [FLASH])
     await started.call({ session })
-    started.start('ran', { provider: 'celestia', model: 'glm-5.3-flash' })
+    started.start('ran', { provider: 'celestia', model: 'glm-5.3-flash' }, session)
     const exec = { name: 'subagent', callId: 'x' }
     for (const handler of started.handlers['tools/result'] || []) handler(exec, { isError: true, error: { info: { code: 'ABORTED' } } })
     A('T160 a result for a child that started does not hand its slot back early', started.api.state().ladder[0].live === 1, JSON.stringify(started.api.state()))
     started.end('ran')
+  }
+  // Two sessions delegating on the same rung: a child is paired with the
+  // reservation its OWN session made, never with the oldest one, so the record
+  // lands in the log it belongs to.
+  {
+    const cross = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017*1')
+    const logA = []
+    const logB = []
+    const sessionA = {}
+    const sessionB = {}
+    cross.policy.set(sessionA, [FLASH, DEEP])
+    cross.policy.set(sessionB, [FLASH, DEEP])
+    await cross.call({ session: sessionA })
+    await cross.call({ session: sessionB })
+    // Session B's child starts first, on the second rung.
+    cross.start('child-of-b', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }, sessionB)
+    cross.start('child-of-a', { provider: 'celestia', model: 'glm-5.3-flash' }, sessionA)
+    for (const record of cross.records) (record.session === sessionA ? logA : logB).push(record.data.runId)
+    A('T160 each pick record lands in the session that delegated', JSON.stringify([logA, logB]) === JSON.stringify([['child-of-a'], ['child-of-b']]), JSON.stringify({ a: logA, b: logB }))
+    cross.end('child-of-a')
+    cross.end('child-of-b')
+  }
+  // A child this plugin did not route still gets its line, in its own session.
+  {
+    const foreign = boot160('celestia/glm-5.3-flash*1')
+    const owner = {}
+    foreign.start('foreign-child', { provider: 'celestia', model: 'glm-5.3-flash' }, owner)
+    const lines = foreign.records.filter((record) => record.data.runId === 'foreign-child')
+    A('T160 a child the plugin did not route is still written down', lines.length === 1 && lines[0].data.via === 'caller' && lines[0].session === owner, JSON.stringify(foreign.records))
+    foreign.end('foreign-child')
   }
   for (const dispose of closed.disposers) dispose()
   let threw = false
@@ -7859,6 +7890,45 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T161 and the later one is still waiting', queue.inspect().held.length === 1, JSON.stringify(queue.inspect()))
     queue.release(served)
     A('T161 the later one is served when its turn comes', (await secondIn) !== undefined)
+  }
+  // The shipped default has to mean what it says: three rungs, the last one
+  // unlimited, and all three reachable. An uncapped middle rung would make the
+  // last one decorative. The default is read from the module's own Config so the
+  // test judges what the Host will hand out, not a copy of it.
+  {
+    // The module needs the Host's schema package; where that tree is reachable
+    // the default is read from the module itself, elsewhere from its literal.
+    let shipped = null
+    try {
+      const { Config } = await import('../lib/index.js')
+      const field = Config.shape.schedulerLadder
+      shipped = field.def ?? field._def.defaultValue?.() ?? null
+    } catch (error) {
+      // The literal is anchored by index: a character class does not cross the
+      // escaped newlines the way a reader expects, and an anchor cannot drift.
+      const text = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+      const at = text.indexOf("schedulerLadder: z.string().default('")
+      const close = at === -1 ? -1 : text.indexOf("')", at + 34)
+      const literal = at === -1 || close === -1 ? null : [, text.slice(at + 34, close)]
+      A('T161 the default ladder is written as a plain string literal', literal !== null, String(error).slice(0, 80))
+      shipped = literal === null ? null : literal[1].replace(/\\n/g, '\n')
+    }
+    const rungs = shipped === null ? [] : shipped.split('\n').map((line) => {
+      const [route, cap] = line.split('*')
+      const [provider, model] = route.split('/')
+      return { provider, model, limit: cap === undefined ? 0 : Number(cap) }
+    })
+    A('T161 the default ladder has three rungs', rungs.length === 3, JSON.stringify(rungs))
+    A('T161 every default rung but the last carries a cap', rungs.slice(0, -1).every((rung) => rung.limit > 0) && rungs[rungs.length - 1]?.limit === 0, JSON.stringify(rungs))
+    const shipped2 = createScheduler(() => ({ schedulerLadder: rungs }))
+    const used = new Map()
+    for (let index = 0; index < 40; index += 1) {
+      const route = shipped2.pick()
+      if (route === undefined) break
+      shipped2.take(route)
+      used.set(route.model, (used.get(route.model) || 0) + 1)
+    }
+    A('T161 all three default rungs are reachable', used.size === 3 && used.get('sensenova-6.8-flash') !== undefined, JSON.stringify([...used]))
   }
   // The editor's move operands: a move that writes back to the source position is
   // a dead button.

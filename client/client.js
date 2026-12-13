@@ -5045,7 +5045,10 @@ function mfxTr(hans, hant, en) {
 							onChange: function (e) {
 								var raw = e.target.value;
 								var next = myLadder.slice();
-								var n = raw === "" ? null : Math.max(1, Math.floor(Number(raw)));
+								// An empty box means "no cap"; a 0 or a negative is not a cap either, and
+								// must not be silently turned into one.
+								var parsed = Number(raw);
+								var n = raw === "" || !Number.isFinite(parsed) ? null : Math.floor(parsed) > 0 ? Math.floor(parsed) : null;
 								next[index] = { provider: row.provider, model: row.model, limit: Number.isFinite(n) ? n : null };
 								ladderDirty.current = true;
 								setMyLadder(next);
