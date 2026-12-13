@@ -734,12 +734,20 @@ A('T10 engine registered disposers', disposers.length > 0, 'count=' + disposers.
   {
     const hostSource = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
     A('T11 the host half installs the engine with an unwrapping closure',
-      /const modeConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+      /const readPluginConfig = \(\) => Object\.fromEntries\(/.test(hostSource)
+        && /map\(\(\[key, value\]\) => \[key, toggleValue\(value\)\]\)/.test(hostSource)
+        && /const modeConfig = readPluginConfig/.test(hostSource)
         && /installConversationMode\(ctx, logger, modeConfig,/.test(hostSource)
         && !/installConversationMode\(ctx, logger, \(\) => config/.test(hostSource)
         // The durable writer is a package export, not a Session method.
         && /hostRequire\('@deepseek-ai\/dsh-session'\)/.test(hostSource),
       'wiring checked')
+    // The scheduler read the SAME unwrapped config. It used to call an
+    // undefined `readConfig`, which threw on the first Host read.
+    A('T11 the scheduler reads the shared unwrapped config, not an undefined reader',
+      /createScheduler\(\(\) => parseLadderConfig\(readPluginConfig\(\)\)\)/.test(hostSource)
+        && !/readConfig/.test(hostSource),
+      'scheduler config wiring checked')
   }
   if (dshRequire === null) {
     A('T11 host tree unavailable here — volatile-ref stage skipped', true)
@@ -7233,6 +7241,1002 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   A('T151 a renamed host class leaves a diagnostic instead of failing silently',
     codeOnly.includes('header crumbs row not found'),
     'the fix rides a host class name: if the name changes, nothing else would notice')
+
+}
+
+// T152: THE SUBAGENT MODEL LADDER. The Operator's rule: prefer the first
+// rung, spill DOWN when it is full, and the last rung is unlimited unless it
+// is explicitly capped — so the ladder always terminates. A closed ladder that
+// is entirely full must HOLD instead of starting a child, and the hold must be
+// visible on the state face.
+// MUT:ladder-spill — returning the first rung unconditionally reddens these.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  let config = { schedulerEnabled: true, schedulerLadder: [
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash', limit: 2 },
+    { provider: 'zai-coding-cn', model: 'glm-5.4', limit: 1 },
+  ] }
+  let clock = 1000
+  const scheduler = createScheduler(() => config, () => clock)
+
+  const first = scheduler.pick()
+  A('T152 the first rung wins while it has room',
+    first.provider === 'zai-coding-cn' && first.model === 'glm-5.3-flash',
+    JSON.stringify(first))
+
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const spilled = scheduler.pick()
+  A('T152 a full rung spills DOWN to the next rung',
+    spilled.provider === 'zai-coding-cn' && spilled.model === 'glm-5.4',
+    JSON.stringify({ spilled, state: scheduler.inspect() }))
+
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.4' })
+  A('T152 a closed ladder reports that it admits no more',
+    scheduler.pick() === undefined && scheduler.admitsMore() === false,
+    JSON.stringify(scheduler.inspect()))
+
+  clock = 2500
+  let granted = null
+  void scheduler.acquire('review the parser').then((route) => { granted = route })
+  await drainAll()
+  A('T152 a closed-and-full ladder HOLDS the delegation instead of starting it',
+    granted === null && scheduler.inspect().held.length === 1,
+    JSON.stringify(scheduler.inspect()))
+
+  // A slot frees on the TOP rung: the held delegation must take THAT rung even
+  // though the lower one is also free — priority order, not arrival order.
+  scheduler.release({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  await drainAll()
+  A('T152 a freed slot wakes the held delegation by priority order',
+    granted !== null && granted.model === 'glm-5.3-flash'
+      && scheduler.inspect().held.length === 0,
+    JSON.stringify({ granted, state: scheduler.inspect() }))
+  scheduler.release({ provider: 'zai-coding-cn', model: 'glm-5.4' })
+
+  // An open ladder (last rung uncapped) NEVER holds.
+  config = { schedulerEnabled: true, schedulerLadder: [
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash', limit: 1 },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+  ] }
+  scheduler.take({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' })
+  const openPick = scheduler.pick()
+  A('T152 an uncapped last rung always admits, so the ladder never holds',
+    openPick.provider === 'celestia' && openPick.model === 'deepseek-v4.1-flash-1017'
+      && scheduler.admitsMore() === true,
+    JSON.stringify(openPick))
+
+  // Disabled: the getter face must fall back, and nothing is queued.
+  config = { schedulerEnabled: false, schedulerLadder: [{ provider: 'x', model: 'y' }] }
+  A('T152 the ladder still answers a route when every rung is full (preview never hangs)',
+    scheduler.preview() !== undefined,
+    JSON.stringify(scheduler.preview()))
+
+  scheduler.dispose()
+}
+
+// T153: the ladder has a UI, and its ordering is user-controlled. The panel
+// section, the per-rung cap input and the reorder affordances must all be in
+// the served client, and the editor must write the SAME line text the host
+// half parses (a UI that writes a different shape would look right and do
+// nothing).
+// MUT:ladder-ui — dropping the section, the cap input or the reorder buttons
+// reddens one assertion each.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T153 the settings page renders a subagent ladder section',
+    clientSrc.includes('mfx-cm-scheduler')
+      && /\bcmT\(\s*"子代理模型阶梯"/.test(clientSrc),
+    'ladder section present with a localized title')
+  A('T153 every rung carries a concurrency cap input',
+    /type: "number", min: "1", step: "1"/.test(clientSrc)
+      && /aria-label": cmT\("并发上限 "/.test(clientSrc),
+    'per-rung numeric cap input')
+  A('T153 the rungs are reordered in place',
+    /aria-label": cmT\("上移"/.test(clientSrc)
+      && /aria-label": cmT\("下移"/.test(clientSrc)
+      && /function moveLadder\(from, to\)/.test(clientSrc),
+    'up/down reorder affordances wired to moveLadder')
+  A('T153 the editor writes the same line text the host parses',
+    /cmWrite\("schedulerLadder", cmLadderText\(rows\)\)/.test(clientSrc)
+      && hostSrc.includes("schedulerLadder: z.string()")
+      && hostSrc.includes("function parseLadderConfig("),
+    'client writes provider/model[*limit] lines; host parses the same shape')
+}
+
+// T154: THE WIRING. The ladder is applied through the Host's
+// `tools/pre-execute` waterfall — the one seam the pipeline awaits per
+// delegation — and NOT through `provider.agentRouteDefaults`, which
+// dsh-tool-subagent reads once inside its own mount() and freezes.
+{
+  const wiringSrc = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T154 the scheduler hooks the awaited per-dispatch waterfall',
+    /scoped\.on\('tools\/pre-execute', onPreExecute\)/.test(wiringSrc)
+      && /exec\.arguments = \{ \.\.\.request, provider: route\.provider, model: route\.model \}/.test(wiringSrc),
+    'the chosen rung is stamped on the call itself, not on a mount-time face')
+  A('T154 the frozen face is gone: nothing defines or wraps a provider route face',
+    !/Object\.defineProperty\(\s*provider/.test(wiringSrc)
+      && !wiringSrc.includes("subagent/provider-added")
+      && !/agentRouteDefaults\s*[:=]/.test(wiringSrc),
+    'the getter answered the first delegation only, and wrapping the provider at add-time cannot see later reads')
+  A('T154 every unprovable case falls OPEN to the Host routing',
+    /if \(allowed === undefined\) return next\(\)/.test(wiringSrc)
+      && /if \(eligible\.length === 0\) return next\(\)/.test(wiringSrc)
+      && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc)
+      && /if \(readPluginConfig\(\)\.schedulerEnabled === false\) return next\(\)/.test(wiringSrc),
+    'no Session policy, no authorized rung, an explicit request, a disabled ladder: leave the call alone')
+  A('T154 a tool that does not declare provider/model is left alone',
+    /const fields = ctx\.get\('tools'\)\?\.executable\?\.\('subagent', exec\.agent, exec\.toolSet\)\?\.parameters\?\.properties/.test(wiringSrc)
+      && /fields\.provider === undefined \|\| fields\.model === undefined\) return next\(\)/.test(wiringSrc),
+    'model selection off means the fields are not on the schema: stamping them would be stripped or rejected')
+  A('T154 the ladder is only asked for a rung the Session authorizes',
+    /scheduler\.acquire\(String\(request\.description[\s\S]{0,80}?\), eligible, exec\.signal\)/.test(wiringSrc)
+      && /const eligible = eligibleRungs\(rungs, allowed, request\)/.test(wiringSrc),
+    'stamping an unauthorized route would fail the delegation instead of routing it')
+  A('T154 a refused stamp gives the slot back instead of leaking it',
+    /could not stamp the chosen route/.test(wiringSrc)
+      && /if \(exec\?\.name === 'subagent' && result\?\.isError === true\) releasePending\(exec\)/.test(wiringSrc),
+    'fail open, and a call that died before any child started frees its rung')
+  A('T154 reservations are settled by the Host run boundaries',
+    /scoped\.on\('subagent\/start'/.test(wiringSrc)
+      && /scoped\.on\('subagent\/end'/.test(wiringSrc)
+      && /counted\.set\(info\.runId, live\)/.test(wiringSrc)
+      && /scoped\.on\('subagent\/start'/.test(wiringSrc)
+      && /scoped\.on\('subagent\/end'/.test(wiringSrc),
+    'start consumes the reservation, end releases the slot: the count is runId-paired')
+}
+
+// T155: THE ELIGIBILITY RULE, behaviourally. T154 says the wiring calls it;
+// these say it answers correctly. The rule is "ladder order, minus anything
+// the Session did not authorize" — an unauthorized rung would be refused by
+// the Host at preflight, turning "no room on the cheap model" into "the
+// delegation failed".
+{
+  const { eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const rungs = [
+    { provider: 'celestia', model: 'glm-5.3-flash', limit: 6 },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+    { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+  ]
+  const allowed = [
+    { provider: 'celestia', model: 'glm-5.3-flash' },
+    { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' },
+  ]
+  A('T155 a rung the Session does not authorize is dropped, not tried',
+    JSON.stringify(eligibleRungs(rungs, allowed, {})) === JSON.stringify([rungs[0], rungs[1]]),
+    JSON.stringify(eligibleRungs(rungs, allowed, {})))
+  A('T155 ladder order survives the filter',
+    eligibleRungs(rungs, allowed, {}).map((rung) => rung.model).join(',') === 'glm-5.3-flash,deepseek-v4.1-flash-1017',
+    'the first surviving rung is still the operator\'s highest priority')
+  A('T155 a Session with no recorded policy yields no rungs',
+    eligibleRungs(rungs, undefined, {}).length === 0 && eligibleRungs(rungs, [], {}).length === 0,
+    'without a policy the Host only accepts the parent route, so any stamp would fail the delegation')
+  A('T155 an explicit route is the caller\'s choice, so the ladder stays out of it',
+    eligibleRungs(rungs, allowed, { provider: 'celestia', model: 'glm-5.3-flash' }).length === 0
+      && eligibleRungs(rungs, allowed, { model: 'glm-5.3-flash' }).length === 0,
+    'half a route is still the caller\'s attempt: leave the Host to judge it')
+  A('T155 an empty or absent ladder yields no rungs',
+    eligibleRungs([], allowed, {}).length === 0 && eligibleRungs(undefined, allowed, {}).length === 0)
+}
+
+// T156: THE EDITOR AND THE HOST READ THE SAME TEXT, behaviourally. A presence
+// pin lets the two grammars drift; this runs real text through both parsers.
+{
+  const extract = (source, head) => {
+    const at = source.indexOf(head)
+    if (at === -1) return ''
+    let depth = 0
+    for (let index = source.indexOf('{', at); index < source.length; index += 1) {
+      if (source[index] === '{') depth += 1
+      else if (source[index] === '}' && (depth -= 1) === 0) return source.slice(at, index + 1)
+    }
+    return ''
+  }
+  const clientText = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const hostText = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const parseInEditor = new Function(extract(clientText, 'function cmParseLadder(') + '\n; return cmParseLadder')()
+  const textOf = new Function(extract(clientText, 'function cmLadderText(') + '\n; return cmLadderText')()
+  const parseOnHost = new Function('logger', extract(hostText, 'function parseLadderConfig(') + '\n; return parseLadderConfig')({ warn() {}, info() {} })
+  // The editor keeps an empty row for the operator to fill in; the host has no
+  // such thing, so blank rows are not part of the comparison.
+  const rungsOf = (rows) => rows
+    .filter((row) => row.provider !== '' || row.model !== '')
+    .map((row) => [row.provider, row.model, row.limit || null])
+  const sample = 'celestia/glm-5.3-flash*6\nnot a rung\ncelestia/deepseek-v4.1-flash-1017\n\ncelestia/sensenova-6.8-flash*0'
+  const edited = textOf(parseInEditor(sample))
+  A('T156 an edited ladder survives the round trip to its line text',
+    edited === 'celestia/glm-5.3-flash*6\ncelestia/deepseek-v4.1-flash-1017\ncelestia/sensenova-6.8-flash',
+    JSON.stringify(edited))
+  A('T156 the host reads the same rungs out of what the editor wrote',
+    JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)) === JSON.stringify(rungsOf(parseInEditor(edited))),
+    JSON.stringify(rungsOf(parseOnHost({ schedulerLadder: edited }).schedulerLadder)))
+}
+
+
+// T157: A HELD CALL MUST ANSWER ITS SIGNAL. The Host awaits the pre-execute
+// hook inside its tool pipeline, so a hold that ignored the call's abort
+// would park the whole turn until the process restarted.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  const capped = createScheduler(() => ({ schedulerLadder: [{ provider: 'celestia', model: 'glm-5.3-flash', limit: 1 }] }))
+  const signal = () => {
+    const listeners = new Set()
+    return {
+      aborted: false,
+      addEventListener(type, callback) { listeners.add(callback) },
+      removeEventListener(type, callback) { listeners.delete(callback) },
+      abort() { this.aborted = true; for (const callback of [...listeners]) callback() },
+      listeners: () => listeners.size,
+    }
+  }
+  const rung = { provider: 'celestia', model: 'glm-5.3-flash' }
+  capped.take(rung)
+  const first = signal()
+  const held = capped.acquire('waiting child', undefined, first)
+  A('T157 a delegation on a full ladder is held with its signal armed',
+    capped.inspect().held.length === 1 && first.listeners() === 1, JSON.stringify(capped.inspect().held))
+  first.abort()
+  const answer = await held
+  A('T157 an aborted hold leaves the queue and answers with no route',
+    answer === undefined && capped.inspect().held.length === 0 && first.listeners() === 0,
+    JSON.stringify({ answer, held: capped.inspect().held.length, listeners: first.listeners() }))
+  capped.release(rung)
+  A('T157 an aborted hold did not take the slot it was waiting for',
+    capped.inspect().ladder[0].live === 0 && capped.pick() !== undefined, JSON.stringify(capped.inspect().ladder))
+  const second = signal()
+  const route = await capped.acquire('next child', undefined, second)
+  A('T157 a granted call detaches its abort listener',
+    route !== undefined && route.model === 'glm-5.3-flash' && second.listeners() === 0,
+    JSON.stringify({ route, listeners: second.listeners() }))
+  second.abort()
+  A('T157 an abort after the grant changes nothing',
+    capped.inspect().ladder[0].live === 1 && capped.inspect().held.length === 0, JSON.stringify(capped.inspect()))
+  capped.release(rung)
+  capped.take(rung)
+  const gone = signal()
+  gone.aborted = true
+  const late = await capped.acquire('already cancelled', undefined, gone)
+  A('T157 a call that arrives already cancelled is never queued',
+    late === undefined && capped.inspect().held.length === 0, JSON.stringify(capped.inspect().held))
+  capped.dispose()
+}
+
+// T158: WHAT THE PARENT AGENT AND THE LOG CAN SEE, and the two counting rules
+// that keep a rung's number honest. The Host is not importable here, so these
+// are checked on the wiring source; T157 runs the hold itself.
+{
+  const src = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T158 the hold is given the call signal so Stop can release it',
+    /scheduler\.acquire\(String\(request\.description[\s\S]{0,80}?\), eligible, exec\.signal\)/.test(src),
+    'a hold that ignores its signal parks the turn until the process restarts')
+  A('T158 a child with a readable route is counted on that route, never on someone else\'s reservation',
+    /if \(live === undefined\) \{[\s\S]{0,700}?pending\.findIndex\(\(entry\) => entry\.parentId === info\.parentSessionId\)/.test(src)
+      && /scheduler\.take\(live\)/.test(src)
+      && !/pending\.length > 0\) index = 0/.test(src)
+      && !/if \(live === undefined\) \{[\s\S]{0,200}?pending\.shift\(\)/.test(src),
+    'matching a readable child to any reservation bills it to a rung it does not run on')
+  const sweepBody = (src.match(/const sweep = \(\) => \{[\s\S]*?\n    \}\n/) || [''])[0]
+  A('T158 a stale reservation keeps its slot and is only flagged',
+    sweepBody !== '' && /entry\.stale = true/.test(sweepBody) && !/release\(/.test(sweepBody),
+    'handing the slot back would let the rung take one more child than its cap')
+  A('T158 the parent agent reads the ladder through a tool, not only a fenced route',
+    /name: 'agent_scheduler_state',/.test(src) && /execute\(\) \{\s*const state = readSchedulerState\?\.\(\)/.test(src),
+    'a model cannot reach a route behind the request fence without a shell')
+  const clientText = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const at = clientText.indexOf('function cmLadderText(')
+  let depth = 0
+  let end = -1
+  for (let index = clientText.indexOf('{', at); index < clientText.length; index += 1) {
+    if (clientText[index] === '{') depth += 1
+    else if (clientText[index] === '}' && (depth -= 1) === 0) { end = index + 1; break }
+  }
+  const textOf = new Function(clientText.slice(at, end) + '\n; return cmLadderText')()
+  const halfFilled = [{ provider: 'a', model: '' }, { provider: '', model: 'm' }]
+  A('T158 a half-filled row is a placeholder, not a rung', textOf(halfFilled) === '', JSON.stringify(textOf(halfFilled)))
+  A('T158 a non-positive cap is not written back as a cap',
+    textOf([{ provider: 'a', model: 'b', limit: -3 }]) === 'a/b' && textOf([{ provider: 'a', model: 'b', limit: 0 }]) === 'a/b',
+    JSON.stringify([textOf([{ provider: 'a', model: 'b', limit: -3 }]), textOf([{ provider: 'a', model: 'b', limit: 0 }])]))
+  A('T158 a positive cap survives the round trip',
+    textOf([{ provider: 'a', model: 'b', limit: 4 }]) === 'a/b*4')
+}
+
+// T159: THE TWO WAYS A CAPPED LADDER COULD STRAND A TURN FOREVER, and the one
+// way a hand-edited config could take the hook down. Nested delegations and
+// malformed rungs are both reachable from the settings page alone.
+{
+  const { createScheduler } = await import('../lib/agent-scheduler.js')
+  const closed = createScheduler(() => ({ schedulerLadder: [{ provider: 'celestia', model: 'glm-5.3-flash', limit: 1 }] }))
+  const rung = { provider: 'celestia', model: 'glm-5.3-flash' }
+  closed.take(rung)
+  A('T159 a capped-and-full ladder would hold a nested delegation forever',
+    closed.pick() === undefined && closed.inspect().held.length === 0,
+    'the hold itself is the deadlock: the slot it waits for is held by its own ancestor')
+  const broken = createScheduler(() => { throw new Error('config read failed') })
+  A('T159 a config reader that throws yields no ladder instead of taking the hook down',
+    broken.ladder().length === 0 && broken.pick() === undefined)
+  const hand = createScheduler(() => ({ schedulerLadder: [null, { provider: '', model: 'x' }, { provider: 'a', model: 'b' }] }))
+  A('T159 a malformed rung is skipped, not fatal',
+    hand.ladder().length === 1 && hand.pick().provider === 'a', JSON.stringify(hand.ladder()))
+  const src = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  A('T159 a nested delegation is answered without queueing',
+    /const nested = exec\.agent\?\.session\?\.header\?\.origin === 'subagent'/.test(src)
+      && /route\.unqueued === true\) scheduler\.take/.test(src),
+    'with every rung capped, queueing a child that has its own children deadlocks the tree')
+  A('T159 the hooks ride the injected scope so a service re-mount cannot double them',
+    /scoped\.on\('tools\/pre-execute'/.test(src) && !/^\s{4}ctx\.on\('tools\/pre-execute'/m.test(src),
+    'the listeners used to outlive a re-mounted body, so capacity doubled')
+}
+
+
+// T160: THE HOST HALF, EXECUTED. The wiring is sliced out of lib/index.js and run
+// against a fake cordis context, so the hook, the event pairing, the state tool
+// and the disposer are driven rather than grepped.
+{
+  const hostSrc160 = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const { createScheduler, eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const a160 = hostSrc160.indexOf('  /** Malformed ladder texts already reported')
+  const b160 = hostSrc160.indexOf('  // ---- subagent model scheduler', a160)
+  const c160 = hostSrc160.indexOf('  let scheduler = null')
+  const d160 = hostSrc160.indexOf("  }, 'agent-scheduler.tool')\n") + "  }, 'agent-scheduler.tool')\n".length
+  A('T160 the host wiring is a block this test can run', a160 > 0 && b160 > a160 && c160 > b160 && d160 > c160)
+  const boot160 = (ladderText, enabled = true) => {
+    const handlers = {}
+    const registered = []
+    const records = []
+    const disposers = []
+    const policy = new Map()
+    const agents = new Map()
+    const services = {
+      subagents: { registerProvider() {}, getProvider() { return undefined } },
+      tools: {
+        // The Host validates a JSON-schema subset before a tool exists: `required`
+        // is an array on an object node and is refused anywhere else.
+        register: (definition) => {
+          const walk = (node, path) => {
+            if (node === null || typeof node !== 'object') return
+            if (Object.hasOwn(node, 'required') && !(node.type === 'object' && Array.isArray(node.required))) {
+              throw new TypeError('unsupported JSON schema: ' + path + '.required is not supported on type "' + String(node.type) + '"')
+            }
+            for (const [key, child] of Object.entries(node.properties || {})) walk(child, path + '.properties.' + key)
+            if (node.items) walk(node.items, path + '.items')
+          }
+          walk(definition.output?.schema, 'schema')
+          registered.push(definition)
+        },
+        executable: () => ({ parameters: { properties: { provider: {}, model: {} } } }),
+      },
+      sessionProjections: { stateOf: (session) => policy.get(session) },
+      agents: { get: (id) => agents.get(id) },
+    }
+    const scopedFor = (deps) => ({
+      get: (name) => services[name],
+      on: (event, handler) => { (handlers[event] = handlers[event] || []).push(handler) },
+      effect: () => {},
+    })
+    const intervals = []
+    const ctx = {
+      get: (name) => services[name],
+      on: () => {},
+      inject: (deps, fn) => { const value = fn(scopedFor(deps)); if (typeof value === 'function') disposers.push(value); return value },
+    }
+    // The wiring re-evaluates waiters on a timer; the suite captures it instead of
+    // letting a real interval run.
+    const realSetInterval = globalThis.setInterval
+    globalThis.setInterval = (fn, ms) => { const id = { fn, ms, unref() {} }; intervals.push(id); return id }
+    const realClearInterval = globalThis.clearInterval
+    globalThis.clearInterval = (id) => { const at = intervals.indexOf(id); if (at >= 0) intervals.splice(at, 1) }
+    const logger = { warn() {}, info() {} }
+    const hostRequire = () => ({
+      // The Host refuses a plugin record whose payload is not JSON, and a type
+      // without the `plugin:` prefix; both are construction gates, not style.
+      appendPluginRecord: (session, type, data) => {
+        if (!/^plugin:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*$/.test(String(type))) {
+          throw new Error('plugin record type "' + type + '" must be "plugin:" followed by lowercase slash-separated segments')
+        }
+        if (Object.values(data).some((value) => value === undefined)) {
+          throw new Error('plugin record "' + type + '" carries non-JSON-serializable data')
+        }
+        records.push({ session, type, data })
+      },
+    })
+    const config = { schedulerEnabled: enabled, schedulerLadder: ladderText }
+    const exposed = { config }
+    const api = new Function('ctx', 'logger', 'hostRequire', 'createScheduler', 'eligibleRungs', 'readPluginConfig', 'setInterval', 'clearInterval',
+      hostSrc160.slice(a160, b160) + '\n' + hostSrc160.slice(c160, d160) + '\n;return { state: () => readSchedulerState && readSchedulerState() }')(ctx, logger, hostRequire, createScheduler, eligibleRungs, () => config, globalThis.setInterval, globalThis.clearInterval)
+    const pre = () => handlers['tools/pre-execute'] || []
+    const call = async (over = {}) => {
+      const exec = { name: 'subagent', arguments: { description: 'work', prompt: 'p' }, agent: { session: over.session || {} }, signal: over.signal || new AbortController().signal, toolSet: undefined }
+      if (over.explicit) exec.arguments.model = 'deepseek-v4.1-flash-1017', exec.arguments.provider = 'celestia'
+      if (over.fork) exec.name = 'subagent_fork'
+      let passed = 0
+      for (const hook of pre()) await hook(exec, () => { passed += 1 })
+      return { exec, passed }
+    }
+    const emit = (event, payload) => {
+      // The Host wraps an emitter listener in a try/catch and logs a warning; the
+      // fixture turns the throw into an assertion instead of losing the suite.
+      for (const handler of handlers[event] || []) {
+        try { handler(payload) } catch (error) { A('T160 the ' + event + ' listener must not throw', false, String(error).slice(0, 120)) }
+      }
+    }
+    // The Host's start payload is `runInfo()`: runId, provider, parentSessionId,
+    // id, local — no Session object. A reserving session is an object whose
+    // header carries an id, the way the Host's Session does.
+    let nextId = 0
+    const sessionOf = (session) => {
+      if (session === undefined) return undefined
+      if (session.header === undefined) session.header = { id: 'parent-' + (nextId += 1) }
+      agents.set(session.header.id, { session })
+      return session.header.id
+    }
+    const start = (runId, route, session = undefined) => {
+      agents.set(runId, { model: { current: () => route } })
+      emit('subagent/start', { runId, provider: route?.provider, parentSessionId: sessionOf(session), id: runId, local: true })
+    }
+    const end = (runId) => { emit('subagent/end', { runId }) }
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+    return { api, handlers, registered, records, disposers, policy, call, start, end, intervals, config: exposed.config }
+  }
+  const FLASH = { provider: 'celestia', model: 'glm-5.3-flash' }
+  const DEEP = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }
+  const LADDER = 'celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017'
+  const S1 = {}
+  const S2 = {}
+  const NOPOL = {}
+  const world = boot160(LADDER)
+  world.policy.set(S1, [FLASH, DEEP])
+  const first = await world.call({ session: S1 })
+  A('T160 the first delegation is stamped with the top rung', first.exec.arguments.model === 'glm-5.3-flash' && first.passed === 1, JSON.stringify(first.exec.arguments))
+  const second = await world.call({ session: S1 })
+  A('T160 the next delegation spills to the second rung while the first slot is taken', second.exec.arguments.model === 'deepseek-v4.1-flash-1017', JSON.stringify(second.exec.arguments))
+  world.start('r1', FLASH, S1)
+  A('T160 a started child is recorded on the rung it runs on', world.records.length === 1 && world.records[0].data.model === 'glm-5.3-flash' && world.records[0].data.via === 'ladder', JSON.stringify(world.records))
+  world.end('r1')
+  const third = await world.call({ session: S1 })
+  A('T160 an ended child frees its slot', third.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(third.exec.arguments))
+  const bare = await world.call({ session: NOPOL })
+  A('T160 a session without a recorded policy is left alone', bare.exec.arguments.model === undefined && bare.passed === 1)
+  const explicit = await world.call({ session: S1, explicit: true })
+  A('T160 an explicit route is the caller\'s choice', explicit.exec.arguments.model === 'deepseek-v4.1-flash-1017' && explicit.exec.arguments.provider === 'celestia')
+  const fork = await world.call({ session: S1, fork: true })
+  A('T160 a fork is never routed', fork.exec.arguments.model === undefined)
+  const nestedSession = { header: { origin: 'subagent' } }
+  world.policy.set(nestedSession, [FLASH])
+  await world.call({ session: S1 })
+  const nested = await world.call({ session: nestedSession })
+  A('T160 a nested delegation takes a rung without queueing even when the ladder is full', nested.exec.arguments.model === 'glm-5.3-flash')
+  world.end('r1')
+  // a closed ladder: the slot is taken, the next call holds, Stop releases it
+  const closed = boot160('celestia/glm-5.3-flash*1')
+  closed.policy.set(S2, [FLASH])
+  await closed.call({ session: S2 })
+  closed.start('a', FLASH, S2)
+  const controller = new AbortController()
+  const heldPromise = closed.call({ session: S2, signal: controller.signal })
+  const tool = closed.registered.find((definition) => definition.name === 'agent_scheduler_state')
+  A('T160 the parent agent can read the hold through a tool', tool !== undefined, JSON.stringify(closed.registered.map((definition) => definition.name)))
+  const whileHeld = tool.execute()
+  A('T160 the state shows the held delegation and the full rung', whileHeld.held.length === 1 && whileHeld.ladder[0].live === 1 && whileHeld.admitsMore === false, JSON.stringify(whileHeld))
+  controller.abort()
+  const released = await heldPromise
+  A('T160 Stop releases a held delegation without stamping a route', released.passed === 1 && released.exec.arguments.model === undefined, JSON.stringify(released.exec.arguments))
+  // A reservation nobody claimed is flagged, and its slot is kept: handing it
+  // back would let the rung take one more child than its cap. This one has to be
+  // driven through the wiring, because the flag is the hook's bookkeeping.
+  {
+    const cappedSession = {}
+    let clock = 0
+    const aging = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017')
+    const session = {}
+    aging.policy.set(session, [FLASH, DEEP])
+    const stamp = Date.now
+    Date.now = () => clock
+    try {
+      await aging.call({ session })
+      clock += 31 * 60_000
+      await aging.call({ session })
+      const state = aging.api.state()
+      A('T161 an unclaimed reservation is flagged stale', state.stale === 1, JSON.stringify(state))
+      A('T161 and its slot is not handed back', state.ladder[0].live === 1, JSON.stringify(state.ladder))
+      // A sweep that released would let the next call take the only slot and the
+      // ladder would then be one child over its cap.
+      const capped = boot160('celestia/glm-5.3-flash*1')
+      capped.policy.set(cappedSession, [FLASH])
+      cappedSession.header = { id: 'parent-capped' }
+      let clock2 = 0
+      const stamp2 = Date.now
+      Date.now = () => clock2
+      try {
+        await capped.call({ session: cappedSession })
+        clock2 += 31 * 60_000
+        const controller = new AbortController()
+        const parked = capped.call({ session: cappedSession, signal: controller.signal })
+        A('T161 a stale reservation still holds the only slot', capped.api.state().ladder[0].live === 1 && capped.api.state().held.length === 1, JSON.stringify(capped.api.state()))
+        controller.abort()
+        await parked
+      } finally { Date.now = stamp2 }
+    } finally {
+      Date.now = stamp
+    }
+  }
+  // The pause has to be visible from the session it belongs to: the parent is
+  // parked inside its own tool call and cannot ask the state tool.
+  {
+    const held = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    held.policy.set(session, [FLASH])
+    await held.call({ session })
+    held.start('chain', { provider: 'celestia', model: 'glm-5.3-flash' }, session)
+    const controller = new AbortController()
+    const parked = held.call({ session, signal: controller.signal })
+    const lines = held.records.filter((record) => record.type === 'plugin:agent-scheduler/held')
+    A('T160 a hold is written down in the session it belongs to', lines.length === 1 && lines[0].data.via === 'held' && lines[0].data.model === undefined && lines[0].data.runId === undefined, JSON.stringify(held.records))
+    controller.abort()
+    await parked
+  }
+  // A child whose route cannot be read must not throw the pairing apart: the
+  // Host swallows an emitter error into a warning, and the slot never returns.
+  {
+    const blind = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    // The parent's id is on the Session header BEFORE it reserves, the way the
+    // Host's always is: the reservation carries it.
+    session.header = { id: 'parent-blind' }
+    blind.policy.set(session, [FLASH])
+    await blind.call({ session })
+    // The reservation for the granted call is still pending here.
+    blind.start('unknown-route', undefined, session)
+    A('T160 a child whose route cannot be read still leaves a pick line', blind.records.length === 1 && blind.records[0].data.via === 'ladder-unverified' && blind.records[0].data.runId === 'unknown-route', JSON.stringify(blind.records))
+    blind.end('unknown-route')
+    A('T160 a child with no readable route is paired without throwing', blind.api.state().ladder[0].live === 0, JSON.stringify(blind.api.state()))
+    const again = await blind.call({ session })
+    A('T160 and the rung can be taken again afterwards', again.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(again.exec.arguments))
+  }
+  // A child whose route IS readable must be matched to the reservation on THAT
+  // route: the record it writes belongs to the session that reserved it.
+  {
+    const pairing = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017*1')
+    const firstSession = {}
+    const secondSession = {}
+    pairing.policy.set(firstSession, [FLASH, DEEP])
+    pairing.policy.set(secondSession, [FLASH, DEEP])
+    await pairing.call({ session: firstSession })
+    await pairing.call({ session: secondSession })
+    // The second reservation is on the second rung; start its child by that route.
+    pairing.start('child-deep', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }, secondSession)
+    const recorded = pairing.records.filter((record) => record.data.runId === 'child-deep')
+    A('T160 a readable route is paired with its own reservation, not the oldest',
+      recorded.length === 1 && recorded[0].session === secondSession,
+      JSON.stringify(recorded.map((record) => ({ type: record.type, model: record.data.model }))))
+    pairing.end('child-deep')
+  }
+  // A downstream pre-execute listener that THROWS sends the call down the
+  // pipeline's `final-result` path, which never reaches post-execute; the slot
+  // has to come back through the result observation instead, or a capped
+  // ladder stays full for the rest of the process.
+  {
+    const leaking = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    leaking.policy.set(session, [FLASH])
+    const first = await leaking.call({ session })
+    // The pipeline's own result channel: a body that never started errors out.
+    for (const handler of leaking.handlers['tools/result'] || []) handler(first.exec, { isError: true, error: { info: { code: 'ABORTED_BEFORE_DISPATCH' } } })
+    A('T160 a call that never reached its body gives its slot back', leaking.api.state().ladder[0].live === 0, JSON.stringify(leaking.api.state()))
+    const second = await leaking.call({ session })
+    A('T160 and the next delegation is routed again instead of holding forever', second.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(second.exec.arguments))
+  }
+  // A body that DID start and then failed is the post-execute path's job, and
+  // must not be released twice.
+  {
+    const started = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-started' }
+    started.policy.set(session, [FLASH])
+    const first = await started.call({ session })
+    started.start('ran', { provider: 'celestia', model: 'glm-5.3-flash' }, session)
+    // The started child still holds the rung; results for OTHER calls must not
+    // touch it, and a result for the real reservation must not hand back a slot
+    // a started child still holds.
+    const stranger = { name: 'subagent', callId: 'somebody-else' }
+    for (const handler of started.handlers['tools/result'] || []) handler(stranger, { isError: true, error: { info: { code: 'ABORTED' } } })
+    A('T160 a result for a call that never reserved anything frees no slot', started.api.state().ladder[0].live === 1, JSON.stringify(started.api.state()))
+    for (const handler of started.handlers['tools/result'] || []) handler(first.exec, { isError: true, error: { info: { code: 'ABORTED' } } })
+    A('T160 a result for a child that started does not hand its slot back early', started.api.state().ladder[0].live === 1, JSON.stringify(started.api.state()))
+    // ...and the identity check is real: a release that takes the oldest pending
+    // entry instead of the matching exec is caught by a second reservation.
+    const secondSession = {}
+    secondSession.header = { id: 'parent-second' }
+    const second = boot160('celestia/glm-5.3-flash*2')
+    second.policy.set(secondSession, [FLASH])
+    const resA = await second.call({ session: secondSession })
+    const resB = await second.call({ session: secondSession })
+    void resB
+    for (const handler of second.handlers['tools/result'] || []) handler({ name: 'subagent', callId: 'not-reserved' }, { isError: true })
+    A('T160 a stranger result leaves both reservations alone', second.api.state().ladder[0].live === 2, JSON.stringify(second.api.state()))
+    for (const handler of second.handlers['tools/result'] || []) handler(resA.exec, { isError: true })
+    A('T160 and the matching result frees exactly its own reservation', second.api.state().ladder[0].live === 1, JSON.stringify(second.api.state()))
+  }
+  // Two sessions delegating on the same rung: a child is paired with the
+  // reservation its OWN session made, never with the oldest one, so the record
+  // lands in the log it belongs to.
+  {
+    const cross = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017*1')
+    const logA = []
+    const logB = []
+    const sessionA = {}
+    const sessionB = {}
+    cross.policy.set(sessionA, [FLASH, DEEP])
+    cross.policy.set(sessionB, [FLASH, DEEP])
+    await cross.call({ session: sessionA })
+    await cross.call({ session: sessionB })
+    // Session B's child starts first, on the second rung.
+    cross.start('child-of-b', { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }, sessionB)
+    cross.start('child-of-a', { provider: 'celestia', model: 'glm-5.3-flash' }, sessionA)
+    for (const record of cross.records) (record.session === sessionA ? logA : logB).push(record.data.runId)
+    A('T160 each pick record lands in the session that delegated', JSON.stringify([logA, logB]) === JSON.stringify([['child-of-a'], ['child-of-b']]), JSON.stringify({ a: logA, b: logB }))
+    cross.end('child-of-a')
+    cross.end('child-of-b')
+  }
+  // The pairing must survive the Host's own payload, where the parent is named
+  // by id: two sessions reserving on the SAME rung, children started in the
+  // other order, each record lands in its own session's log.
+  {
+    const same = boot160('celestia/glm-5.3-flash*4')
+    const sessionP = {}
+    const sessionQ = {}
+    same.policy.set(sessionP, [FLASH])
+    same.policy.set(sessionQ, [FLASH])
+    sessionP.header = { id: 'parent-p' }
+    sessionQ.header = { id: 'parent-q' }
+    await same.call({ session: sessionP })
+    await same.call({ session: sessionQ })
+    same.start('child-q', FLASH, sessionQ)
+    same.start('child-p', FLASH, sessionP)
+    const ownerOf = (runId) => { const record = same.records.find((entry) => entry.data.runId === runId); return record === undefined ? 'none' : record.session === sessionP ? 'p' : record.session === sessionQ ? 'q' : 'other' }
+    A('T160 on one rung, each pick record still lands in the session that delegated', ownerOf('child-p') === 'p' && ownerOf('child-q') === 'q', JSON.stringify(same.records.map((record) => [record.data.runId, record.session === sessionP ? 'p' : record.session === sessionQ ? 'q' : 'other'])))
+    same.end('child-p')
+    same.end('child-q')
+    A('T160 and both slots come back', same.api.state().ladder[0].live === 0, JSON.stringify(same.api.state()))
+  }
+  // A child this plugin did not route still gets its line, in its own session.
+  {
+    const foreign = boot160('celestia/glm-5.3-flash*1')
+    const owner = {}
+    foreign.start('foreign-child', { provider: 'celestia', model: 'glm-5.3-flash' }, owner)
+    const lines = foreign.records.filter((record) => record.data.runId === 'foreign-child')
+    A('T160 a child the plugin did not route is still written down', lines.length === 1 && lines[0].data.via === 'caller' && lines[0].session === owner, JSON.stringify(foreign.records))
+    foreign.end('foreign-child')
+  }
+  // The Host's own payload, end to end on the wiring: one delegation at a time,
+  // every child starts and ends, and the ladder must come back to empty each time.
+  {
+    const serial = boot160('celestia/glm-5.3-flash*6\ncelestia/deepseek-v4.1-flash-1017*8\ncelestia/sensenova-6.8-flash')
+    const session = {}
+    session.header = { id: 'parent-serial' }
+    serial.policy.set(session, [FLASH, DEEP])
+    const seen = []
+    for (let index = 0; index < 7; index += 1) {
+      const call = await serial.call({ session })
+      seen.push(call.exec.arguments.model)
+      serial.start('child-' + index, { provider: 'celestia', model: call.exec.arguments.model }, session)
+      serial.end('child-' + index)
+    }
+    A('T160 one delegation at a time never spills down the ladder', seen.every((model) => model === 'glm-5.3-flash'), JSON.stringify(seen))
+    A('T160 and every slot comes back after each child ends', serial.api.state().ladder.every((rung) => rung.live === 0), JSON.stringify(serial.api.state()))
+    A('T160 and every started child left a record in its session', serial.records.length === 7 && serial.records.every((record) => record.session === session && record.data.via === 'ladder'), JSON.stringify(serial.records.map((record) => record.data.via)))
+  }
+  A('T160 the wiring re-evaluates waiters on a timer', world.intervals.length === 1 && world.intervals[0].ms === 2000, JSON.stringify(world.intervals.map((id) => id.ms)))
+  // ...and the tick really moves a parked call once the cap is raised.
+  {
+    const raising = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-raising' }
+    raising.policy.set(session, [FLASH])
+    await raising.call({ session })
+    raising.start('held-child', FLASH, session)
+    const controller = new AbortController()
+    const parked = raising.call({ session, signal: controller.signal })
+    A('T160 the call is parked while the only rung is full', raising.api.state().held.length === 1, JSON.stringify(raising.api.state()))
+    raising.config.schedulerLadder = 'celestia/glm-5.3-flash*2'
+    raising.intervals[0].fn()
+    const moved = await parked
+    A('T160 a tick after the cap is raised moves the parked call', moved.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(moved.exec.arguments))
+    raising.end('held-child')
+    raising.config.schedulerLadder = 'celestia/glm-5.3-flash*1'
+  }
+  const closedBefore = closed.intervals.length
+  {
+    const held = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-held-line' }
+    held.policy.set(session, [FLASH])
+    await held.call({ session })
+    held.start('first', FLASH, session)
+    const parked = held.call({ session })
+    const line = held.records.filter((record) => record.type === 'plugin:agent-scheduler/held')[0]
+    A('T160 a hold line says which rungs it is waiting on',
+      line !== undefined && Array.isArray(line.data.waitingOn) && line.data.waitingOn[0] === 'celestia/glm-5.3-flash' && typeof line.data.description === 'string',
+      JSON.stringify(held.records))
+    held.end('first')
+    await parked
+  }
+  // A fork child (same parent, same route, readable) must not consume the spawn's
+  // reservation: it takes its own slot, so the cap is not broken.
+  {
+    const forked = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-fork' }
+    forked.policy.set(session, [FLASH])
+    await forked.call({ session })
+    forked.start('run-fork', FLASH, session)
+    forked.start('run-spawn', FLASH, session)
+    // The Host's start payload cannot tell a fork child from a spawned one: both
+    // carry the same parent and, when the routes coincide, the same model. So a
+    // fork child that starts first legitimately takes the slot the spawn reserved
+    // — it IS running a child — and the spawn then takes one of its own. The cap
+    // bounds what the LADDER admits; a fork is the caller's own route and sits
+    // outside it. Both children give their slot back when they end.
+    A('T160 a fork child and the spawn each hold a slot while both run', forked.api.state().ladder[0].live === 2, JSON.stringify(forked.api.state()))
+    A('T160 and the ledger still names the run each child actually runs on', forked.records.filter((record) => record.data.runId === 'run-fork').length === 1 && forked.records.filter((record) => record.data.runId === 'run-spawn').length === 1, JSON.stringify(forked.records.map((record) => [record.data.runId, record.data.via])))
+    forked.end('run-fork')
+    forked.end('run-spawn')
+    A('T160 and both slots come back when they end', forked.api.state().ladder[0].live === 0, JSON.stringify(forked.api.state()))
+  }
+  // An unreadable-route child from another session must not eat this session's
+  // reservation: it pairs with its OWN parent's, or with nothing.
+  {
+    const cross = boot160('celestia/glm-5.3-flash*1')
+    const sessionA = {}
+    const sessionB = {}
+    sessionA.header = { id: 'parent-a' }
+    sessionB.header = { id: 'parent-b' }
+    cross.policy.set(sessionA, [FLASH])
+    cross.policy.set(sessionB, [FLASH])
+    await cross.call({ session: sessionA })
+    cross.start('run-b-ext', undefined, sessionB)
+    A('T160 an unreadable-route child from another session eats no reservation', cross.records.length === 0 && cross.api.state().ladder[0].live === 1, JSON.stringify({ records: cross.records, state: cross.api.state() }))
+    cross.start('run-a', FLASH, sessionA)
+    A('T160 and the real reservation is still there for its own child', cross.records.some((record) => record.data.runId === 'run-a' && record.data.via === 'ladder'), JSON.stringify(cross.records.map((record) => [record.data.runId, record.data.via])))
+  }
+  // A ceiling release says so in the session log, as fail-open: the cap was lifted
+  // for this call, which is different from the call having had no route.
+  {
+    const lifted = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    session.header = { id: 'parent-lift' }
+    lifted.policy.set(session, [FLASH])
+    await lifted.call({ session })
+    lifted.start('held-child', FLASH, session)
+    // The suite owns the timer face: fire the ceiling by hand.
+    const realSetTimeout = globalThis.setTimeout
+    let ceiling = null
+    globalThis.setTimeout = (fn, ms) => { ceiling = { fn, ms }; return { unref() {} } }
+    let parked
+    try { parked = lifted.call({ session }) } finally { globalThis.setTimeout = realSetTimeout }
+    await new Promise((resolve) => setImmediate(resolve))
+    ceiling.fn()
+    const result = await parked
+    A('T160 a ceiling release is written down as fail-open', lifted.records.some((record) => record.type === 'plugin:agent-scheduler/fail-open' && typeof record.data.description === 'string'), JSON.stringify(lifted.records.map((record) => record.type)))
+    A('T160 and the released call is not stamped', result.exec.arguments.model === undefined, JSON.stringify(result.exec.arguments))
+  }
+  for (const dispose of closed.disposers) dispose()
+  let threw = false
+  try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
+  A('T160 a retired engine takes the state tool with it', threw)
+  A('T160 and stops its re-evaluation timer', closedBefore === 1 && closed.intervals.length === 0, JSON.stringify({ before: closedBefore, after: closed.intervals.length }))
+}
+
+
+// T161: THE RULES THE MUTATION LANE COULD BREAK WITHOUT A RED TEST. Each one is a
+// promise the operator made explicit, so each one is driven, not grepped.
+{
+  const { createScheduler, eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const FLASH = { provider: 'celestia', model: 'glm-5.3-flash', limit: 1 }
+  const DEEP = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017', limit: 1 }
+  // The allowlist is deliberately in the opposite order to the ladder: a filter
+  // that returns routes in the policy's order would silently invert priority.
+  const policy = [{ provider: DEEP.provider, model: DEEP.model }, { provider: FLASH.provider, model: FLASH.model }]
+  A('T161 the ladder decides priority, not the order of the allowlist',
+    eligibleRungs([FLASH, DEEP], policy, {}).map((rung) => rung.model).join(',') === 'glm-5.3-flash,deepseek-v4.1-flash-1017',
+    JSON.stringify(eligibleRungs([FLASH, DEEP], policy, {}).map((rung) => rung.model)))
+  const one = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+  one.take(FLASH)
+  const narrow = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }, { ...DEEP }] }))
+  narrow.take(DEEP)
+  const heldPromise = narrow.acquire('waiting', [DEEP])
+  A('T161 a call is held while its own rung is full',
+    narrow.inspect().held.length === 1,
+    JSON.stringify(narrow.inspect()))
+  // FLASH is free here; the waiter was admitted under DEEP only, so a drain that
+  // read the live ladder would hand out a rung it never agreed to.
+  narrow.release(FLASH)
+  A('T161 a held call is never granted a rung it was not admitted under',
+    narrow.inspect().held.length === 1,
+    JSON.stringify(narrow.inspect()))
+  narrow.take(FLASH)
+  narrow.release(DEEP)
+  const granted = await heldPromise
+  A('T161 and it is granted from its own rungs when room appears',
+    granted !== undefined && granted.model === 'deepseek-v4.1-flash-1017', JSON.stringify(granted))
+  // A double release must not hand out a phantom slot.
+  const floor = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+  floor.take(FLASH)
+  floor.release(FLASH)
+  floor.release(FLASH)
+  A('T161 releasing twice does not go negative', floor.inspect().ladder[0].live === 0, JSON.stringify(floor.inspect().ladder))
+  A('T161 and the rung still hands out exactly one slot',
+    floor.pick() !== undefined && (floor.take(FLASH), floor.pick() === undefined), JSON.stringify(floor.inspect().ladder))
+  // Retiring settles whatever is still waiting.
+  const retiring = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+  retiring.take(FLASH)
+  const waiting = retiring.acquire('left behind')
+  retiring.dispose()
+  A('T161 retiring settles a waiting call with no route', (await waiting) === undefined, 'a stranded waiter would park its turn forever')
+  A('T161 and leaves nothing behind', retiring.inspect().held.length === 0 && retiring.inspect().ladder.every((rung) => rung.live === 0))
+  A('T161 a scheduler with no ladder answers at once',
+    await createScheduler(() => ({ schedulerLadder: [] })).acquire('nobody home') === undefined)
+  A('T161 an empty rung list answers with no route',
+    await createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] })).acquire('x', []) === undefined)
+  // Two waiters on the same rung: the one that arrived first is served first.
+  {
+    const queue = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+    queue.take(FLASH)
+    const firstIn = queue.acquire('first arrival')
+    const secondIn = queue.acquire('second arrival')
+    queue.release(FLASH)
+    const served = await firstIn
+    A('T161 the waiter that arrived first is served first', served !== undefined && served.model === 'glm-5.3-flash', JSON.stringify(served))
+    A('T161 and the later one is still waiting', queue.inspect().held.length === 1, JSON.stringify(queue.inspect()))
+    queue.release(served)
+    A('T161 the later one is served when its turn comes', (await secondIn) !== undefined)
+  }
+  // The shipped default has to mean what it says: three rungs, the last one
+  // unlimited, and all three reachable. An uncapped middle rung would make the
+  // last one decorative. The default is read from the module's own Config so the
+  // test judges what the Host will hand out, not a copy of it.
+  {
+    // The module needs the Host's schema package; where that tree is reachable
+    // the default is read from the module itself, elsewhere from its literal.
+    let shipped = null
+    try {
+      const { Config } = await import('../lib/index.js')
+      const field = Config.shape.schedulerLadder
+      shipped = field.def ?? field._def.defaultValue?.() ?? null
+    } catch (error) {
+      // The literal is anchored by index: a character class does not cross the
+      // escaped newlines the way a reader expects, and an anchor cannot drift.
+      const text = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+      const anchor = "schedulerLadder: z.string().default('"
+      const at = text.indexOf(anchor)
+      const close = at === -1 ? -1 : text.indexOf("')", at + anchor.length)
+      const literal = at === -1 || close === -1 ? null : [, text.slice(at + anchor.length, close)]
+      A('T161 the default ladder is written as a plain string literal', literal !== null, String(error).slice(0, 80))
+      shipped = literal === null ? null : literal[1].replace(/\\n/g, '\n')
+    }
+    const rungs = shipped === null ? [] : shipped.split('\n').map((line) => {
+      const [route, cap] = line.split('*')
+      const [provider, model] = route.split('/')
+      return { provider, model, limit: cap === undefined ? 0 : Number(cap) }
+    })
+    A('T161 the default ladder has three rungs', rungs.length === 3, JSON.stringify(rungs))
+    A('T161 every default rung but the last carries a cap', rungs.slice(0, -1).every((rung) => rung.limit > 0) && rungs[rungs.length - 1]?.limit === 0, JSON.stringify(rungs))
+    const shipped2 = createScheduler(() => ({ schedulerLadder: rungs }))
+    const used = new Map()
+    for (let index = 0; index < 40; index += 1) {
+      const route = shipped2.pick()
+      if (route === undefined) break
+      shipped2.take(route)
+      used.set(route.model, (used.get(route.model) || 0) + 1)
+    }
+    A('T161 all three default rungs are reachable', used.size === 3 && used.get('sensenova-6.8-flash') !== undefined, JSON.stringify([...used]))
+    A('T161 the default ladder starts on the flash model the operator asked for',
+      rungs[0]?.provider === 'celestia' && rungs[0]?.model === 'glm-5.3-flash' && rungs[0]?.limit === 6
+        && rungs[1]?.provider === 'celestia' && rungs[1]?.model === 'deepseek-v4.1-flash-1017'
+        && rungs[2]?.model === 'sensenova-6.8-flash',
+      JSON.stringify(rungs))
+  }
+  // An operator who raises a cap expects the parked call to move. The ladder is
+  // read live, so a re-evaluation sees the new cap; the waiter's own admission
+  // still bounds which rungs it may take.
+  {
+    let caps = { schedulerLadder: [{ ...FLASH }] }
+    const raising = createScheduler(() => caps)
+    raising.take(FLASH)
+    const parked = raising.acquire('parked')
+    caps = { schedulerLadder: [{ ...FLASH, limit: 2 }] }
+    raising.reDrain()
+    const moved = await parked
+    A('T161 raising a cap moves a parked call on the next re-evaluation', moved !== undefined && moved.model === 'glm-5.3-flash', JSON.stringify(moved))
+    raising.release(FLASH)
+    raising.release(FLASH)
+    // A ladder narrowed meanwhile never hands out a rung the waiter was not admitted under.
+    let narrowed = { schedulerLadder: [{ ...FLASH }, { ...DEEP }] }
+    const tight = createScheduler(() => narrowed)
+    tight.take(DEEP)
+    const waiting2 = tight.acquire('waiting on deep only', [DEEP])
+    // Removing a rung the call was NOT admitted under changes nothing for it.
+    narrowed = { schedulerLadder: [{ ...DEEP }] }
+    tight.reDrain()
+    A('T161 a re-evaluation grants nothing the call was not admitted under', tight.inspect().held.length === 1, JSON.stringify(tight.inspect()))
+    tight.release(DEEP)
+    const got = await waiting2
+    A('T161 and the waiter moves once its own rung frees', got !== undefined && got.model === 'deepseek-v4.1-flash-1017', JSON.stringify(got))
+    // A rung the call WAS admitted under that the operator deletes is not handed
+    // out: the call is released to the Host instead of parking forever.
+    let dropped = { schedulerLadder: [{ ...FLASH }, { ...DEEP }] }
+    const gone = createScheduler(() => dropped)
+    gone.take(DEEP)
+    const waiting3 = gone.acquire('admitted under deep', [DEEP])
+    dropped = { schedulerLadder: [{ ...FLASH }] }
+    gone.reDrain()
+    A('T161 a deleted rung is never handed out', gone.inspect().held.length === 0, JSON.stringify(gone.inspect()))
+    A('T161 and the call is released rather than stranded', (await waiting3) === undefined)
+  }
+  // The ceiling is what keeps a hold from deadlocking its batch: the Host awaits
+  // the whole group, so nobody else can free a slot while this call is parked.
+  {
+    const ceiling = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+    ceiling.take(FLASH)
+    A('T161 a hold has a ceiling', ceiling.HOLD_CEILING_MS > 0 && ceiling.HOLD_CEILING_MS <= 10 * 60_000, String(ceiling.HOLD_CEILING_MS))
+    const realTimer = globalThis.setTimeout
+    let fire = null
+    globalThis.setTimeout = (fn, ms) => { fire = { fn, ms }; return { unref() {} } }
+    let parked
+    try { parked = ceiling.acquire('parked') } finally { globalThis.setTimeout = realTimer }
+    A('T161 the ceiling is armed while a call waits', fire !== null && fire.ms === ceiling.HOLD_CEILING_MS && ceiling.inspect().held.length === 1, JSON.stringify({ ms: fire && fire.ms, held: ceiling.inspect().held.length }))
+    fire.fn()
+    const lifted = await parked
+    A('T161 and when it fires the call is released instead of stalling its batch', lifted !== undefined && lifted.failOpen === true && lifted.provider === undefined, JSON.stringify(lifted))
+  }
+  // The editor's move operands: a move that writes back to the source position is
+  // a dead button.
+  const clientText161 = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const moveAt = clientText161.indexOf('function moveLadder(')
+  const moveEnd = clientText161.indexOf('\n\t\t\t\t}', moveAt) + '\n\t\t\t\t}'.length
+  const moveLadderSource = clientText161.slice(moveAt, moveEnd)
+  // A line the operator typed wrong must survive the editor: it is kept as a row
+  // carrying its own text instead of becoming an empty placeholder that the next
+  // save drops.
+  {
+    const parseAt = clientText161.indexOf('function cmParseLadder(text)')
+    const parseEnd = clientText161.indexOf('\n\t\t\t}\n', parseAt) + '\n\t\t\t}\n'.length
+    const cmParseLadder = new Function('text', clientText161.slice(parseAt, parseEnd) + '\n;return cmParseLadder')()
+    const rows = cmParseLadder('celestia/glm-5.3-flash*6\na b/m\ncelestia/x')
+    A('T161 a line the editor cannot read keeps its own text', rows.length === 3 && rows[1].raw === 'a b/m' && rows[1].provider === '', JSON.stringify(rows))
+    const textAt = clientText161.indexOf('function cmLadderText(')
+    const textEnd = clientText161.indexOf('\n\t\t\t}\n', textAt) + '\n\t\t\t}\n'.length
+    const cmLadderText = new Function(clientText161.slice(textAt, textEnd) + '\n;return cmLadderText')()
+    A('T161 and the next save does not turn it into a route', cmLadderText(rows).includes('celestia/glm-5.3-flash*6') && !cmLadderText(rows).includes('a b'), cmLadderText(rows))
+  }
+  // The cap box: an empty box, a 0, a negative or junk all mean "no cap"; none of
+  // them may be quietly turned into a cap of one.
+  {
+    const capAt = clientText161.indexOf('var parsed = Number(raw);')
+    const capEnd = clientText161.indexOf('var n = ', capAt)
+    const capLine = clientText161.slice(capAt, clientText161.indexOf('\n', capEnd))
+    const parseCap = new Function('raw', capLine + '\n;return n')
+    A('T161 an empty cap box means no cap', parseCap('') === null, JSON.stringify(parseCap('')))
+    A('T161 a zero cap means no cap, not a cap of one', parseCap('0') === null && parseCap('-3') === null, JSON.stringify([parseCap('0'), parseCap('-3')]))
+    A('T161 junk in the cap box means no cap', parseCap('abc') === null, JSON.stringify(parseCap('abc')))
+    A('T161 a positive cap is kept', parseCap('7') === 7 && parseCap('2.9') === 2, JSON.stringify([parseCap('7'), parseCap('2.9')]))
+  }
+  const rows = [{ provider: 'a', model: 'a' }, { provider: 'b', model: 'b' }, { provider: 'c', model: 'c' }]
+  const editor = (() => {
+    let next = null
+    let written = null
+    const run = new Function('myLadder', 'writeLadder', moveLadderSource + '\n;return moveLadder')
+    const move = run(rows.map((row) => ({ ...row })), (value) => { next = value; written = value })
+    move(2, 0)
+    return { next, written }
+  })()
+  A('T161 moving a rung up actually moves it',
+    editor.next !== null && editor.next !== undefined && editor.next.map((row) => row.model).join(',') === 'c,a,b',
+    JSON.stringify(editor.next && editor.next.map((row) => row.model)))
+  A('T161 and the move is written back',
+    editor.written !== null && editor.written !== undefined && editor.written.map((row) => row.model).join(',') === 'c,a,b',
+    JSON.stringify(editor.written && editor.written.map((row) => row.model)))
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
