@@ -6671,7 +6671,7 @@ function firstDifference(actual, expected) {
     return match[1].toLowerCase() + match[2] + '=' + match[3].trim().replace(/^["']|["']$/g, '')
   }
   const canonHeader = (text) => {
-    let flat = text.trim().replace(/\s+/g, ' ')
+    let flat = text.trim()
     // :is() is the same selector at the same specificity; :where() is not, and stays spelled out.
     for (;;) {
       const next = flat.replace(/:is\(([^()]*)\)/g, '$1')
@@ -6685,14 +6685,18 @@ function firstDifference(actual, expected) {
         ? '@media (max-width: 1023px)'
         : '@media ' + condition
     }
-    if (flat.startsWith('@')) return flat.toLowerCase()
-    // Type selectors, attribute names and pseudo-classes ignore case; attribute values keep theirs.
+    if (flat.startsWith('@')) return flat.replace(/\s+/g, ' ').toLowerCase()
+    // Shielded before anything else, because they keep both their case and their
+    // spacing: attribute selectors (the value verbatim), class names and ids.
+    // Type selectors, attribute names and pseudo-class names ignore case.
     const values = []
-    const shielded = flat.replace(/\[([^\]]*)\]/g, (_match, inner) => { values.push(canonAttribute(inner)); return '[§' + (values.length - 1) + ']' })
-      .toLowerCase()
-    return splitTop(shielded).map((member) => member.trim()
-      .replace(/\[§(\d+)\]/g, (_match, index) => '[' + values[Number(index)] + ']')
-      .replace(/\s*([>+~])\s*/g, ' $1 ')).join(', ')
+    const shield = (pattern, canon) => flat.replace(pattern, (_match, inner) => { values.push(canon(inner)); return '§' + (values.length - 1) + '§' })
+    flat = shield(/\[([^\]]*)\]/g, (inner) => '[' + canonAttribute(inner) + ']')
+    flat = shield(/\.([-\w]+)/g, (name) => '.' + name)
+    flat = shield(/#([-\w]+)/g, (name) => '#' + name)
+    flat = flat.replace(/\s+/g, ' ').toLowerCase().replace(/\s*([>+~])\s*/g, ' $1 ')
+    const unshield = (member) => member.replace(/§(\d+)§/g, (_match, index) => values[Number(index)])
+    return splitTop(flat).map((member) => unshield(member.trim())).join(', ')
   }
   const canonDeclarations = (text) => {
     const out = []
