@@ -4027,6 +4027,11 @@ function mfxTr(hans, hant, en) {
 				var noticePair = React.useState(function () { return { text: "", warn: false }; });
 				var notice = noticePair[0];
 				var setNotice = noticePair[1];
+				// True while a cap is being typed and has not been written back yet.
+				// The namespace mirror below re-reads the host every few seconds and
+				// would otherwise roll a half-typed number back without a word — the
+				// same guard the lane editor keeps in cmLocalOnly.
+				var ladderDirty = React.useRef(false);
 
 				// The namespace mirror lands a few seconds after mount (the first
 				// describe() is async). Re-read on every arrival so a page opened
@@ -4038,6 +4043,7 @@ function mfxTr(hans, hant, en) {
 						var enabled = cmField("conversationModeEnabled", true) !== false;
 						var mode = cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback";
 						var ladderRows = cmParseLadder(cmReadLadder());
+						if (ladderDirty.current) return;
 						setMyLadder(function (prev) {
 							var same = ladderRows.length === prev.length
 								&& ladderRows.every(function (row, i) {
@@ -5041,9 +5047,10 @@ function mfxTr(hans, hant, en) {
 								var next = myLadder.slice();
 								var n = raw === "" ? null : Math.max(1, Math.floor(Number(raw)));
 								next[index] = { provider: row.provider, model: row.model, limit: Number.isFinite(n) ? n : null };
+								ladderDirty.current = true;
 								setMyLadder(next);
 							},
-							onBlur: function () { void writeLadder(myLadder); },
+							onBlur: function () { ladderDirty.current = false; void writeLadder(myLadder); },
 						}),
 						h("span", { style: { flex: "none", display: "inline-flex", gap: "4px" } },
 							h(kit.Button, {

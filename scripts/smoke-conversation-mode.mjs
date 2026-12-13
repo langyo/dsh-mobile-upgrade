@@ -7570,6 +7570,104 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     'the listeners used to outlive a re-mounted body, so capacity doubled')
 }
 
+
+// T160: THE HOST HALF, EXECUTED. The wiring is sliced out of lib/index.js and run
+// against a fake cordis context, so the hook, the event pairing, the state tool
+// and the disposer are driven rather than grepped.
+{
+  const hostSrc160 = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const { createScheduler, eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const a160 = hostSrc160.indexOf('  /** Malformed ladder texts already reported')
+  const b160 = hostSrc160.indexOf('  // ---- subagent model scheduler', a160)
+  const c160 = hostSrc160.indexOf('  let scheduler = null')
+  const d160 = hostSrc160.indexOf("  }, 'agent-scheduler.tool')\n") + "  }, 'agent-scheduler.tool')\n".length
+  A('T160 the host wiring is a block this test can run', a160 > 0 && b160 > a160 && c160 > b160 && d160 > c160)
+  const boot160 = (ladderText, enabled = true) => {
+    const handlers = {}
+    const registered = []
+    const records = []
+    const disposers = []
+    const policy = new Map()
+    const agents = new Map()
+    const services = {
+      subagents: { registerProvider() {}, getProvider() { return undefined } },
+      tools: { register: (definition) => registered.push(definition), executable: () => ({ parameters: { properties: { provider: {}, model: {} } } }) },
+      sessionProjections: { stateOf: (session) => policy.get(session) },
+      agents: { get: (id) => agents.get(id) },
+    }
+    const scopedFor = (deps) => ({
+      get: (name) => services[name],
+      on: (event, handler) => { (handlers[event] = handlers[event] || []).push(handler) },
+      effect: () => {},
+    })
+    const ctx = { get: (name) => services[name], on: () => {}, inject: (deps, fn) => { const value = fn(scopedFor(deps)); if (typeof value === 'function') disposers.push(value); return value } }
+    const logger = { warn() {}, info() {} }
+    const hostRequire = () => ({ appendPluginRecord: (session, type, data) => records.push({ session, type, data }) })
+    const config = { schedulerEnabled: enabled, schedulerLadder: ladderText }
+    const api = new Function('ctx', 'logger', 'hostRequire', 'createScheduler', 'eligibleRungs', 'readPluginConfig',
+      hostSrc160.slice(a160, b160) + '\n' + hostSrc160.slice(c160, d160) + '\n;return { state: () => readSchedulerState && readSchedulerState() }')(ctx, logger, hostRequire, createScheduler, eligibleRungs, () => config)
+    const pre = () => handlers['tools/pre-execute'] || []
+    const call = async (over = {}) => {
+      const exec = { name: 'subagent', arguments: { description: 'work', prompt: 'p' }, agent: { session: over.session || {} }, signal: over.signal || new AbortController().signal, toolSet: undefined }
+      if (over.explicit) exec.arguments.model = 'deepseek-v4.1-flash-1017', exec.arguments.provider = 'celestia'
+      if (over.fork) exec.name = 'subagent_fork'
+      let passed = 0
+      for (const hook of pre()) await hook(exec, () => { passed += 1 })
+      return { exec, passed }
+    }
+    const start = (runId, route) => { agents.set(runId, { model: { current: () => route } }); for (const h of handlers['subagent/start'] || []) h({ runId, id: runId }) }
+    const end = (runId) => { for (const h of handlers['subagent/end'] || []) h({ runId }) }
+    return { api, handlers, registered, records, disposers, policy, call, start, end }
+  }
+  const FLASH = { provider: 'celestia', model: 'glm-5.3-flash' }
+  const DEEP = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017' }
+  const LADDER = 'celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017'
+  const S1 = {}
+  const S2 = {}
+  const NOPOL = {}
+  const world = boot160(LADDER)
+  world.policy.set(S1, [FLASH, DEEP])
+  const first = await world.call({ session: S1 })
+  A('T160 the first delegation is stamped with the top rung', first.exec.arguments.model === 'glm-5.3-flash' && first.passed === 1, JSON.stringify(first.exec.arguments))
+  const second = await world.call({ session: S1 })
+  A('T160 the next delegation spills to the second rung while the first slot is taken', second.exec.arguments.model === 'deepseek-v4.1-flash-1017', JSON.stringify(second.exec.arguments))
+  world.start('r1', FLASH)
+  A('T160 a started child is recorded on the rung it runs on', world.records.length === 1 && world.records[0].data.model === 'glm-5.3-flash' && world.records[0].data.via === 'ladder', JSON.stringify(world.records))
+  world.end('r1')
+  const third = await world.call({ session: S1 })
+  A('T160 an ended child frees its slot', third.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(third.exec.arguments))
+  const bare = await world.call({ session: NOPOL })
+  A('T160 a session without a recorded policy is left alone', bare.exec.arguments.model === undefined && bare.passed === 1)
+  const explicit = await world.call({ session: S1, explicit: true })
+  A('T160 an explicit route is the caller\'s choice', explicit.exec.arguments.model === 'deepseek-v4.1-flash-1017' && explicit.exec.arguments.provider === 'celestia')
+  const fork = await world.call({ session: S1, fork: true })
+  A('T160 a fork is never routed', fork.exec.arguments.model === undefined)
+  const nestedSession = { header: { origin: 'subagent' } }
+  world.policy.set(nestedSession, [FLASH])
+  await world.call({ session: S1 })
+  const nested = await world.call({ session: nestedSession })
+  A('T160 a nested delegation takes a rung without queueing even when the ladder is full', nested.exec.arguments.model === 'glm-5.3-flash')
+  world.end('r1')
+  // a closed ladder: the slot is taken, the next call holds, Stop releases it
+  const closed = boot160('celestia/glm-5.3-flash*1')
+  closed.policy.set(S2, [FLASH])
+  await closed.call({ session: S2 })
+  closed.start('a', FLASH)
+  const controller = new AbortController()
+  const heldPromise = closed.call({ session: S2, signal: controller.signal })
+  const tool = closed.registered.find((definition) => definition.name === 'agent_scheduler_state')
+  A('T160 the parent agent can read the hold through a tool', tool !== undefined, JSON.stringify(closed.registered.map((definition) => definition.name)))
+  const whileHeld = tool.execute()
+  A('T160 the state shows the held delegation and the full rung', whileHeld.held.length === 1 && whileHeld.ladder[0].live === 1 && whileHeld.admitsMore === false, JSON.stringify(whileHeld))
+  controller.abort()
+  const released = await heldPromise
+  A('T160 Stop releases a held delegation without stamping a route', released.passed === 1 && released.exec.arguments.model === undefined, JSON.stringify(released.exec.arguments))
+  for (const dispose of closed.disposers) dispose()
+  let threw = false
+  try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
+  A('T160 a retired engine takes the state tool with it', threw)
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
