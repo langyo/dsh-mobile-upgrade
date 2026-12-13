@@ -7647,8 +7647,20 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
         try { handler(payload) } catch (error) { A('T160 the ' + event + ' listener must not throw', false, String(error).slice(0, 120)) }
       }
     }
-    // The Host's start event carries the child's session; the pairing reads it.
-    const start = (runId, route, session = undefined) => { agents.set(runId, { model: { current: () => route } }); emit('subagent/start', { runId, id: runId, session }) }
+    // The Host's start payload is `runInfo()`: runId, provider, parentSessionId,
+    // id, local — no Session object. A reserving session is an object whose
+    // header carries an id, the way the Host's Session does.
+    let nextId = 0
+    const sessionOf = (session) => {
+      if (session === undefined) return undefined
+      if (session.header === undefined) session.header = { id: 'parent-' + (nextId += 1) }
+      agents.set(session.header.id, { session })
+      return session.header.id
+    }
+    const start = (runId, route, session = undefined) => {
+      agents.set(runId, { model: { current: () => route } })
+      emit('subagent/start', { runId, provider: route?.provider, parentSessionId: sessionOf(session), id: runId, local: true })
+    }
     const end = (runId) => { emit('subagent/end', { runId }) }
     return { api, handlers, registered, records, disposers, policy, call, start, end }
   }
@@ -7699,6 +7711,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   // back would let the rung take one more child than its cap. This one has to be
   // driven through the wiring, because the flag is the hook's bookkeeping.
   {
+    const cappedSession = {}
     let clock = 0
     const aging = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017')
     const session = {}
@@ -7712,6 +7725,23 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       const state = aging.api.state()
       A('T161 an unclaimed reservation is flagged stale', state.stale === 1, JSON.stringify(state))
       A('T161 and its slot is not handed back', state.ladder[0].live === 1, JSON.stringify(state.ladder))
+      // A sweep that released would let the next call take the only slot and the
+      // ladder would then be one child over its cap.
+      const capped = boot160('celestia/glm-5.3-flash*1')
+      capped.policy.set(cappedSession, [FLASH])
+      cappedSession.header = { id: 'parent-capped' }
+      let clock2 = 0
+      const stamp2 = Date.now
+      Date.now = () => clock2
+      try {
+        await capped.call({ session: cappedSession })
+        clock2 += 31 * 60_000
+        const controller = new AbortController()
+        const parked = capped.call({ session: cappedSession, signal: controller.signal })
+        A('T161 a stale reservation still holds the only slot', capped.api.state().ladder[0].live === 1 && capped.api.state().held.length === 1, JSON.stringify(capped.api.state()))
+        controller.abort()
+        await parked
+      } finally { Date.now = stamp2 }
     } finally {
       Date.now = stamp
     }
@@ -7812,6 +7842,27 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     cross.end('child-of-a')
     cross.end('child-of-b')
   }
+  // The pairing must survive the Host's own payload, where the parent is named
+  // by id: two sessions reserving on the SAME rung, children started in the
+  // other order, each record lands in its own session's log.
+  {
+    const same = boot160('celestia/glm-5.3-flash*4')
+    const sessionP = {}
+    const sessionQ = {}
+    same.policy.set(sessionP, [FLASH])
+    same.policy.set(sessionQ, [FLASH])
+    sessionP.header = { id: 'parent-p' }
+    sessionQ.header = { id: 'parent-q' }
+    await same.call({ session: sessionP })
+    await same.call({ session: sessionQ })
+    same.start('child-q', FLASH, sessionQ)
+    same.start('child-p', FLASH, sessionP)
+    const ownerOf = (runId) => { const record = same.records.find((entry) => entry.data.runId === runId); return record === undefined ? 'none' : record.session === sessionP ? 'p' : record.session === sessionQ ? 'q' : 'other' }
+    A('T160 on one rung, each pick record still lands in the session that delegated', ownerOf('child-p') === 'p' && ownerOf('child-q') === 'q', JSON.stringify(same.records.map((record) => [record.data.runId, record.session === sessionP ? 'p' : record.session === sessionQ ? 'q' : 'other'])))
+    same.end('child-p')
+    same.end('child-q')
+    A('T160 and both slots come back', same.api.state().ladder[0].live === 0, JSON.stringify(same.api.state()))
+  }
   // A child this plugin did not route still gets its line, in its own session.
   {
     const foreign = boot160('celestia/glm-5.3-flash*1')
@@ -7907,9 +7958,10 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       // The literal is anchored by index: a character class does not cross the
       // escaped newlines the way a reader expects, and an anchor cannot drift.
       const text = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
-      const at = text.indexOf("schedulerLadder: z.string().default('")
-      const close = at === -1 ? -1 : text.indexOf("')", at + 34)
-      const literal = at === -1 || close === -1 ? null : [, text.slice(at + 34, close)]
+      const anchor = "schedulerLadder: z.string().default('"
+      const at = text.indexOf(anchor)
+      const close = at === -1 ? -1 : text.indexOf("')", at + anchor.length)
+      const literal = at === -1 || close === -1 ? null : [, text.slice(at + anchor.length, close)]
       A('T161 the default ladder is written as a plain string literal', literal !== null, String(error).slice(0, 80))
       shipped = literal === null ? null : literal[1].replace(/\\n/g, '\n')
     }
@@ -7929,6 +7981,11 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       used.set(route.model, (used.get(route.model) || 0) + 1)
     }
     A('T161 all three default rungs are reachable', used.size === 3 && used.get('sensenova-6.8-flash') !== undefined, JSON.stringify([...used]))
+    A('T161 the default ladder starts on the flash model the operator asked for',
+      rungs[0]?.provider === 'celestia' && rungs[0]?.model === 'glm-5.3-flash' && rungs[0]?.limit === 6
+        && rungs[1]?.provider === 'celestia' && rungs[1]?.model === 'deepseek-v4.1-flash-1017'
+        && rungs[2]?.model === 'sensenova-6.8-flash',
+      JSON.stringify(rungs))
   }
   // The editor's move operands: a move that writes back to the source position is
   // a dead button.
@@ -7936,6 +7993,18 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   const moveAt = clientText161.indexOf('function moveLadder(')
   const moveEnd = clientText161.indexOf('\n\t\t\t\t}', moveAt) + '\n\t\t\t\t}'.length
   const moveLadderSource = clientText161.slice(moveAt, moveEnd)
+  // The cap box: an empty box, a 0, a negative or junk all mean "no cap"; none of
+  // them may be quietly turned into a cap of one.
+  {
+    const capAt = clientText161.indexOf('var parsed = Number(raw);')
+    const capEnd = clientText161.indexOf('var n = ', capAt)
+    const capLine = clientText161.slice(capAt, clientText161.indexOf('\n', capEnd))
+    const parseCap = new Function('raw', capLine + '\n;return n')
+    A('T161 an empty cap box means no cap', parseCap('') === null, JSON.stringify(parseCap('')))
+    A('T161 a zero cap means no cap, not a cap of one', parseCap('0') === null && parseCap('-3') === null, JSON.stringify([parseCap('0'), parseCap('-3')]))
+    A('T161 junk in the cap box means no cap', parseCap('abc') === null, JSON.stringify(parseCap('abc')))
+    A('T161 a positive cap is kept', parseCap('7') === 7 && parseCap('2.9') === 2, JSON.stringify([parseCap('7'), parseCap('2.9')]))
+  }
   const rows = [{ provider: 'a', model: 'a' }, { provider: 'b', model: 'b' }, { provider: 'c', model: 'c' }]
   const editor = (() => {
     let next = null
