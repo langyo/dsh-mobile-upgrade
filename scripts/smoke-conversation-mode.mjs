@@ -7783,7 +7783,8 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     blind.policy.set(session, [FLASH])
     await blind.call({ session })
     // The reservation for the granted call is still pending here.
-    blind.start('unknown-route', undefined)
+    blind.start('unknown-route', undefined, session)
+    A('T160 a child whose route cannot be read still leaves a pick line', blind.records.length === 1 && blind.records[0].data.via === 'ladder-unverified' && blind.records[0].data.runId === 'unknown-route', JSON.stringify(blind.records))
     blind.end('unknown-route')
     A('T160 a child with no readable route is paired without throwing', blind.api.state().ladder[0].live === 0, JSON.stringify(blind.api.state()))
     const again = await blind.call({ session })
@@ -7827,13 +7828,31 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   {
     const started = boot160('celestia/glm-5.3-flash*1')
     const session = {}
+    session.header = { id: 'parent-started' }
     started.policy.set(session, [FLASH])
-    await started.call({ session })
+    const first = await started.call({ session })
     started.start('ran', { provider: 'celestia', model: 'glm-5.3-flash' }, session)
-    const exec = { name: 'subagent', callId: 'x' }
-    for (const handler of started.handlers['tools/result'] || []) handler(exec, { isError: true, error: { info: { code: 'ABORTED' } } })
+    // The started child still holds the rung; results for OTHER calls must not
+    // touch it, and a result for the real reservation must not hand back a slot
+    // a started child still holds.
+    const stranger = { name: 'subagent', callId: 'somebody-else' }
+    for (const handler of started.handlers['tools/result'] || []) handler(stranger, { isError: true, error: { info: { code: 'ABORTED' } } })
+    A('T160 a result for a call that never reserved anything frees no slot', started.api.state().ladder[0].live === 1, JSON.stringify(started.api.state()))
+    for (const handler of started.handlers['tools/result'] || []) handler(first.exec, { isError: true, error: { info: { code: 'ABORTED' } } })
     A('T160 a result for a child that started does not hand its slot back early', started.api.state().ladder[0].live === 1, JSON.stringify(started.api.state()))
-    started.end('ran')
+    // ...and the identity check is real: a release that takes the oldest pending
+    // entry instead of the matching exec is caught by a second reservation.
+    const secondSession = {}
+    secondSession.header = { id: 'parent-second' }
+    const second = boot160('celestia/glm-5.3-flash*2')
+    second.policy.set(secondSession, [FLASH])
+    const resA = await second.call({ session: secondSession })
+    const resB = await second.call({ session: secondSession })
+    void resB
+    for (const handler of second.handlers['tools/result'] || []) handler({ name: 'subagent', callId: 'not-reserved' }, { isError: true })
+    A('T160 a stranger result leaves both reservations alone', second.api.state().ladder[0].live === 2, JSON.stringify(second.api.state()))
+    for (const handler of second.handlers['tools/result'] || []) handler(resA.exec, { isError: true })
+    A('T160 and the matching result frees exactly its own reservation', second.api.state().ladder[0].live === 1, JSON.stringify(second.api.state()))
   }
   // Two sessions delegating on the same rung: a child is paired with the
   // reservation its OWN session made, never with the oldest one, so the record
