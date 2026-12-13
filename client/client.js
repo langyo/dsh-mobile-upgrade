@@ -2317,8 +2317,8 @@ function mfxTr(hans, hant, en) {
 				// clips it at a realistic depth; it squeezes every crumb down to the width
 				// of its text, so on a deep lineage the session you are standing on
 				// becomes an unreadable ellipsis. Keeping that one at its natural width is
-				// the fix: the row still fits until roughly a hundred ancestors (about a
-				// hundred at 1180px, more on a wider screen), so the ancestors stay in the
+				// the fix: the row still fits until a few dozen ancestors (about thirty at
+				// 1180px, more on a wider screen), so the ancestors stay in the
 				// row and the Host keeps compressing them. Only past that does the row
 				// overflow, and the scroll below is the fallback for that case: the row
 				// opens on the current session, never on the root. Below 1024px this row
