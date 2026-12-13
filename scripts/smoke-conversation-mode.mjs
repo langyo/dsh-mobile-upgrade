@@ -7726,7 +7726,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const controller = new AbortController()
     const parked = held.call({ session, signal: controller.signal })
     const lines = held.records.filter((record) => record.type === 'plugin:agent-scheduler/held')
-    A('T160 a hold is written down in the session it belongs to', lines.length === 1 && lines[0].data.model === 'glm-5.3-flash' && lines[0].data.runId === undefined, JSON.stringify(held.records))
+    A('T160 a hold is written down in the session it belongs to', lines.length === 1 && lines[0].data.via === 'held' && lines[0].data.model === undefined && lines[0].data.runId === undefined, JSON.stringify(held.records))
     controller.abort()
     await parked
   }
@@ -7761,6 +7761,34 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       recorded.length === 1 && recorded[0].session === secondSession,
       JSON.stringify(recorded.map((record) => ({ type: record.type, model: record.data.model }))))
     pairing.end('child-deep')
+  }
+  // A downstream pre-execute listener that THROWS sends the call down the
+  // pipeline's `final-result` path, which never reaches post-execute; the slot
+  // has to come back through the result observation instead, or a capped
+  // ladder stays full for the rest of the process.
+  {
+    const leaking = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    leaking.policy.set(session, [FLASH])
+    const first = await leaking.call({ session })
+    // The pipeline's own result channel: a body that never started errors out.
+    for (const handler of leaking.handlers['tools/result'] || []) handler(first.exec, { isError: true, error: { info: { code: 'ABORTED_BEFORE_DISPATCH' } } })
+    A('T160 a call that never reached its body gives its slot back', leaking.api.state().ladder[0].live === 0, JSON.stringify(leaking.api.state()))
+    const second = await leaking.call({ session })
+    A('T160 and the next delegation is routed again instead of holding forever', second.exec.arguments.model === 'glm-5.3-flash', JSON.stringify(second.exec.arguments))
+  }
+  // A body that DID start and then failed is the post-execute path's job, and
+  // must not be released twice.
+  {
+    const started = boot160('celestia/glm-5.3-flash*1')
+    const session = {}
+    started.policy.set(session, [FLASH])
+    await started.call({ session })
+    started.start('ran', { provider: 'celestia', model: 'glm-5.3-flash' })
+    const exec = { name: 'subagent', callId: 'x' }
+    for (const handler of started.handlers['tools/result'] || []) handler(exec, { isError: true, error: { info: { code: 'ABORTED' } } })
+    A('T160 a result for a child that started does not hand its slot back early', started.api.state().ladder[0].live === 1, JSON.stringify(started.api.state()))
+    started.end('ran')
   }
   for (const dispose of closed.disposers) dispose()
   let threw = false
