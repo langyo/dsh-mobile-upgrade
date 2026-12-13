@@ -6572,6 +6572,669 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     'four hot routes + engine delegations present in lib/index.js')
 }
 
+function firstDifference(actual, expected) {
+  const limit = Math.min(actual.length, expected.length)
+  let index = 0
+  while (index < limit && actual[index] === expected[index]) index += 1
+  return JSON.stringify({ at: index, actual: actual.slice(Math.max(0, index - 60), index + 60), expected: expected.slice(Math.max(0, index - 60), index + 60) })
+}
+
+// T151: the header's crumbs row SCROLLS instead of clipping, and OPENS ON the
+// current session. A deep lineage (root › … › current) used to overflow and
+// hide the session the operator is standing on: the Host's .crumbs is
+// overflow:hidden and its parent is overflow:clip, so there is no scroll
+// container to inherit.
+//
+// What this block defends, and how:
+//   * the stylesheet is EVALUATED, so a rule that survives only as a `//`
+//     comment is gone, and a CSS /* */ comment is stripped as text;
+//   * the narrow-screen block is found by BRACE MATCHING, so a rule appended
+//     AFTER it is a top-level rule, not a narrow-screen one;
+//   * the stylesheet is PINNED to a canonical text, so any change to what the
+//     rules say or target — however it is spelled — has to be made here on
+//     purpose; only what CSS itself treats as the same thing is normalised;
+//   * the row must not end up hidden, which is the "stop scrolling by removing
+//     the row" regression;
+//   * every crumbs selector must carry the header scope, so the slash menu's
+//     nav._crumbs keeps its own wrapping row;
+//   * the scroll pin is EXECUTED against fake rows, because a substring match
+//     cannot tell a live assignment from one that is commented out, short
+//     circuited, or missing its reader-position guard.
+{
+  const clientSrc = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  // Statement-level wiring is checked on comment-stripped source so a `//` in
+  // front of a line cannot keep the string alive.
+  const codeOnly = clientSrc.replace(/^[ \t]*\/\/.*$/gm, '')
+  // The same string value whether the source spelled it with single or double
+  // quotes: only the characters inside the quotes are the contract.
+  const codeFlat = codeOnly.replace(/\\"/g, '"')
+  const open = 'hstyle.textContent = ['
+  const from = clientSrc.indexOf(open)
+  const to = clientSrc.indexOf('].join("\\n")', from)
+  A('T151 the header style is a literal list this test can evaluate', from !== -1 && to > from,
+    'a grep cannot tell a rule from a comment, nor which block a rule sits in')
+  // CSS comments are text: a rule inside /* */ never applies.
+  // Spelling is not identity: attribute-value quotes, spaces around the
+  // attribute operator and around an important flag are CSS syntax, not meaning.
+  const spell = (text) => text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/!\s+important/g, '!important')
+    // spaces around an attribute operator or after its equals sign are not meaning
+    .replace(/\[\s*([a-z-]+)\s*([*^$|]?)\s*=\s*/gi, '[$1$2=')
+    .replace(/=\s*'([^']*)'/g, '="$1"')
+    .replace(/\[([a-z-]+)([*^$|]?)=([^"'\]\s]+)\]/gi, '[$1$2="$3"]')
+  const css = spell(new Function('return ' + clientSrc.slice(from + open.length - 1, to + 1))().join('\n'))
+  // Quotes, runs of whitespace and letter case are spelling, not meaning.
+  const normal = (text) => text.replace(/["']/g, '').replace(/\s+/g, ' ').toLowerCase()
+  const matchBrace = (text, brace) => {
+    let depth = 0
+    for (let index = brace; index < text.length; index += 1) {
+      if (text[index] === '{') depth += 1
+      else if (text[index] === '}') { depth -= 1; if (depth === 0) return index }
+    }
+    return -1
+  }
+  // Any media condition that narrows at 1023px, however it is qualified or cased.
+  const mediaHit = css.match(/@media[^{]*?\([^{}]*max-width\s*:\s*1023px[^{}]*\)/i)
+  const mediaAt = mediaHit === null ? -1 : mediaHit.index
+  const mediaOpen = mediaAt === -1 ? -1 : css.indexOf('{', mediaAt)
+  const mediaEnd = mediaOpen === -1 ? -1 : matchBrace(css, mediaOpen)
+  A('T151 the header style has one narrow-screen block', mediaAt > 0 && mediaEnd > mediaOpen,
+    'the block boundaries are what splits "wide" from "narrow"')
+  const CRUMBS = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]'
+  // The stylesheet is PINNED, not modelled. Four rules are all this feature
+  // ships, so the honest guard is a canonical text they must equal: any change
+  // to what the rules say or target — however it is spelled — has to be made
+  // here on purpose. Only what CSS itself treats as the same thing is normalised
+  // away first: quotes, whitespace, the case of type selectors and attribute
+  // NAMES (attribute values keep their case — they match it), :is() wrapping,
+  // declaration order, and the one shorthand. Not normalised, because they
+  // change behaviour: a :where() wrapper, a media condition other than the
+  // narrow-screen one, and the !important flag.
+  const splitTop = (text) => {
+    const out = []
+    let depth = 0
+    let start = 0
+    for (let index = 0; index < text.length; index += 1) {
+      const char = text[index]
+      if (char === '(') depth += 1
+      else if (char === ')') depth -= 1
+      else if (char === ',' && depth === 0) { out.push(text.slice(start, index)); start = index + 1 }
+    }
+    out.push(text.slice(start))
+    return out.map((part) => part.trim()).filter((part) => part !== '')
+  }
+  const canonAttribute = (inner) => {
+    // An attribute's name is case-insensitive; its value is not.
+    const match = /^([\w-]+)\s*([*^$|~]?)\s*=\s*([\s\S]*)$/.exec(inner.trim())
+    if (match === null) return inner.trim().toLowerCase()
+    // The quotes around a value are spelling; the characters inside are not.
+    return match[1].toLowerCase() + match[2] + '=' + match[3].trim().replace(/^["']|["']$/g, '')
+  }
+  const canonHeader = (text) => {
+    let flat = text.trim()
+    // :is() is the same selector at the same specificity; :where() is not, and stays spelled out.
+    for (;;) {
+      const next = flat.replace(/:is\(([^()]*)\)/g, '$1')
+      if (next === flat) break
+      flat = next
+    }
+    if (/^@media/i.test(flat)) {
+      // Only the bare narrow-screen condition, optionally qualified by screen, is the same condition.
+      const condition = flat.replace(/^@media\s+/i, '').trim().toLowerCase()
+      return condition === '(max-width: 1023px)' || condition === 'screen and (max-width: 1023px)'
+        ? '@media (max-width: 1023px)'
+        : '@media ' + condition
+    }
+    if (flat.startsWith('@')) return flat.replace(/\s+/g, ' ').toLowerCase()
+    // Shielded before anything else, because they keep both their case and their
+    // spacing: attribute selectors (the value verbatim), class names and ids.
+    // Type selectors, attribute names and pseudo-class names ignore case.
+    const values = []
+    const shield = (pattern, canon) => flat.replace(pattern, (_match, inner) => { values.push(canon(inner)); return '§' + (values.length - 1) + '§' })
+    flat = shield(/\[([^\]]*)\]/g, (inner) => '[' + canonAttribute(inner) + ']')
+    flat = shield(/\.([-\w]+)/g, (name) => '.' + name)
+    flat = shield(/#([-\w]+)/g, (name) => '#' + name)
+    flat = flat.replace(/\s+/g, ' ').toLowerCase().replace(/\s*([>+~])\s*/g, ' $1 ')
+    const unshield = (member) => member.replace(/§(\d+)§/g, (_match, index) => values[Number(index)])
+    return splitTop(flat).map((member) => unshield(member.trim())).join(', ')
+  }
+  const canonDeclarations = (text) => {
+    const out = []
+    for (const raw of text.split(';')) {
+      let entry = normal(raw).trim()
+      if (entry === '') continue
+      // The shorthand and the x longhand are the same promise for this row; the
+      // y axis is not part of the contract.
+      if (entry.startsWith('overscroll-behavior:')) entry = 'overscroll-behavior-x: ' + entry.slice('overscroll-behavior:'.length).trim()
+      out.push(entry)
+    }
+    return out.sort().join('; ')
+  }
+  const canonBody = (start, end) => {
+    const inner = css.slice(start, end)
+    if (!inner.includes('{')) return canonDeclarations(inner)
+    const out = []
+    let at = start
+    for (;;) {
+      const open = css.indexOf('{', at)
+      if (open === -1 || open >= end) break
+      const close = matchBrace(css, open)
+      out.push(canonHeader(css.slice(at, open)) + ' { ' + canonBody(open + 1, close) + ' }')
+      at = close + 1
+    }
+    return out.join('\n')
+  }
+  const PINNED_STYLESHEET = `header[data-window-drag] nav[class*=_crumbs][aria-label] { min-width: 0 !important; overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label] [class*=_crumb] { white-space: nowrap !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important }
+@media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { display: none !important }
+[class*=_headerActions] { flex: 1 1 auto !important; min-width: 0 !important }
+[data-slot=conversation.session.header.actions] > *:not([data-mfx-collector]) { display: none !important }
+[class*=_headerUtilities] { display: none !important }
+[class*=_tabs] { overflow-x: auto !important; scrollbar-width: none !important }
+[class*=_tabs]::-webkit-scrollbar { display: none !important }
+@container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`
+  const canonical = canonBody(0, css.length)
+  A('T151 the stylesheet is exactly the four pinned rules',
+    canonical === PINNED_STYLESHEET,
+    canonical === PINNED_STYLESHEET ? '' : 'first difference near: ' + firstDifference(canonical, PINNED_STYLESHEET))
+  const selectorsOf = (text) => text.split('\n').map((line) => line.slice(0, line.indexOf(' { '))).filter((line) => !line.startsWith('@'))
+  A('T151 every selector that touches a crumb sits under the header scope',
+    selectorsOf(canonical).filter((line) => /crumb/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
+    JSON.stringify(selectorsOf(canonical).filter((line) => /crumb/.test(line))))
+  const widePart = canonical.slice(0, canonical.indexOf('@media'))
+  A('T151 the pinned row scrolls, opens on the current session, and hides only when narrow',
+    widePart.includes('overflow-x: auto') && widePart.includes('scrollbar-width: none') && widePart.includes('> :last-child')
+      && canonical.slice(canonical.indexOf('@media')).includes('display: none'),
+    widePart)
+  // ---- the scroll pin, executed
+  const pinSource = (() => {
+    const at = clientSrc.indexOf('function pinHeaderCrumbs(')
+    if (at === -1) return ''
+    const brace = clientSrc.indexOf('{', at)
+    const end = brace === -1 ? -1 : matchBrace(clientSrc, brace)
+    return end === -1 ? '' : clientSrc.slice(at, end + 1)
+  })()
+  A('T151 the scroll pin is a function this test can run', pinSource !== '',
+    'a substring match cannot tell a live assignment from a dead one')
+  const loadPin = (row, pinned, width) => new Function('state', `
+    var headerCrumbs = state.row
+    var headerCrumbPinned = state.pinned
+    var headerCrumbWidth = state.width
+    var MFX_CRUMBS_FOLLOW_SLACK = Number((state.source.match(/MFX_CRUMBS_FOLLOW_SLACK\s*=\s*(\d+(?:\.\d+)?)/) || [])[1])
+    ${pinSource}
+    return { pin: pinHeaderCrumbs, read: function () { return { pinned: headerCrumbPinned, width: headerCrumbWidth, row: headerCrumbs } } }
+  `)({ row, pinned, width, source: clientSrc })
+  // A row that clamps like a browser: `scrollLeft = scrollWidth` and
+  // `scrollLeft = scrollWidth - clientWidth` are then the same position, so an
+  // equivalent rewrite stays green and only a wrong target reddens.
+  const makeRow = (scrollWidth, clientWidth, scrollLeft, isConnected) => {
+    let value = scrollLeft
+    return {
+      isConnected,
+      scrollWidth,
+      clientWidth,
+      get scrollLeft() { return value },
+      set scrollLeft(next) { value = Math.max(0, Math.min(next, this.scrollWidth - this.clientWidth)) },
+      listeners: {},
+      addEventListener(type, callback) { this.listeners[type] = callback },
+    }
+  }
+  const maxOf = (row) => Math.max(0, row.scrollWidth - row.clientWidth)
+  const wideRow = makeRow(600, 300, 0, true)
+  const fresh = loadPin(wideRow, false, 0)
+  fresh.pin('force')
+  A('T151 the row opens on the CURRENT crumb', wideRow.scrollLeft === maxOf(wideRow), JSON.stringify(wideRow.scrollLeft))
+  wideRow.scrollLeft = 120
+  fresh.pin('mutate')
+  A('T151 a reader who scrolled back to an ancestor is not dragged to the end',
+    wideRow.scrollLeft === 120,
+    'the Host retitles crumbs on every list tick, so this would fight the reader constantly')
+  const growing = makeRow(700, 300, 300, true)
+  const follower = loadPin(growing, true, 600)
+  follower.pin('mutate')
+  A('T151 a row that grows while it is following stays on the current crumb',
+    growing.scrollLeft === maxOf(growing), JSON.stringify(growing.scrollLeft))
+  const narrowed = makeRow(700, 200, 250, true)
+  const onResize = loadPin(narrowed, true, 700)
+  onResize.pin('resize')
+  A('T151 a narrowed container re-pins instead of keeping a stale offset',
+    narrowed.scrollLeft === maxOf(narrowed),
+    'collapsing the sidebar or opening the right rail changes this column without touching the row')
+  const detached = makeRow(600, 300, 0, false)
+  const stale = loadPin(detached, true, 0)
+  stale.pin('force')
+  A('T151 a detached row is dropped instead of written to',
+    stale.read().row === null && detached.scrollLeft === 0)
+  // ---- the stylesheet has to REACH the document. Every assertion above reads
+  // the array literal; deleting the append would leave all of them green while
+  // the row clips exactly as before.
+  const styleBlockSource = (() => {
+    const at = clientSrc.indexOf('var hstyle = document.createElement("style")')
+    const end = clientSrc.indexOf('document.head.appendChild(hstyle);')
+    return at === -1 || end === -1 ? '' : clientSrc.slice(at, end + 'document.head.appendChild(hstyle);'.length)
+  })()
+  A('T151 the header style block is a block this test can run', styleBlockSource !== '')
+  const appended = []
+  const styleDocument = {
+    createElement: (tag) => ({ tagName: tag, id: '', textContent: '' }),
+    head: { appendChild: (node) => appended.push(node) },
+  }
+  try {
+    new Function('document', styleBlockSource + '\n; return hstyle;')(styleDocument)
+  } catch (error) {
+    A('T151 the header style block evaluates', false, String(error).slice(0, 120))
+  }
+  A('T151 the stylesheet actually reaches the document head',
+    appended.length === 1 && appended[0].id === 'mfx-header-style',
+    JSON.stringify(appended.map((node) => node.id)))
+  A('T151 the injected stylesheet carries the scoped scrolling rule',
+    appended.length === 1 && normal(spell(appended[0].textContent)).includes('overflow-x: auto')
+      && normal(spell(appended[0].textContent)).includes('header[data-window-drag] nav[class*=_crumbs]'),
+    'the array is only a proposal until it is appended')
+
+  // ---- the whole chain, not just the function: adoption, the 'force' call,
+  // and the two observers. A subtest that injects state cannot notice the call
+  // site being deleted, and a deleted call site leaves the row parked at the
+  // root — the exact symptom this change exists to remove.
+  const wiring = (() => {
+    const at = clientSrc.indexOf('var MFX_CRUMBS_SELECTOR')
+    const tail = clientSrc.indexOf('}).observe(document.body', at)
+    if (at === -1 || tail === -1) return ''
+    // The slice ends where the body observer's own try/catch closes, not at a
+    // call this test also pins: a deleted boot call must fail an assertion, not
+    // cut the block in half.
+    const close = clientSrc.indexOf('} catch (e) {}', tail)
+    if (close === -1) return ''
+    return clientSrc.slice(at, clientSrc.indexOf('\n', close))
+  })()
+  A('T151 the scroll wiring is a block this test can run', wiring !== '')
+  const bootWiring = (holder, rounds = 12, options = {}) => {
+    const infos = []
+    const timers = []
+    const watchers = []
+    const windowListeners = {}
+    const frames = []
+    let clock = 0
+    class FakeMutation {
+      constructor(callback) { this.kind = 'mutation'; this.callback = callback; this.targets = []; watchers.push(this) }
+      observe(target, options) { this.targets.push({ target, options }) }
+      disconnect() { this.disconnected = true }
+    }
+    class FakeResize {
+      constructor(callback) { this.kind = 'resize'; this.callback = callback; this.targets = []; watchers.push(this) }
+      observe(target) { this.targets.push({ target }) }
+      disconnect() { this.disconnected = true }
+    }
+    const body = {}
+    const defaultSlot = {}
+    const doc = {
+      querySelector(selector) {
+        if (selector === 'header[data-window-drag]') return holder.header
+        if (selector.includes('data-slot')) {
+        return selector === 'header[data-window-drag] [data-slot="conversation.session.header.actions"]'
+          ? (holder.slot === undefined ? defaultSlot : holder.slot) : null
+      }
+        if (selector.includes('_crumbs')) {
+          // An unscoped lookup must NOT find the row: the slash menu owns one too.
+          return selector.startsWith('header[data-window-drag]') ? holder.row : null
+        }
+        return null
+      },
+      body,
+    }
+    const api = new Function(
+      'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
+      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, warn: warnMissingCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
+    )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
+      (fn) => {
+        if (options.rafThrows === true) throw new Error('no frames')
+        if (options.queueFrames !== true) { fn(); return 1 }
+        frames.push(fn)
+        return frames.length
+      },
+      {
+        // The requested delay is part of the contract: the clock moves by it.
+        setTimeout: (fn, ms) => timers.push({ fn, ms: Number(ms) || 0 }),
+        addEventListener: (type, callback) => { (windowListeners[type] = windowListeners[type] || []).push(callback) },
+        removeEventListener: (type, callback) => {
+          const list = windowListeners[type] || []
+          const at = list.indexOf(callback)
+          if (at >= 0) list.splice(at, 1)
+        },
+      },
+      { info: (text) => infos.push(text), warn: (text) => infos.push(text), log: (text) => infos.push(text) }, { now: () => clock })
+    let bootError = ''
+    try { api.schedule() } catch (error) { bootError = String(error).slice(0, 120) }
+    const drain = (count = 12) => {
+      for (let round = 0; round < count && timers.length > 0; round += 1) {
+        const job = timers.shift()
+        clock += job.ms
+        job.fn()
+      }
+    }
+    drain(rounds)
+    return { api, infos, watchers, drain, body, windowListeners, frames, timers, bootError }
+  }
+  const holder = { row: makeRow(600, 300, 0, true), header: {} }
+  const mounted = holder.row
+  const live = bootWiring(holder)
+  A('T151 mounting the header parks the row on the current crumb',
+    mounted.scrollLeft === maxOf(mounted),
+    JSON.stringify({ adopted: live.api.state().adopted === mounted, scrollLeft: mounted.scrollLeft, bootError: live.bootError }))
+  A('T151 a mount leaves the row in FOLLOWING state', live.api.state().pinned === true,
+    'otherwise the first crumb that grows stops the row from following')
+  const resizeWatcher = live.watchers.filter((entry) => entry.kind === 'resize')[0]
+  const navWatcher = live.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === mounted))[0]
+  A('T151 the container watcher is actually attached to the row',
+    resizeWatcher !== undefined && resizeWatcher.targets.some((entry) => entry.target === mounted),
+    'a constructed observer nobody observes never fires')
+  A('T151 the content watcher carries the characterData and subtree flags',
+    navWatcher !== undefined
+      && navWatcher.targets.some((entry) => entry.target === mounted && entry.options !== null
+        && entry.options.childList === true && entry.options.subtree === true && entry.options.characterData === true),
+    'the title text lives inside the crumb, not directly under the row: without subtree a rename is invisible')
+  mounted.clientWidth = 200
+  resizeWatcher?.callback()
+  A('T151 a container that narrows while following re-pins through its own watcher',
+    mounted.scrollLeft === maxOf(mounted), JSON.stringify({ scrollLeft: mounted.scrollLeft, max: maxOf(mounted) }))
+  mounted.clientWidth = 300
+  mounted.scrollLeft = 100
+  A('T151 the row listens for the reader\'s own scrolling',
+    typeof mounted.listeners.scroll === 'function',
+    'without it the pinned flag only refreshes when the pin itself runs')
+  mounted.listeners.scroll()
+  resizeWatcher?.callback()
+  A('T151 a sidebar toggle after the reader scrolled back does not drag them forward',
+    mounted.scrollLeft === 100,
+    "the pinned flag has to come from the reader's own scrolling, not from the last pin")
+  mounted.scrollWidth = 900
+  navWatcher.callback()
+  A('T151 a crumb that grows after the reader scrolled back does not drag them forward',
+    mounted.scrollLeft === 100, JSON.stringify(mounted.scrollLeft))
+  const hiddenHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const hiddenRun = bootWiring(hiddenHolder)
+  const hiddenRow = hiddenHolder.row
+  const hiddenWatcher = hiddenRun.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === hiddenRow))[0]
+  hiddenRow.clientWidth = 0
+  hiddenRow.scrollWidth = 0
+  hiddenRow.scrollLeft = 0
+  hiddenWatcher.callback()
+  hiddenRow.clientWidth = 300
+  hiddenRow.scrollWidth = 700
+  hiddenRun.watchers.filter((entry) => entry.kind === 'resize')[0]?.callback()
+  A('T151 a row hidden by the narrow breakpoint re-pins when it comes back',
+    hiddenRow.scrollLeft === maxOf(hiddenRow),
+    JSON.stringify({ scrollLeft: hiddenRow.scrollLeft, max: maxOf(hiddenRow) }))
+  // The body watcher exists to re-adopt after the Host remounts the row. That
+  // path has no other trigger, so a body watcher whose callback does nothing
+  // must not pass.
+  const remountHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const remount = bootWiring(remountHolder)
+  const bodyWatcher = remount.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === remount.body))[0]
+  A('T151 the body watcher is observing the document body',
+    bodyWatcher !== undefined,
+    'it is the only trigger that re-adopts a remounted header')
+  remountHolder.row.isConnected = false
+  remountHolder.row = makeRow(900, 300, 0, true)
+  const replacement = remountHolder.row
+  bodyWatcher.callback()
+  A('T151 the body watcher sees nested child-list changes',
+    bodyWatcher.targets.every((entry) => entry.options !== undefined && entry.options.childList === true && entry.options.subtree === true),
+    'the header sits deep inside the app root: without subtree the watcher never fires')
+  A('T151 a remounted row is re-adopted through the body watcher',
+    remount.api.state().adopted === replacement && replacement.scrollLeft === maxOf(replacement),
+    JSON.stringify({ adopted: remount.api.state().adopted === replacement }))
+  const breakpointHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const breakpoint = bootWiring(breakpointHolder)
+  const breakpointRow = breakpointHolder.row
+  breakpointRow.scrollLeft = 100
+  breakpoint.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === breakpointRow))[0].callback()
+  const breakpointResize = breakpoint.watchers.filter((entry) => entry.kind === 'resize')[0]
+  breakpointRow.clientWidth = 0
+  breakpointRow.scrollWidth = 0
+  breakpointRow.scrollLeft = 0
+  breakpointResize?.callback()
+  breakpointRow.clientWidth = 300
+  breakpointRow.scrollWidth = 700
+  breakpointRow.scrollLeft = 100
+  breakpointResize?.callback()
+  A('T151 crossing the narrow-screen breakpoint does not forget where the reader was',
+    breakpointRow.scrollLeft === 100,
+    'a hidden row reports 0 for everything, which reads as "at the end" and drags the reader forward on the way back')
+  const narrowStartHolder = { row: makeRow(0, 0, 0, true), header: {} }
+  const narrowStart = bootWiring(narrowStartHolder)
+  const narrowRow = narrowStartHolder.row
+  narrowRow.clientWidth = 300
+  narrowRow.scrollWidth = 700
+  narrowStart.watchers.filter((entry) => entry.kind === 'resize')[0]?.callback()
+  A('T151 a row that mounts while hidden still opens on the current crumb once laid out',
+    narrowRow.scrollLeft === maxOf(narrowRow), JSON.stringify({ scrollLeft: narrowRow.scrollLeft, max: maxOf(narrowRow) }))
+  const spent = bootWiring({ row: null, header: {} }, 0)
+  spent.drain(9)
+  A('T151 once the mount budget is spent no retry timer is left running',
+    spent.infos.length === 1 && spent.timers.length === 0, JSON.stringify({ infos: spent.infos.length, timers: spent.timers.length }))
+  const settled = bootWiring({ row: makeRow(600, 300, 0, true), header: {} }, 0, { queueFrames: true })
+  settled.frames.shift()()
+  const settledBody = settled.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === settled.body))[0]
+  for (let round = 0; round < 5; round += 1) settledBody.callback()
+  A('T151 body churn while the row is connected queues nothing', settled.frames.length === 0, String(settled.frames.length))
+  // A hero page has no row by design. Spending the mount budget there used to
+  // leave the start timestamp behind, so opening a real session reported a
+  // renamed class on its first frame, before the row had a chance to mount.
+  const heroRun = { row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' }, slot: null }
+  const afterHero = bootWiring(heroRun)
+  heroRun.header = {}
+  heroRun.slot = {}
+  afterHero.api.schedule()
+  afterHero.drain(1)
+  A('T151 opening a session after a hero page starts a fresh mount budget',
+    afterHero.infos.length === 0,
+    JSON.stringify({ infos: afterHero.infos, note: 'the hero page must not leave a spent budget behind' }))
+  afterHero.drain()
+  A('T151 the fresh budget still fires when the row really is missing',
+    afterHero.infos.length === 1, JSON.stringify(afterHero.infos.length))
+  // The wait belongs to the conversation on screen: the next session must
+  // start its own even when no lookup ran on the page in between.
+  const switching = { row: null, header: {}, slot: {} }
+  const midRun = bootWiring(switching, 0)
+  midRun.drain(5)
+  switching.header = { className: 'wSkVaW_header wSkVaW_headerBlank' }
+  switching.slot = null
+  switching.header = {}
+  switching.slot = {}
+  midRun.drain(6)
+  A('T151 the next session starts its own mount budget with no lookup in between',
+    midRun.infos.length === 0, JSON.stringify(midRun.infos))
+  midRun.drain()
+  A('T151 and that fresh budget still ends in one diagnostic', midRun.infos.length === 1, JSON.stringify(midRun.infos.length))
+  const renamedHolder = { row: null, header: {} }
+  const renamed = bootWiring(renamedHolder)
+  A('T151 a missing row with a header on screen raises exactly one diagnostic',
+    renamed.infos.length === 1, JSON.stringify(renamed.infos))
+  const busy = bootWiring({ row: null, header: {} }, 0)
+  const busyBody = busy.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === busy.body))[0]
+  for (let round = 0; round < 20; round += 1) busyBody.callback()
+  A('T151 a busy page does not spend the mount budget in frames',
+    busy.infos.length === 0,
+    'the body observer fires once per mutation batch: a frame-count budget is gone in ~130ms of streaming')
+  const patient = bootWiring({ row: null, header: {} }, 2)
+  A('T151 the rename diagnostic waits for the retry budget',
+    patient.infos.length === 0,
+    'a header whose row is still mounting is not a renamed class')
+  patient.drain()
+  A('T151 the rename diagnostic fires once the budget is spent', patient.infos.length === 1, JSON.stringify(patient.infos))
+  const warnedDirectly = { row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' }, slot: null }
+  const directWarn = bootWiring(warnedDirectly, 0)
+  directWarn.api.warn()
+  directWarn.api.warn()
+  A('T151 the diagnostic itself stays silent on a page without a conversation',
+    directWarn.infos.length === 0, JSON.stringify(directWarn.infos))
+  const blank = bootWiring({ row: null, header: { className: 'wSkVaW_header wSkVaW_headerBlank' } })
+  A('T151 the hero screen is not a renamed class',
+    blank.infos.length === 0,
+    'the Host renders the header on a blank page too; the crumbs row is absent by design there')
+  const noHeader = bootWiring({ row: null, header: null })
+  A('T151 no header on screen raises no diagnostic', noHeader.infos.length === 0, JSON.stringify(noHeader.infos))
+  const otherPage = bootWiring({ row: null, header: {}, slot: null })
+  A('T151 a page with a draggable header but no conversation is not a renamed class',
+    otherPage.infos.length === 0,
+    'the plugin manager draws the same kind of draggable header with no session in it')
+  const renamedBody = renamed.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === renamed.body))[0]
+  renamedHolder.row = makeRow(600, 300, 0, true)
+  renamedBody.callback()
+  renamedHolder.row.isConnected = false
+  renamedHolder.row = null
+  renamedBody.callback()
+  renamed.drain(1)
+  A('T151 a row that came back restarts the mount budget', renamed.infos.length === 1, JSON.stringify(renamed.infos.length))
+  renamed.drain()
+  A('T151 and re-arms the rename diagnostic for the next real one', renamed.infos.length === 2, JSON.stringify(renamed.infos.length))
+  const detachedHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const detachedRun = bootWiring(detachedHolder)
+  detachedHolder.row.scrollLeft = 100
+  detachedHolder.row.listeners.scroll()
+  detachedHolder.row.isConnected = false
+  detachedHolder.row.scrollWidth = 0
+  detachedHolder.row.clientWidth = 0
+  detachedHolder.row.listeners.scroll()
+  const hiddenReaderHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const hiddenReader = bootWiring(hiddenReaderHolder)
+  hiddenReaderHolder.row.scrollLeft = 100
+  hiddenReaderHolder.row.listeners.scroll()
+  hiddenReaderHolder.row.clientWidth = 0
+  hiddenReaderHolder.row.scrollWidth = 0
+  hiddenReaderHolder.row.scrollLeft = 0
+  hiddenReaderHolder.row.listeners.scroll()
+  A('T151 a scroll event on a hidden row cannot report the reader as following',
+    hiddenReader.api.state().pinned === false,
+    'a hidden row reports zeroes, which read as "at the end"')
+  A('T151 a detached row cannot report the reader as following',
+    detachedRun.api.state().pinned === false,
+    'a detached node reports zeroes, which read as "at the end"')
+  const noFrames = bootWiring({ row: makeRow(600, 300, 0, true), header: {} }, 12, { rafThrows: true })
+  A('T151 adoption still runs when requestAnimationFrame is unavailable',
+    noFrames.api.state().adopted !== null && noFrames.api.state().adopted.scrollLeft === maxOf(noFrames.api.state().adopted))
+  const queued = bootWiring({ row: null, header: {} }, 0, { queueFrames: true })
+  const queuedBody = queued.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === queued.body))[0]
+  const framesAfterBoot = queued.frames.length
+  for (let round = 0; round < 5; round += 1) queuedBody.callback()
+  const framesAfterBurst = queued.frames.length
+  queued.frames.shift()()
+  for (let round = 0; round < 5; round += 1) queuedBody.callback()
+  A('T151 a burst of body mutations queues one lookup per frame, not one per mutation',
+    framesAfterBoot === 1 && framesAfterBurst === 1 && queued.frames.length === 1,
+    JSON.stringify({ framesAfterBoot, framesAfterBurst, after: queued.frames.length }))
+  const sameRow = { row: makeRow(600, 300, 0, true), header: {} }
+  const sameRun = bootWiring(sameRow)
+  const watched = sameRow.row
+  watched.scrollLeft = 100
+  const watcherCount = sameRun.watchers.length
+  sameRun.api.adopt()
+  A('T151 re-adopting the SAME row leaves the reader where they are',
+    watched.scrollLeft === 100 && sameRun.watchers.length === watcherCount,
+    JSON.stringify({ scrollLeft: watched.scrollLeft, watchers: [watcherCount, sameRun.watchers.length] }))
+  sameRow.row = null
+  sameRun.api.adopt()
+  A('T151 a row that disappears is not observed after it is gone',
+    sameRun.watchers.filter((entry) => entry.targets.some((target) => target.target === null)).length === 0,
+    'observe(null) throws and is swallowed, leaving a half-built watcher')
+  const second = makeRow(800, 300, 0, true)
+  holder.row = second
+  live.api.adopt()
+  A('T151 re-adopting a new row detaches the previous watchers',
+    resizeWatcher.disconnected === true && navWatcher.disconnected === true && second.scrollLeft === maxOf(second),
+    'the client lives for the whole tab: leaking a watcher per session switch adds up')
+  // A session that ends takes its chrome with it: the header goes blank and
+  // the actions slot is gone. The budget must run out WITHOUT an alarm.
+  const unmount = { row: makeRow(600, 300, 0, true), header: {}, slot: {} }
+  const unmounted = bootWiring(unmount)
+  unmount.row = null
+  unmount.header = { className: 'wSkVaW_header wSkVaW_headerBlank' }
+  unmount.slot = null
+  unmounted.api.adopt()
+  unmounted.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === unmounted.body))[0].callback()
+  unmounted.drain()
+  A('T151 a row that unmounted with its session raises no rename alarm',
+    unmounted.infos.length === 0, JSON.stringify(unmounted.infos))
+  A('T151 the click shim is scoped to the header too',
+    /target\.closest\(['"]header\[data-window-drag\] nav\[class\*="_crumbs"\]\[aria-label\]['"]\)/.test(codeFlat),
+    'the shim is the other half of the scope fix')
+  A('T151 the unscoped locator is gone from the click shim',
+    !/closest\(['"]nav\[class\*="_crumbs"\]['"]\)/.test(codeFlat),
+    'a bare locator here would walk into the slash menu row')
+  A('T151 the glyph rules stay outside the narrow-screen block',
+    widePart.includes('::-webkit-scrollbar') && widePart.includes('[class*=_crumb]'),
+    'inside that block only the row is hidden: a scrollbar or crumb rule moved there never applies')
+  const noRoHolder = { row: makeRow(700, 200, 100, true), header: {} }
+  const noRo = bootWiring(noRoHolder, 12, { noResizeObserver: true })
+  A('T151 without ResizeObserver the window still drives the re-pin',
+    (noRo.windowListeners.resize || []).length === 1,
+    'an old browser would otherwise keep a stale offset silently')
+  noRoHolder.row = makeRow(700, 200, 100, true)
+  noRo.api.adopt()
+  noRoHolder.row = makeRow(700, 200, 100, true)
+  noRo.api.adopt()
+  A('T151 the window fallback does not pile up one listener per session switch',
+    (noRo.windowListeners.resize || []).length === 1,
+    'the fallback used to be an anonymous function nothing could remove')
+  noRoHolder.row.scrollLeft = 120
+  noRo.windowListeners.resize[0]()
+  A('T151 the window fallback re-pins a following row', noRoHolder.row.scrollLeft === maxOf(noRoHolder.row))
+  noRoHolder.row.scrollLeft = 50
+  noRoHolder.row.listeners.scroll()
+  noRo.windowListeners.resize[0]()
+  A('T151 without ResizeObserver a window resize still leaves a reader who scrolled back alone',
+    noRoHolder.row.scrollLeft === 50, String(noRoHolder.row.scrollLeft))
+  const nearEndHolder = { row: makeRow(600, 300, 0, true), header: {} }
+  const nearEnd = bootWiring(nearEndHolder)
+  const nearEndRow = nearEndHolder.row
+  nearEndRow.scrollLeft = maxOf(nearEndRow) - 2
+  nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
+  A('T151 a row inside the follow tolerance keeps following',
+    nearEndRow.scrollLeft === maxOf(nearEndRow),
+    'the tolerance is what decides "still following"; tightening it to 0 stops following after any sub-pixel scroll')
+  nearEndRow.scrollLeft = maxOf(nearEndRow) - 30
+  nearEndRow.listeners.scroll()
+  nearEndRow.scrollWidth = nearEndRow.scrollWidth + 100
+  nearEnd.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === nearEndRow))[0].callback()
+  A('T151 a reader who stepped back one compressed ancestor is not a follower',
+    nearEndRow.scrollLeft === maxOf(nearEndRow) - 130, String(nearEndRow.scrollLeft))
+  const latchHolder = { row: null, header: {} }
+  const latch = bootWiring(latchHolder)
+  const latchBody = latch.watchers.filter((entry) => entry.kind === 'mutation' && entry.targets.some((target) => target.target === latch.body))[0]
+  const before = latch.infos.length
+  latchBody.callback()
+  latchBody.callback()
+  A('T151 the rename diagnostic is said once, not once per body mutation',
+    before === 1 && latch.infos.length === 1, JSON.stringify({ before, after: latch.infos.length }))
+  A('T151 neither watcher subscribes to attribute churn',
+    [bodyWatcher, navWatcher].every((watcher) => watcher.targets.every((target) => target.options === undefined
+      || (target.options.attributes !== true && target.options.attributeFilter === undefined))),
+    'a watcher that fires on every class change would rebuild the pin far more often than it needs to')
+  const selectorDecl = clientSrc.match(/MFX_CRUMBS_SELECTOR\s*=\s*(['"])(.*?)\1\s*;/)
+  const selectorValue = selectorDecl === null ? '' : selectorDecl[2].replace(/\\"/g, '"')
+  A('T151 the stylesheet and the scroll pin share one selector',
+    selectorDecl !== null && selectorValue === CRUMBS,
+    'a second copy would let the scope drift between style and script')
+  A('T151 adoption looks the row up by the shared selector',
+    /document\.querySelector\(\s*MFX_CRUMBS_SELECTOR\s*\)/.test(codeOnly),
+    'a second selector literal would let the lookup drift from the stylesheet')
+  A('T151 content changes drive the pin, container changes drive it too',
+    /new MutationObserver\(function \(\) \{ pinHeaderCrumbs\('mutate'\); \}\)/.test(codeOnly)
+      && /headerCrumbObserver\.observe\(nav, \{[^}]*characterData: true/.test(codeOnly)
+      && /new ResizeObserver\(function \(\) \{ pinHeaderCrumbs\('resize'\); \}\)/.test(codeOnly),
+    'the row retitles without resizing, and resizes without retitling: both must re-pin')
+  A('T151 adoption is scheduled at load, not left to wait for a mutation',
+    (codeOnly.match(/^[ \t]*scheduleCrumbAdopt\(\);\s*$/gm) || []).length >= 2,
+    'the header may already be mounted when this plugin applies: the observer alone only reacts to a later mutation')
+  A('T151 a renamed host class leaves a diagnostic instead of failing silently',
+    codeOnly.includes('header crumbs row not found'),
+    'the fix rides a host class name: if the name changes, nothing else would notice')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 

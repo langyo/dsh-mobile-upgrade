@@ -2168,7 +2168,7 @@ function mfxTr(hans, hant, en) {
 				try {
 					var target = ev.target;
 					if (!target || !target.closest) return;
-					var nav = target.closest('nav[class*="_crumbs"]');
+					var nav = target.closest('header[data-window-drag] nav[class*="_crumbs"][aria-label]');
 					if (!nav) return;
 					var btn = target.closest("button");
 					if (!btn || !nav.contains(btn)) return;
@@ -2313,13 +2313,47 @@ function mfxTr(hans, hant, en) {
 			var hstyle = document.createElement("style");
 			hstyle.id = "mfx-header-style";
 			hstyle.textContent = [
+				// The crumbs row is a deep lineage: root › … › current. The Host squeezes
+				// every crumb down to the width of its text and, once there are a few
+				// dozen ancestors, the row overflows and clips the tail — the session you
+				// are standing on. Keeping that one at its natural width is the fix: with
+				// it held, the row still fits until roughly a hundred ancestors (about a
+				// hundred at 1180px; less when a wide chip shares the header), so the
+				// ancestors stay in the row and the Host keeps compressing them. Only past
+				// that does the row overflow, and the scroll below is the fallback for that
+				// case: the row opens on the current session, never on the root. Below
+				// 1024px this row is hidden and the collector pill takes its place (media
+				// block below).
+				//
+				// SCOPED to the header's own breadcrumb. A bare nav[class*="_crumbs"]
+				// also matches the slash menu's folder breadcrumb (dsh-client-ui-input-
+				// trigger renders nav._crumbs, aria-label 目录导航), whose row wraps by
+				// design: unscoped, that row starts scrolling and its crumbs stop
+				// shrinking. The ancestor is the host's own header attribute.
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important; min-width: 0 !important; }",
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label]::-webkit-scrollbar { display: none !important; }",
+				// One selector covers the wrapper span and the crumb inside it, so
+				// nothing in the row can shrink away. The host already declares
+				// min-width: 0 on the row and nowrap on the crumb; repeating them guards
+				// against the host dropping either, it is not a behaviour change.
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] [class*=\"_crumb\"] { white-space: nowrap !important; }",
+				// Only the LAST segment stops shrinking. Making every crumb keep its
+				// natural width overflows a row the Host fits by compressing ancestors,
+				// and with the scrollbar hidden a mouse user could no longer reach
+				// them: a fix for one end that breaks the other. The last child is the
+				// session you are on, whatever the Host renders there: a segment span
+				// (holding a crumbCurrent, or the lineage chip the subagent plugin
+				// mounts for a child, which carries no _crumb* class of its own), or
+				// on an empty lineage the bare crumbCurrent with no segment at all.
+				// Matching the position instead of a class covers all three.
+				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important; }",
 				"@media (max-width: 1023px) {",
 				// The host's own header chips fold away; the collector pill
 				// (data-mfx-collector on its root) takes the whole row. The
 				// slot outlet renders one display:contents anchor
 				// div[data-slot=...] around the entry list, so the sibling
 				// chips are the anchor's children, not the container's.
-				"  nav[class*=\"_crumbs\"] { display: none !important; }",
+				"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { display: none !important; }",
 				"  [class*=\"_headerActions\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
 				"  [data-slot=\"conversation.session.header.actions\"] > *:not([data-mfx-collector])",
 				"  { display: none !important; }",
@@ -2343,6 +2377,173 @@ function mfxTr(hans, hant, en) {
 				"}"
 			].join("\n");
 			document.head.appendChild(hstyle);
+
+			// The scroll pin's selector. The stylesheet above spells the same scope
+			// out in its own rule text; a test pins the two together.
+			var MFX_CRUMBS_SELECTOR = 'header[data-window-drag] nav[class*="_crumbs"][aria-label]';
+			var headerCrumbs = null;
+			var headerCrumbObserver = null;
+			var headerCrumbResize = null;
+			var headerCrumbWarned = false;
+			var headerCrumbMissSince = null;
+			var headerCrumbScope = null;
+			// How far from the end still counts as following. Sub-pixel rounding is all
+			// it has to absorb: a compressed ancestor is 20–35px wide, and a wider slack
+			// would call a reader who stepped back one ancestor a follower.
+			var MFX_CRUMBS_FOLLOW_SLACK = 4;
+			var headerCrumbPinned = false;
+			var headerCrumbWidth = 0;
+			// Follow the end of the row, but never fight a reader. The ancestry is
+			// [root, …, current] and the scrollbar is hidden, so a reader who scrolled
+			// back to an ancestor has no cue that anything moved; a title update must
+			// not drag them forward. Three modes:
+			//   'force'  — a fresh row or a session switch: open on the current crumb;
+			//   'mutate' — the row's contents changed: follow only while already at the
+			//              end, or when the row grew while we were following it;
+			//   'resize' — the container changed width: keep following, but only if we
+			//              were following before the reader touched it.
+			function pinHeaderCrumbs(mode) {
+				var el = headerCrumbs;
+				if (el === null || el.isConnected !== true) { headerCrumbs = null; return; }
+				// A hidden row reports 0 for every metric, so "distance to the end"
+				// is 0 and would read as "the reader is following". That silently
+				// forgets where the reader was when the screen crosses the
+				// narrow-screen breakpoint and the row comes back. Keep the state
+				// untouched while the row is not laid out.
+				if (el.clientWidth === 0) {
+					headerCrumbWidth = el.scrollWidth;
+					// A row that mounts while hidden must still open on its current crumb
+					// once it is laid out: arm the follow without touching the offset.
+					if (mode === 'force') headerCrumbPinned = true;
+					return;
+				}
+				var width = el.scrollWidth;
+				var grew = width > headerCrumbWidth;
+				headerCrumbWidth = width;
+				var atEnd = el.scrollWidth - el.clientWidth - el.scrollLeft <= MFX_CRUMBS_FOLLOW_SLACK;
+				var follow = mode === 'force' || atEnd || (headerCrumbPinned === true && (grew || mode === 'resize'));
+				if (!follow) { headerCrumbPinned = false; return; }
+				try { el.scrollLeft = el.scrollWidth; } catch (e) { return; }
+				headerCrumbPinned = true;
+			}
+			// The reader's own scrolling is what decides "still following". Without
+			// this, the flag only refreshes when the pin itself runs, so one wheel
+			// gesture back to an ancestor leaves it set — and the next sidebar toggle
+			// (a resize) or the next crumb that grows drags the reader forward again.
+			function noteReaderScroll() {
+				var el = headerCrumbs;
+				if (el === null || el.isConnected !== true) return;
+				// Symmetric with the pin: a hidden row reports zeroes, which read
+				// as "at the end". Browsers do not fire scroll while hidden today;
+				// one that does must not flip the reader back to following.
+				if (el.clientWidth === 0) return;
+				headerCrumbPinned = el.scrollWidth - el.clientWidth - el.scrollLeft <= MFX_CRUMBS_FOLLOW_SLACK;
+			}
+			// Say once that the Host's row is gone: only after the retry budget is
+			// spent, and only when a session header is actually on screen. A row that
+			// has not mounted yet, or one that unmounted with its session, is not a
+			// renamed class and must not raise a rename alarm.
+			/**
+			 * The session chrome on screen (its actions slot), or null when no
+			 * conversation is open. Its identity tells one conversation from the next. The Host renders its
+			 * draggable header on a blank page and on other pages (plugin manager,
+			 * settings) too, so the header alone proves nothing: the session chrome's
+			 * actions slot is mounted exactly when a conversation is.
+			 */
+			function sessionOnScreen() {
+				var header = null;
+				try { header = document.querySelector("header[data-window-drag]"); } catch (e) {}
+				if (header === null) return false;
+				// The Host flags the blank page itself; there the row is absent by design.
+				if (String(header.className || "").indexOf("_headerBlank") !== -1) return false;
+				var chrome = null;
+				try { chrome = document.querySelector('header[data-window-drag] [data-slot="conversation.session.header.actions"]'); } catch (e) {}
+				return chrome;
+			}
+			function warnMissingCrumbs() {
+				if (headerCrumbWarned) return;
+				if (!sessionOnScreen()) return;
+				headerCrumbWarned = true;
+				try { console.info("[mfx] header crumbs row not found (" + MFX_CRUMBS_SELECTOR + "); the scroll fix is inactive"); } catch (e) {}
+			}
+			// Named so the fallback listener can be taken off again: an anonymous
+			// one piles up one per session switch on a browser without
+			// ResizeObserver.
+			function noteContainerChange() {
+				pinHeaderCrumbs('resize');
+			}
+			function adoptHeaderCrumbs() {
+				var nav = null;
+				try { nav = document.querySelector(MFX_CRUMBS_SELECTOR); } catch (e) {}
+				if (nav === headerCrumbs) return;
+				headerCrumbs = nav;
+				if (headerCrumbObserver !== null) { try { headerCrumbObserver.disconnect(); } catch (e) {} headerCrumbObserver = null; }
+				if (headerCrumbResize !== null) { try { headerCrumbResize.disconnect(); } catch (e) {} headerCrumbResize = null; }
+				try { window.removeEventListener("resize", noteContainerChange); } catch (e) {}
+				headerCrumbPinned = false;
+				headerCrumbWidth = 0;
+				if (nav === null) return;
+					try {
+					headerCrumbObserver = new MutationObserver(function () { pinHeaderCrumbs('mutate'); });
+					headerCrumbObserver.observe(nav, { childList: true, subtree: true, characterData: true });
+					nav.addEventListener("scroll", noteReaderScroll, { passive: true });
+				} catch (e) {}
+				try {
+					if (typeof ResizeObserver !== 'function') {
+						// Old browser: the same trigger through the window, so a container
+						// change still re-pins instead of silently keeping a stale offset.
+						try { window.addEventListener("resize", noteContainerChange, { passive: true }); } catch (e) {}
+					} else {
+						// Collapsing the sidebar, dragging the window or opening the right
+						// rail changes this column without touching the row's DOM: without
+						// this the row keeps a stale offset and the current crumb is hidden
+						// with no scrollbar to hint at it.
+						headerCrumbResize = new ResizeObserver(function () { pinHeaderCrumbs('resize'); });
+						headerCrumbResize.observe(nav);
+					}
+				} catch (e) {}
+				// A row that is back re-arms the rename diagnostic: one false alarm must
+				// not silence the next real one.
+				headerCrumbWarned = false;
+				pinHeaderCrumbs('force');
+			}
+			var headerCrumbPending = false;
+			function scheduleCrumbAdopt() {
+				if (headerCrumbPending) return;
+				headerCrumbPending = true;
+				var run = function () {
+					headerCrumbPending = false;
+					adoptHeaderCrumbs();
+					if (headerCrumbs !== null) { headerCrumbMissSince = null; headerCrumbScope = null; return; }
+					// The wait belongs to the conversation on screen. No conversation (the
+					// hero page: the row is absent by design) or a different one (the next
+					// session, whose chrome is a new element) starts its own wait — even when
+					// no lookup happened to run in between, so a session opened a moment after
+					// another is never reported as a renamed class.
+					var scope = sessionOnScreen();
+					if (scope === null) { headerCrumbMissSince = null; headerCrumbScope = null; return; }
+					if (scope !== headerCrumbScope) { headerCrumbScope = scope; headerCrumbMissSince = Date.now(); }
+					else if (headerCrumbMissSince === null) headerCrumbMissSince = Date.now();
+					// One rAF can lose the race with the Host mounting the header (this
+					// plugin applies before the conversation page does). The wait is WALL
+					// CLOCK, not a frame count: the body observer calls this once per
+					// mutation batch, so a streaming turn would spend a "wait a second"
+					// budget in ~130ms and then report a normal session switch as a
+					// renamed class.
+					if (Date.now() - headerCrumbMissSince >= 1000) { warnMissingCrumbs(); return; }
+					try { window.setTimeout(scheduleCrumbAdopt, 120); } catch (e) {}
+				};
+				try { requestAnimationFrame(run); } catch (e) { run(); }
+			}
+			try {
+				// This body observer only re-finds the row after the Host remounts it;
+				// once the row is tracked, its own observers drive the pin.
+				new MutationObserver(function () {
+					if (headerCrumbs !== null && headerCrumbs.isConnected) return;
+					scheduleCrumbAdopt();
+				}).observe(document.body, { childList: true, subtree: true });
+			} catch (e) {}
+			scheduleCrumbAdopt();
 
 			var narrowHeaderMQ = null;
 			try { narrowHeaderMQ = window.matchMedia("(max-width: 1023px)"); } catch (e) {}
