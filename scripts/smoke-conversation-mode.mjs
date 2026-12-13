@@ -7235,6 +7235,63 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     'the fix rides a host class name: if the name changes, nothing else would notice')
 }
 
+
+// T163: THE COMPOSER'S PICKED WORKSPACE MUST SURVIVE A BLANK BASELINE, and the
+// two host-shaped timers must not fight the operator. The host's conversation
+// page clears the pending workspace for good the moment the workspace store
+// reports ready with a list that does not contain it; a baseline whose stream
+// frames have not all arrived installs an empty list. The plugin bridges that
+// instant by keeping the last non-empty list. The list-sync abort must outlast
+// a healthy-but-slow list, and the self-update check must not give up forever
+// after one slow fetch.
+{
+  const src = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  // --- the bridge, driven on a model shaped like the host's ---
+  const at = src.indexOf('if (flag("composerws", true)) {')
+  A('T163 the workspace bridge is a block this test can run', at > 0)
+  const end = src.indexOf('// ---------- 9. self-update', at)
+  const flag163 = (name, fallback) => fallback
+  const ctx163 = {
+    workspaces: { list: { items: [{ workspaceId: 'w1', title: 'codespace' }, { workspaceId: 'w2', title: 'other' }] } },
+  }
+  // The host's model: installViews REPLACES the list and filters removedIds.
+  class Model {
+    constructor() { this.removedIds = new Set(); this.items = [] }
+    installViews(views) {
+      const installed = new Map()
+      for (const view of views) if (!this.removedIds.has(view.workspaceId)) installed.set(view.workspaceId, view)
+      this.items = [...installed.values()]
+    }
+  }
+  const model = new Model()
+  model.items = [{ workspaceId: 'w1', title: 'codespace' }, { workspaceId: 'w2', title: 'other' }]
+  ctx163.workspaces.list = model
+  const bridge = new Function('ctx', 'flag', 'model', src.slice(at, end) + '\n;return { model }')(ctx163, flag163, model)
+  const m = bridge.model
+  A('T163 the bridge is installed on the model', Object.getPrototypeOf(m).__mfxViewsPatched === true && m.__mfxLastViews.length === 2)
+  m.installViews([])
+  A('T163 a blank baseline keeps the last non-empty list', m.items.length === 2 && m.items[0].workspaceId === 'w1', JSON.stringify(m.items))
+  m.installViews([{ workspaceId: 'w3', title: 'new' }])
+  A('T163 a real baseline replaces the list', m.items.length === 1 && m.items[0].workspaceId === 'w3', JSON.stringify(m.items))
+  m.installViews([])
+  A('T163 and the bridge remembers the new list for the next blank', m.items.length === 1 && m.items[0].workspaceId === 'w3', JSON.stringify(m.items))
+  m.removedIds.add('w3')
+  m.installViews([{ workspaceId: 'w3', title: 'new' }])
+  A('T163 a removed workspace is not resurrected by a later baseline', m.items.length === 0, JSON.stringify(m.items))
+  // A model with no list yet: nothing to bridge, and nothing thrown.
+  const fresh163 = new Model()
+  const ctxFresh = { workspaces: { list: fresh163 } }
+  const bridgeFresh = new Function('ctx', 'flag', 'model', src.slice(at, end) + '\n;return { model }')(ctxFresh, flag163, fresh163)
+  bridgeFresh.model.installViews([])
+  A('T163 a store with no list yet is left alone', bridgeFresh.model.items.length === 0)
+  // --- the two timers ---
+  A('T163 the list-sync abort outlasts a healthy slow list', /var LS_ABORT_BASE_MS = 420000/.test(src) && !/var LS_ABORT_BASE_MS = 120000/.test(src))
+  const checkAt = src.indexOf('var buildCheckAborted = false;')
+  A('T163 the self-update check skips one round after a slow fetch, then retries',
+    checkAt > 0 && /if \(buildCheckAborted\) \{ buildCheckAborted = false; return; \}/.test(src) && !/setTimeout\(function \(\) \{ reloading = true; \}, 8000\)/.test(src),
+    'a slow fetch must not silently disable self-update for the rest of the page life')
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
