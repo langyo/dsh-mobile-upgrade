@@ -7236,70 +7236,119 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
 }
 
 
+
 // T162: A MODEL SWITCH THIS PLUGIN MAKES MUST NOT COST THE CONVERSATION ITS GOAL.
-// The Host disarms a goal on its own turn-failure edge — the very edge the
-// fallback lane reacts to — so the engine snapshots the armed state before the
-// switch and puts it back afterwards, in both directions.
+// The Host disarms a goal on its own failure edge, BEFORE this engine can react, so
+// the engine remembers the last time the goal was seen armed and restores that after
+// a switch — and forgets it the moment the operator stops the goal on purpose.
 {
-  const engine = (goals) => {
-    const ctx = {
-      get: (name) => (name === 'goals' ? goals : undefined),
-      logger: { info() {}, warn() {}, error() {} },
-    }
-    return ctx
-  }
-  // The helpers live inside the engine closure; slice them out and run them.
   const source = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
   const from = source.indexOf('  /** The mounted goal service, or null when this deployment has none. */')
   const to = source.indexOf('  function restoreOriginal(sessionId, entry) {', from)
   A('T162 the goal guard is a block this test can run', from > 0 && to > from)
-  const build = (goals, log) => {
-    const ctx = { get: (name) => (name === 'goals' ? goals : undefined), logger: log }
-    const logger = log
-    return new Function('ctx', 'logger', source.slice(from, to) + '\n;return { goalSnapshot, rearmGoalAfterSwitch }')(ctx, logger)
+  const build = (goals, agent) => {
+    const ctx = { get: (name) => (name === 'goals' ? goals : name === 'agents' ? { get: () => agent } : undefined) }
+    const logger = { info() {}, warn() {}, error() {} }
+    return new Function('ctx', 'logger', source.slice(from, to) + '\n;return { rememberGoalArmed, forgetGoalArmed, rearmGoalAfterSwitch, watchGoal }')(ctx, logger)
   }
   const makeGoal = (phase, activation) => ({ id: 'goal-1', revision: 3, phase, activation })
-  {
-    let goal = makeGoal('active', 'armed')
+  // A faithful double: resume really flips the state, the way the Host does.
+  const world = (goal) => {
+    const calls = []
     const goals = {
-      get: () => goal,
-      resume: () => { goal = { ...goal, revision: goal.revision + 1, activation: 'armed' } },
+      get: () => goal.value,
+      resume: (agent, ref) => { calls.push({ agent, ref }); goal.value = { ...goal.value, revision: goal.value.revision + 1, activation: 'armed' } },
     }
-    const guard = build(goals, { info() {}, warn() {}, error() {} })
-    const before = guard.goalSnapshot({})
-    A('T162 an armed goal is remembered before the switch', before !== null && before.activation === 'armed', JSON.stringify(before))
-    // The Host's failure edge lands after the switch and disarms it.
-    goal = makeGoal('active', 'disarmed')
-    // The guard defers one macrotask; run it now instead of waiting.
-    const realTimer = globalThis.setTimeout
-    globalThis.setTimeout = (fn) => { fn(); return { unref() {} } }
-    try { guard.rearmGoalAfterSwitch({}, before) } finally { globalThis.setTimeout = realTimer }
-    A('T162 the goal is armed again after the switch', goal.activation === 'armed', JSON.stringify(goal))
+    return { goal, calls, goals }
   }
   {
-    let goal = makeGoal('active', 'disarmed')
-    const goals = { get: () => goal, resume: () => { throw new Error('must not be called') } }
-    const guard = build(goals, { info() {}, warn() {}, error() {} })
-    const before = guard.goalSnapshot({})
-    const realTimer2 = globalThis.setTimeout
-    globalThis.setTimeout = (fn) => { fn(); return { unref() {} } }
-    try { guard.rearmGoalAfterSwitch({}, before) } finally { globalThis.setTimeout = realTimer2 }
-    A('T162 a goal that was already disarmed is left alone', goal.activation === 'disarmed', JSON.stringify(goal))
+    const state = { value: makeGoal('active', 'armed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    guard.rememberGoalArmed('s1')
+    // The Host's failure edge disarms before the switch.
+    state.value = makeGoal('active', 'disarmed')
+    guard.rearmGoalAfterSwitch('s1')
+    A('T162 a disarm nobody asked for is undone after the switch', state.value.activation === 'armed' && w.calls.length === 1, JSON.stringify({ activation: state.value.activation, calls: w.calls.length }))
   }
   {
-    let goal = makeGoal('paused', 'disarmed')
-    const goals = { get: () => goal, resume: () => { throw new Error('must not be called') } }
-    const guard = build(goals, { info() {}, warn() {}, error() {} })
-    const before = guard.goalSnapshot({})
-    const realTimer3 = globalThis.setTimeout
-    globalThis.setTimeout = (fn) => { fn(); return { unref() {} } }
-    try { guard.rearmGoalAfterSwitch({}, before) } finally { globalThis.setTimeout = realTimer3 }
-    A('T162 a paused goal stays paused', goal.phase === 'paused', JSON.stringify(goal))
+    const state = { value: makeGoal('active', 'armed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    guard.rememberGoalArmed('s2')
+    // The operator stops the goal on purpose; the memory must not survive that.
+    state.value = makeGoal('paused', 'disarmed')
+    guard.forgetGoalArmed('s2')
+    guard.rearmGoalAfterSwitch('s2')
+    A('T162 a goal a human paused is never resurrected by a switch', state.value.phase === 'paused' && w.calls.length === 0, JSON.stringify({ phase: state.value.phase, calls: w.calls.length }))
   }
   {
-    const guard = build(undefined, { info() {}, warn() {}, error() {} })
-    A('T162 a deployment with no goal service is not a failure', guard.goalSnapshot({}) === null)
+    const state = { value: makeGoal('active', 'armed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    guard.rememberGoalArmed('s3')
+    state.value = makeGoal('active', 'disarmed')
+    guard.rearmGoalAfterSwitch('s3')
+    guard.rearmGoalAfterSwitch('s3')
+    A('T162 a second switch does not resume twice', w.calls.length === 1, JSON.stringify(w.calls))
   }
+  {
+    const state = { value: makeGoal('complete', 'disarmed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    guard.rememberGoalArmed('s4')
+    guard.rearmGoalAfterSwitch('s4')
+    A('T162 a finished goal is left alone', w.calls.length === 0 && state.value.phase === 'complete', JSON.stringify(w.calls))
+  }
+  {
+    const guard = build(undefined, { session: {} })
+    A('T162 a deployment with no goal service is not a failure', (() => { guard.rememberGoalArmed('s5'); guard.rearmGoalAfterSwitch('s5'); return true })())
+  }
+  {
+    const state = { value: makeGoal('active', 'armed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    const session = { id: 's6' }
+    guard.watchGoal(session, { type: 'goal/change', data: { operation: 'create' } })
+    state.value = makeGoal('active', 'disarmed')
+    guard.rearmGoalAfterSwitch('s6')
+    A('T162 a goal/change event feeds the memory', w.calls.length === 1 && state.value.activation === 'armed', JSON.stringify({ calls: w.calls.length }))
+  }
+  {
+    const state = { value: makeGoal('paused', 'disarmed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    const session = { id: 's7' }
+    guard.watchGoal(session, { type: 'goal/change', data: { operation: 'pause' } })
+    state.value = makeGoal('active', 'disarmed')
+    guard.rearmGoalAfterSwitch('s7')
+    A('T162 a pause event drops the memory', w.calls.length === 0, JSON.stringify({ calls: w.calls.length }))
+  }
+  {
+    const state = { value: makeGoal('active', 'armed') }
+    const w = world(state)
+    const guard = build(w.goals, { session: {} })
+    guard.watchGoal({ id: 's8' }, undefined)
+    state.value = makeGoal('active', 'disarmed')
+    guard.rearmGoalAfterSwitch('s8')
+    A('T162 an activation signal with no event feeds the memory', w.calls.length === 1, JSON.stringify({ calls: w.calls.length }))
+  }
+  // The wiring must actually call the guard in BOTH directions.
+  const bodyOf = (signature, end) => {
+    const at = source.indexOf(signature)
+    return at < 0 ? '' : source.slice(at, end)
+  }
+  const after = (at) => { const next = source.indexOf('\n  function ', at + 1); return next < 0 ? source.length : next }
+  const demoteAt = source.indexOf('  function demote(sessionId, entry, lane) {')
+  const demoteSlice = demoteAt < 0 ? '' : source.slice(demoteAt, after(demoteAt))
+  const restoreSlice = bodyOf('  function restoreOriginal(sessionId, entry) {', after(source.indexOf('  function restoreOriginal(sessionId, entry) {')))
+  A('T162 a demotion re-arms the goal', /rearmGoalAfterSwitch\(sessionId\)/.test(demoteSlice), 'the switch down must call the guard')
+  A('T162 a restore re-arms the goal too', /rearmGoalAfterSwitch\(sessionId\)/.test(restoreSlice), 'the switch back must call the guard')
+  A('T162 the armed memory is fed from the session stream, not a poll', /watchGoal\(session, event\)/.test(source) && /goal\/activation-changed/.test(source), 'the memory needs a signal')
+  // ...and it is the engine's OWN observer that feeds it, so dispose() removes it.
+  const observerAt = source.indexOf("subscribe('session/event', (session, event) => {")
+  const observerBody = observerAt < 0 ? '' : source.slice(observerAt, source.indexOf('ctx.effect(', observerAt + 10))
+  A('T162 the goal watch rides the engine-owned session observer', /watchGoal\(session, event\)/.test(observerBody), 'a second listener would leak past dispose()')
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
