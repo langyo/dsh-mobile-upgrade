@@ -6703,7 +6703,8 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     const attrs = (member.match(/\[[^\]]*\]/g) || []).length
     const classes = (noAttrs.match(/\.[\w-]+/g) || []).length
     const pseudoClasses = (noPseudo.match(/:(?!:)[\w-]+/g) || []).length
-    const elements = (noPseudo.replace(/:(?!:)[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
+    // A class name is not an element: drop it whole before counting type selectors.
+    const elements = (noPseudo.replace(/:(?!:)[\w-]+/g, '').replace(/\.[\w-]+/g, '').replace(/[.+>~*,]/g, ' ').match(/(^|\s)[a-z][\w-]*/gi) || []).length
     return [ids, attrs + classes + pseudoClasses, elements]
   }
   const rankOf = (rule) => [rule.important === true ? 1 : 0].concat(rule.spec ?? [0, 0, 0])
@@ -6717,7 +6718,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   /**
    * A member targets the crumbs ROW when the nav compound is the end of the
    * subject: after "nav" come only attribute selectors, class names or :not()
-   * lists or other pseudo-classes, one of which names the crumbs class fragment — or nothing at all,
+   * lists or other pseudo-classes — or nothing at all,
    * when the member is simply every nav under the session header. A
    * pseudo-element or a combinator means something else is the target.
    */
@@ -6726,7 +6727,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     if (at === -1) return false
     const tail = text.slice(at + 3)
     if (tail === '') return text.includes('header[data-window-drag]')
-    return /crumbs/.test(tail) && /^(?:\[[^\]]*\]|\.[\w-]+|:(?!:)[\w-]+(?:\([^()]*\))?)*$/.test(tail)
+    return /^(?:\[[^\]]*\]|\.[\w-]+|:(?!:)[\w-]+(?:\([^()]*\))?)*$/.test(tail)
   }
   const declarations = (body) => body
     .replace(/!important/g, '')
@@ -6804,13 +6805,17 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // rule on the same target wins over an earlier one unless the earlier one is
   // the only important rule. "Ancestor" is anything under the row carrying the
   // crumb class; "last position" is anything ending in :last-child.
+  // flex-shrink as the cascade would resolve it: the shorthand's keywords and
+  // short forms count too (none = 0 0 auto, two numbers = grow shrink).
   const shrinkOf = (rule) => {
     const map = merged([rule])
     let value
     const flex = map.get('flex')
     if (flex !== undefined) {
       const parts = flex.split(' ')
-      value = parts.length === 3 ? Number(parts[1]) : 1
+      value = parts.length === 3 ? Number(parts[1])
+        : parts.length === 2 ? Number(parts[1])
+          : flex === 'none' ? 0 : 1
     }
     if (map.get('flex-shrink') !== undefined) value = Number(map.get('flex-shrink'))
     return value
