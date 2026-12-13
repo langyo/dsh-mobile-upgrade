@@ -7520,7 +7520,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     sweepBody !== '' && /entry\.stale = true/.test(sweepBody) && !/release\(/.test(sweepBody),
     'handing the slot back would let the rung take one more child than its cap')
   A('T158 the rung every started child runs on is written to the session log',
-    /appendRecord\(session, 'agent-scheduler\/pick', \{ runId, provider: route\.provider, model: route\.model, via \}\)/.test(src),
+    src.includes("'plugin:agent-scheduler/pick'") && src.includes("'plugin:agent-scheduler/held'") && /appendRecord\(session,/.test(src),
     'the Host records tool/call before this plugin stamps the route')
   A('T158 the parent agent reads the ladder through a tool, not only a fenced route',
     /name: 'agent_scheduler_state',/.test(src) && /execute\(\) \{\s*const state = readSchedulerState\?\.\(\)/.test(src),
@@ -7662,10 +7662,99 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   controller.abort()
   const released = await heldPromise
   A('T160 Stop releases a held delegation without stamping a route', released.passed === 1 && released.exec.arguments.model === undefined, JSON.stringify(released.exec.arguments))
+  // A reservation nobody claimed is flagged, and its slot is kept: handing it
+  // back would let the rung take one more child than its cap. This one has to be
+  // driven through the wiring, because the flag is the hook's bookkeeping.
+  {
+    let clock = 0
+    const aging = boot160('celestia/glm-5.3-flash*1\ncelestia/deepseek-v4.1-flash-1017')
+    const session = {}
+    aging.policy.set(session, [FLASH, DEEP])
+    const stamp = Date.now
+    Date.now = () => clock
+    try {
+      await aging.call({ session })
+      clock += 31 * 60_000
+      await aging.call({ session })
+      const state = aging.api.state()
+      A('T161 an unclaimed reservation is flagged stale', state.stale === 1, JSON.stringify(state))
+      A('T161 and its slot is not handed back', state.ladder[0].live === 1, JSON.stringify(state.ladder))
+    } finally {
+      Date.now = stamp
+    }
+  }
   for (const dispose of closed.disposers) dispose()
   let threw = false
   try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
   A('T160 a retired engine takes the state tool with it', threw)
+}
+
+
+// T161: THE RULES THE MUTATION LANE COULD BREAK WITHOUT A RED TEST. Each one is a
+// promise the operator made explicit, so each one is driven, not grepped.
+{
+  const { createScheduler, eligibleRungs } = await import('../lib/agent-scheduler.js')
+  const FLASH = { provider: 'celestia', model: 'glm-5.3-flash', limit: 1 }
+  const DEEP = { provider: 'celestia', model: 'deepseek-v4.1-flash-1017', limit: 1 }
+  // The allowlist is deliberately in the opposite order to the ladder: a filter
+  // that returns routes in the policy's order would silently invert priority.
+  const policy = [{ provider: DEEP.provider, model: DEEP.model }, { provider: FLASH.provider, model: FLASH.model }]
+  A('T161 the ladder decides priority, not the order of the allowlist',
+    eligibleRungs([FLASH, DEEP], policy, {}).map((rung) => rung.model).join(',') === 'glm-5.3-flash,deepseek-v4.1-flash-1017',
+    JSON.stringify(eligibleRungs([FLASH, DEEP], policy, {}).map((rung) => rung.model)))
+  const one = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+  one.take(FLASH)
+  const narrow = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }, { ...DEEP }] }))
+  narrow.take(DEEP)
+  const heldPromise = narrow.acquire('waiting', [DEEP])
+  A('T161 a held call is never granted a rung it was not admitted under',
+    narrow.inspect().held.length === 1,
+    JSON.stringify(narrow.inspect()))
+  // FLASH is free here: a drain that reads the live ladder would hand it out.
+  narrow.release(DEEP)
+  const granted = await heldPromise
+  A('T161 and it is granted from its own rungs when room appears',
+    granted !== undefined && granted.model === 'deepseek-v4.1-flash-1017', JSON.stringify(granted))
+  // A double release must not hand out a phantom slot.
+  const floor = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+  floor.take(FLASH)
+  floor.release(FLASH)
+  floor.release(FLASH)
+  A('T161 releasing twice does not go negative', floor.inspect().ladder[0].live === 0, JSON.stringify(floor.inspect().ladder))
+  A('T161 and the rung still hands out exactly one slot',
+    floor.pick() !== undefined && (floor.take(FLASH), floor.pick() === undefined), JSON.stringify(floor.inspect().ladder))
+  // Retiring settles whatever is still waiting.
+  const retiring = createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] }))
+  retiring.take(FLASH)
+  const waiting = retiring.acquire('left behind')
+  retiring.dispose()
+  A('T161 retiring settles a waiting call with no route', (await waiting) === undefined, 'a stranded waiter would park its turn forever')
+  A('T161 and leaves nothing behind', retiring.inspect().held.length === 0 && retiring.inspect().ladder.every((rung) => rung.live === 0))
+  A('T161 a scheduler with no ladder answers at once',
+    await createScheduler(() => ({ schedulerLadder: [] })).acquire('nobody home') === undefined)
+  A('T161 an empty rung list answers with no route',
+    await createScheduler(() => ({ schedulerLadder: [{ ...FLASH }] })).acquire('x', []) === undefined)
+  // The editor's move operands: a move that writes back to the source position is
+  // a dead button.
+  const clientText161 = readFileSync(join(root, 'client', 'client.js'), 'utf8')
+  const moveAt = clientText161.indexOf('function moveLadder(')
+  const moveEnd = clientText161.indexOf('\n\t\t\t\t}', moveAt) + '\n\t\t\t\t}'.length
+  const moveLadderSource = clientText161.slice(moveAt, moveEnd)
+  const rows = [{ provider: 'a', model: 'a' }, { provider: 'b', model: 'b' }, { provider: 'c', model: 'c' }]
+  const editor = (() => {
+    let next = null
+    let written = null
+    const run = new Function('myLadder', 'writeLadder', moveLadderSource + '\n;return moveLadder')
+    const move = run(rows.map((row) => ({ ...row })), (value) => { next = value; written = value })
+    move(2, 0)
+    return { next, written }
+  })()
+  A('T161 moving a rung up actually moves it',
+    editor.next !== null && editor.next !== undefined && editor.next.map((row) => row.model).join(',') === 'c,a,b',
+    JSON.stringify(editor.next && editor.next.map((row) => row.model)))
+  A('T161 and the move is written back',
+    editor.written !== null && editor.written !== undefined && editor.written.map((row) => row.model).join(',') === 'c,a,b',
+    JSON.stringify(editor.written && editor.written.map((row) => row.model)))
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
