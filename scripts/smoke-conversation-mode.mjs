@@ -7872,6 +7872,24 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T160 a child the plugin did not route is still written down', lines.length === 1 && lines[0].data.via === 'caller' && lines[0].session === owner, JSON.stringify(foreign.records))
     foreign.end('foreign-child')
   }
+  // The Host's own payload, end to end on the wiring: one delegation at a time,
+  // every child starts and ends, and the ladder must come back to empty each time.
+  {
+    const serial = boot160('celestia/glm-5.3-flash*6\ncelestia/deepseek-v4.1-flash-1017*8\ncelestia/sensenova-6.8-flash')
+    const session = {}
+    session.header = { id: 'parent-serial' }
+    serial.policy.set(session, [FLASH, DEEP])
+    const seen = []
+    for (let index = 0; index < 7; index += 1) {
+      const call = await serial.call({ session })
+      seen.push(call.exec.arguments.model)
+      serial.start('child-' + index, { provider: 'celestia', model: call.exec.arguments.model }, session)
+      serial.end('child-' + index)
+    }
+    A('T160 one delegation at a time never spills down the ladder', seen.every((model) => model === 'glm-5.3-flash'), JSON.stringify(seen))
+    A('T160 and every slot comes back after each child ends', serial.api.state().ladder.every((rung) => rung.live === 0), JSON.stringify(serial.api.state()))
+    A('T160 and every started child left a record in its session', serial.records.length === 7 && serial.records.every((record) => record.session === session && record.data.via === 'ladder'), JSON.stringify(serial.records.map((record) => record.data.via)))
+  }
   for (const dispose of closed.disposers) dispose()
   let threw = false
   try { tool.execute() } catch (error) { threw = /not running/.test(String(error)) }
