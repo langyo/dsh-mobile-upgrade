@@ -7235,6 +7235,73 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     'the fix rides a host class name: if the name changes, nothing else would notice')
 }
 
+
+// T162: A MODEL SWITCH THIS PLUGIN MAKES MUST NOT COST THE CONVERSATION ITS GOAL.
+// The Host disarms a goal on its own turn-failure edge — the very edge the
+// fallback lane reacts to — so the engine snapshots the armed state before the
+// switch and puts it back afterwards, in both directions.
+{
+  const engine = (goals) => {
+    const ctx = {
+      get: (name) => (name === 'goals' ? goals : undefined),
+      logger: { info() {}, warn() {}, error() {} },
+    }
+    return ctx
+  }
+  // The helpers live inside the engine closure; slice them out and run them.
+  const source = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
+  const from = source.indexOf('  /** The mounted goal service, or null when this deployment has none. */')
+  const to = source.indexOf('  function restoreOriginal(sessionId, entry) {', from)
+  A('T162 the goal guard is a block this test can run', from > 0 && to > from)
+  const build = (goals, log) => {
+    const ctx = { get: (name) => (name === 'goals' ? goals : undefined), logger: log }
+    const logger = log
+    return new Function('ctx', 'logger', source.slice(from, to) + '\n;return { goalSnapshot, rearmGoalAfterSwitch }')(ctx, logger)
+  }
+  const makeGoal = (phase, activation) => ({ id: 'goal-1', revision: 3, phase, activation })
+  {
+    let goal = makeGoal('active', 'armed')
+    const goals = {
+      get: () => goal,
+      resume: () => { goal = { ...goal, revision: goal.revision + 1, activation: 'armed' } },
+    }
+    const guard = build(goals, { info() {}, warn() {}, error() {} })
+    const before = guard.goalSnapshot({})
+    A('T162 an armed goal is remembered before the switch', before !== null && before.activation === 'armed', JSON.stringify(before))
+    // The Host's failure edge lands after the switch and disarms it.
+    goal = makeGoal('active', 'disarmed')
+    // The guard defers one macrotask; run it now instead of waiting.
+    const realTimer = globalThis.setTimeout
+    globalThis.setTimeout = (fn) => { fn(); return { unref() {} } }
+    try { guard.rearmGoalAfterSwitch({}, before) } finally { globalThis.setTimeout = realTimer }
+    A('T162 the goal is armed again after the switch', goal.activation === 'armed', JSON.stringify(goal))
+  }
+  {
+    let goal = makeGoal('active', 'disarmed')
+    const goals = { get: () => goal, resume: () => { throw new Error('must not be called') } }
+    const guard = build(goals, { info() {}, warn() {}, error() {} })
+    const before = guard.goalSnapshot({})
+    const realTimer2 = globalThis.setTimeout
+    globalThis.setTimeout = (fn) => { fn(); return { unref() {} } }
+    try { guard.rearmGoalAfterSwitch({}, before) } finally { globalThis.setTimeout = realTimer2 }
+    A('T162 a goal that was already disarmed is left alone', goal.activation === 'disarmed', JSON.stringify(goal))
+  }
+  {
+    let goal = makeGoal('paused', 'disarmed')
+    const goals = { get: () => goal, resume: () => { throw new Error('must not be called') } }
+    const guard = build(goals, { info() {}, warn() {}, error() {} })
+    const before = guard.goalSnapshot({})
+    const realTimer3 = globalThis.setTimeout
+    globalThis.setTimeout = (fn) => { fn(); return { unref() {} } }
+    try { guard.rearmGoalAfterSwitch({}, before) } finally { globalThis.setTimeout = realTimer3 }
+    A('T162 a paused goal stays paused', goal.phase === 'paused', JSON.stringify(goal))
+  }
+  {
+    const guard = build(undefined, { info() {}, warn() {}, error() {} })
+    A('T162 a deployment with no goal service is not a failure', guard.goalSnapshot({}) === null)
+  }
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
