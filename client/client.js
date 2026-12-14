@@ -2348,20 +2348,21 @@ function mfxTr(hans, hant, en) {
 				// Matching the position instead of a class covers all three.
 				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important; }",
 				"@media (max-width: 1023px) {",
-				// The host's own header chips fold away; the collector pill
-				// (data-mfx-collector on its root) takes the whole row. The
-				// slot outlet renders one display:contents anchor
-				// div[data-slot=...] around the entry list, so the sibling
-				// chips are the anchor's children, not the container's.
-				"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { display: none !important; }",
-				"  [class*=\"_headerActions\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
-				"  [data-slot=\"conversation.session.header.actions\"] > *:not([data-mfx-collector])",
-				"  { display: none !important; }",
-				"  [class*=\"_headerUtilities\"] { display: none !important; }",
-				// view tabs, if a session grows more than one, scroll instead
-				// of overflowing the row
-				"  [class*=\"_tabs\"] { overflow-x: auto !important; scrollbar-width: none !important; }",
-				"  [class*=\"_tabs\"]::-webkit-scrollbar { display: none !important; }",
+			// Carry, not redraw (0.3.0). The Host header already owns everything a
+			// phone needs: the lineage capsule sits inside the title crumbs
+			// (nav[class*=\"_crumbs\"]), the session panel with subagents + background
+			// jobs sits in _headerUtilities, and the cost / usage cards Claude Style
+			// mounts sit in _headerActions. The old rules hid all three and replaced
+			// them with a plugin-drawn pill; none of them is hidden or restyled now.
+			// What a phone still needs is the one thing the desktop row already has
+			// above (rule set 1): a title row that scrolls sideways instead of being
+			// clipped, and chips that keep their natural width so nothing collapses.
+			"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { overflow-x: auto !important; scrollbar-width: none !important; overscroll-behavior-x: contain !important; min-width: 0 !important; }",
+			"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label]::-webkit-scrollbar { display: none !important; }",
+			"  [class*=\"_titleCluster\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
+			"  [class*=\"_headerActions\"], [class*=\"_headerUtilities\"] { flex: 0 0 auto !important; }",
+			"  [class*=\"_tabs\"] { overflow-x: auto !important; scrollbar-width: none !important; }",
+			"  [class*=\"_tabs\"]::-webkit-scrollbar { display: none !important; }",
 				// count-chip label collapse: the collector pill is the query
 				// container (container-type:inline-size on the button), so a
 				// pill whose content box is narrower than ~160px (~183px
@@ -2829,6 +2830,11 @@ function mfxTr(hans, hant, en) {
 			}
 
 			function CollectorPill(props) {
+				// Retired on 0.3.0: the Host header now carries its own title row,
+				// lineage capsule, session panel and the cards other plugins mount,
+				// and the narrow-screen stylesheet below no longer hides any of them.
+				// Nothing is drawn here any more.
+				return null
 				var sessionId = props.sessionId;
 				var useSessions = props.useSessions;
 				var narrow = useMfxNarrow();
@@ -3594,16 +3600,9 @@ function mfxTr(hans, hant, en) {
 					sheet);
 			}
 
-			ctx.slots.inject("conversation.session.header.actions", function () {
-				return ctx.slots.register({
-					name: "conversation.session.header.actions",
-					id: "mfx-header-collector",
-					// the pill replaces the whole header row on phones; on
-					// desktops it renders null and the host chips stay
-					order: -20,
-					label: function () { return mfxT("顶部收纳", "頂部收納", "Header collector"); }
-				}, CollectorPill);
-			});
+			// The narrow-header collector is retired (0.3.0): the Host header carries its own
+			// title row, lineage capsule and session panel, and the stylesheet no longer hides
+			// any of them, so nothing is registered in this slot any more.
 		}
 
 		// ---------- 14. list render throttle ----------
