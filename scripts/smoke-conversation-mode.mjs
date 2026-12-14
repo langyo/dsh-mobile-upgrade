@@ -7416,9 +7416,16 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     agent.phaseKey = 'moved'
     emitEvent('goal/activation-changed', { sessionId: 'goal-moved' })
     await advance(0)
-    // The goal moved on underneath (a new revision) while it was away: not ours to resume.
+    // The goal moved on underneath (a new revision) while the engine was not
+    // looking: no event reached it. Not ours to resume against the old reference.
+    // (An edit the engine DID see now carries the memory forward — that is the
+    // other case, below — so this one must arrive with no edge at all.)
     world.state.goal = { ...world.state.goal, revision: 6, activation: 'disarmed' }
-    await failAndSwitch(agent, world)
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-moved' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
     A('T162 a goal that moved on is left alone, not resumed against a stale reference',
       world.state.resumes.length === 0 && world.state.attempts === 0 && agent.selection.model === 'c',
       JSON.stringify(world.state))
@@ -7475,6 +7482,15 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       world.state.attempts === 1 && agent.selection.model === 'c' && agent.followed.length === 1,
       JSON.stringify({ attempts: world.state.attempts, model: agent.selection.model, followed: agent.followed.length }))
     A('T162 and the engine still records the demotion', goalEngine.inspect().demoted.some((entry) => entry.original?.model === 'b'), JSON.stringify(goalEngine.inspect().demoted.map((entry) => entry.original)))
+    // A refused resume settles the question: the next switch must not ask again.
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-budget', goal: { ...world.state.goal } })
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-budget' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 a refused resume is not asked again by the next switch', world.state.attempts === 0 && world.state.reads === 0, JSON.stringify({ attempts: world.state.attempts, reads: world.state.reads }))
   }
   {
     // Without a goal there is nothing to carry the conversation on: the nudge goes.
@@ -7628,6 +7644,73 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     agent.session.__events.length = 0
     CFG.conversationModeWakeIntervalMs = wakeIntervalBefore
   }
+  // The other side of the same coin: an edit made while the goal was disarmed
+  // (parked, past max-tokens) must not strand the memory at the old revision.
+  {
+    const world = goalWorld({ id: 'g-edit-off', revision: 2, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-edit-off', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-edit-off' })
+    await advance(0)
+    // Disarmed by the Host (parked), then edited while waiting.
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-edit-off', goal: { ...world.state.goal } })
+    world.state.goal = { ...world.state.goal, revision: 3, objective: 'edited while parked' }
+    emitEvent('session/event', { id: 'goal-edit-off' }, { type: 'goal/change', data: { operation: 'edit' } })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 an edit made while disarmed still lets the next switch re-arm the goal', world.state.resumes.length === 1 && world.state.resumes[0].revision === 3 && world.state.goal.activation === 'armed', JSON.stringify({ resumes: world.state.resumes, goal: world.state.goal }))
+  }
+  // The batch cap counts REAL switches: a re-armed restore is one (it moved
+  // the model back), so it must be counted or a batch of one would move two.
+  {
+    const world = goalWorld({ id: 'g-cap', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-cap', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-cap' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    emitEvent('goal/activation-changed', { sessionId: 'goal-cap', goal: { ...world.state.goal } })
+    emitEvent('session/event', { id: 'goal-cap' }, { type: 'turn/start', data: { turn: 2 } })
+    await advance(0)
+    emitEvent('session/event', { id: 'goal-cap' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+    await advance(0)
+    await advance(4000)
+    // Drain the queue with a batch of one, then read the batch that moved it.
+    let moved = null
+    for (let pass = 0; pass < 40 && agent.selection.model !== 'b'; pass += 1) {
+      const result = await goalEngine.restoreNow()
+      if (agent.selection.model === 'b') moved = result
+    }
+    A('T162 a re-armed restore is counted as a restore', moved !== null && moved.restored === 1, JSON.stringify(moved))
+  }
+  // A read that fails is not a refusal: the memory stays for the next switch.
+  {
+    const world = goalWorld({ id: 'g-readfail', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-readfail', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-readfail' })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-readfail', goal: { ...world.state.goal } })
+    await advance(0)
+    const realGet = world.goals.get
+    world.goals.get = () => { throw new Error('projection is corrupt') }
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-readfail' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 a failed read does not fail the switch', agent.selection.model === 'c' && agent.followed.length === 1, JSON.stringify({ model: agent.selection.model, followed: agent.followed.length }))
+    world.goals.get = realGet
+    // The memory survived the read failure: the next switch still re-arms.
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-readfail' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 and a failed read leaves the memory for the next switch', world.state.resumes.length === 1, JSON.stringify({ resumes: world.state.resumes, model: agent.selection.model }))
+  }
   // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
   {
@@ -7770,7 +7853,9 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 the way back skipped its own message', agent.selection.model === 'b' && agent.followed.length === before, JSON.stringify({ model: agent.selection.model, said: agent.followed.map((m) => m.content?.[0]?.text) }))
     await advance(4000)
     const said = agent.followed.slice(before).map((m) => m.content?.[0]?.text)
-    A('T162 the way-back fallback does not claim a backup model', said.length === 1 && said[0] !== 'Continuing on a backup model.', JSON.stringify(said))
+    // Exact, not "is not the backup copy": the fallback must not claim a
+    // recovery it never observed either.
+    A('T162 the way-back fallback does not claim a backup model', said.length === 1 && said[0] === 'Continuing.', JSON.stringify(said))
   }
   // The activation listener is owned by the engine: dispose() must remove it.
     const before = listeners.get('goal/activation-changed')?.length ?? 0
