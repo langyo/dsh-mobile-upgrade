@@ -6743,7 +6743,26 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
   A('T151 the stylesheet is exactly the four pinned rules',
     canonical === PINNED_STYLESHEET,
     canonical === PINNED_STYLESHEET ? '' : 'first difference near: ' + firstDifference(canonical, PINNED_STYLESHEET))
-  const selectorsOf = (text) => text.split('\n').map((line) => line.slice(0, line.indexOf(' { '))).filter((line) => !line.startsWith('@'))
+  // A rule nested inside an @media block is emitted ON THE SAME LINE as the
+  // block's own header (`@media (...) { rule { ... }`), so a plain line split
+  // never sees it as a selector of its own — the narrow-screen crumbs rule,
+  // the FIRST child of that block, was invisible to the scope check below.
+  // Split on depth instead: every `{` opens a rule whose selector is the text
+  // back to the previous `{`, `}` or `;`.
+  const selectorsOf = (text) => {
+    const out = []
+    let start = 0
+    for (let index = 0; index < text.length; index += 1) {
+      const char = text[index]
+      if (char !== '{') continue
+      const head = text.slice(start, index).trim()
+      const bar = Math.max(head.lastIndexOf('}'), head.lastIndexOf(';'))
+      const selector = head.slice(bar + 1).trim()
+      if (selector !== '' && !selector.startsWith('@')) out.push(selector)
+      start = index + 1
+    }
+    return out
+  }
   A('T151 every selector that touches a crumb sits under the header scope',
     selectorsOf(canonical).filter((line) => /crumb/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
     JSON.stringify(selectorsOf(canonical).filter((line) => /crumb/.test(line))))
