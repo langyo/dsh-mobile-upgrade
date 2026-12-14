@@ -7317,12 +7317,16 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   for (const item of liveEngines) { try { item.dispose() } catch { /* */ } }
   // The Host's order: disarm on agent/error, then turn/end; the engine switches after.
   const failAndSwitch = (agent, world) => {
-    // Counters start at the switch: the arming pass before it read the goal too,
-    // and the question here is what THIS decision touched.
+    // The Host's real order: the disarm lands on agent/error and CARRIES an
+    // activation edge; the engine reacts to turn/end one macrotask later. Both
+    // edges are sent here, so a guard that forgets on "not armed" is caught.
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: agent.session.id, goal: { ...world.state.goal } })
+    // Counters start at the switch: the disarm edge above read the goal too, and
+    // the question here is what THIS decision touched.
     world.state.reads = 0
     world.state.readsBy = {}
     world.state.attempts = 0
-    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
     emitEvent('session/event', { id: agent.session.id }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
     return advance(0)
   }
@@ -7469,7 +7473,22 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 and the engine still records the demotion', goalEngine.inspect().demoted.some((entry) => entry.original?.model === 'b'), JSON.stringify(goalEngine.inspect().demoted.map((entry) => entry.original)))
   }
   {
-    // The already-armed gate: a goal still armed at switch time is left alone, and
+    // An edit in the goal panel bumps the revision and keeps the goal armed without
+  // any activation edge. Forgetting on it would leave the next switch unable to
+  // restore an armed goal — one edit would silently disable the guard.
+  {
+    const world = goalWorld({ id: 'g-edit', revision: 3, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-edited', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-edited' })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, revision: 4, objective: 'edited' }
+    emitEvent('session/event', { id: 'goal-edited' }, { type: 'goal/change', data: { operation: 'edit' } })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 an edited goal is still re-armed after the switch', world.state.goal.activation === 'armed' && world.state.resumes.length === 1 && world.state.resumes[0].revision === 4, JSON.stringify(world.state))
+  }
+  // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
   {
     const world = goalWorld({ id: 'g-armed', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
