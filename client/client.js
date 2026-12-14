@@ -2217,7 +2217,9 @@ function mfxTr(hans, hant, en) {
 			     while `ctx.jobs.watchRows(sessionId)` holds the feed open;
 			   * `openSubagent`/`open` left the sessions face — navigation goes
 			     through `ctx.uiWorkspace.openSession(idOrAddress)`.
-			   The helpers below bridge the pill onto those faces. All host
+			   The helpers below were the pill's bridge onto those faces; the pill is
+			   retired, and the helpers stay only because its (dead) body still calls
+			   them. All host
 			   reads are feature-detected: an older host keeps its paths, a
 			   newer one must never throw inside a slot render (a throw hands
 			   the entry to the host's error boundary, which is exactly how

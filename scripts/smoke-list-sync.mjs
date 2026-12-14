@@ -246,13 +246,23 @@ const ctx = {
   slots: {
     // the real outlet runs the entry factory at once; so does this one, or
     // a `register` inside it would never be reached and never recorded
-    inject: (_name, factory) => { try { factory() } catch (e) { /* a face this smoke does not fake */ } },
-    register: (options) => { registeredSlotIds.push(options.id); return {} },
+    // `register` is recorded TOGETHER with the slot it was offered to: the
+    // retirement is about a slot (nothing of this plugin in the session
+    // header), not about one id — a pill re-registered under a new id must
+    // be caught just the same.
+    inject: (name, factory) => {
+      // the outlet is synchronous: a `register` inside the factory happens
+      // before the call returns, so the slot name is known at that moment
+      currentSlot = name
+      try { factory() } catch (e) { /* a face this smoke does not fake */ } finally { currentSlot = null }
+    },
+    register: (options) => { registeredSlots.push({ slot: currentSlot, id: options.id }); return {} },
   },
   remote: { settings: { describe: async () => [] } },
   get: (name) => (name === 'connection' ? connectionFace : undefined),
 }
-const registeredSlotIds = []
+const registeredSlots = []
+let currentSlot = null
 
 // ---- boot -------------------------------------------------------------------
 
@@ -260,9 +270,11 @@ eval(src)
 const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
-A('the retired narrow-header collector is not registered in the header slot',
-  !registeredSlotIds.includes('mfx-header-collector'),
-  'registered: ' + registeredSlotIds.join(','))
+const HEADER_SLOTS = ['conversation.session.header.actions', 'conversation.session.header.utilities', 'conversation.session.header.lineage']
+const inHeaderSlots = registeredSlots.filter((entry) => HEADER_SLOTS.includes(entry.slot))
+A('nothing of this plugin is registered in the session header slots (the collector is retired, whatever id it goes by)',
+  inHeaderSlots.length === 0,
+  'registered in header slots: ' + JSON.stringify(inHeaderSlots) + ' / all: ' + JSON.stringify(registeredSlots.map((entry) => entry.slot + '#' + entry.id)))
 const dbg = () => windowStub.__mfxListSyncDebug()
 // The 7b connection card renders on a 500ms tick against the same fake clock
 // and writes the stuck-list story into this row's data-on attribute.

@@ -6740,7 +6740,7 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
 [class*=_tabs]::-webkit-scrollbar { display: none !important }
 @container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`
   const canonical = canonBody(0, css.length)
-  A('T151 the stylesheet is exactly the four pinned rules',
+  A('T151 the stylesheet is exactly the pinned rules (4 wide-screen, 5 narrow-screen, 1 dead container query)',
     canonical === PINNED_STYLESHEET,
     canonical === PINNED_STYLESHEET ? '' : 'first difference near: ' + firstDifference(canonical, PINNED_STYLESHEET))
   // A rule nested inside an @media block is emitted ON THE SAME LINE as the
@@ -6800,11 +6800,18 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
     // must not slip through because one member is the dead count-label rule.
     // The attribute operator is not assumed either (`=` or `*=` both count),
     // and the declaration is matched with optional whitespace before the colon.
-    const members = splitTop(rule.selector).filter((one) => !/scrollbar/.test(one) && !/mfx-count-label/.test(one))
+    // The exemption is for the dead rule's OWN selector compound, not for any
+    // selector that merely mentions the class: `:has(.mfx-count-label)` hides a
+    // real chip row and must not ride on that exemption.
+    const members = splitTop(rule.selector).filter((one) => !/scrollbar/.test(one) && !/^(header\[data-window-drag\] )?\[data-mfx-collector\] \[data-mfx-counts\] \.mfx-count-label$/.test(one))
     const touchesHeader = members.some((one) => /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot[^\]]*conversation\.session\.header\.(actions|utilities)/.test(one))
     return touchesHeader && /display\s*:\s*none|visibility\s*:\s*hidden/.test(rule.body)
   }
-  A('T151 no rule hides any part of the session header chrome',
+  // Scoped by name to what is actually checked: the crumbs row, the two chip
+  // rows, the title cluster and the two header slot outlets. Other header
+  // parts (the lineage slot, the session-panel button, …) and other ways of
+  // hiding (height 0, opacity, …) are NOT covered — say so here, not in a name.
+  A('T151 no rule hides the crumbs row, the chip rows, the title cluster or the actions/utilities outlets',
     rulesOf(canonical).every((rule) => !hidesHeaderChrome(rule)),
     JSON.stringify(rulesOf(canonical).filter(hidesHeaderChrome)))
   A('T151 the header chip rows stay inside the session header scope',
