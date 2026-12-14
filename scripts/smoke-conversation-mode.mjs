@@ -7732,6 +7732,42 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     await failAndSwitch(agent, world)
     A('T162 a goal the operator stopped is not resurrected by the next switch', world.state.resumes.length === 0 && world.state.goal.activation === 'disarmed', JSON.stringify(world.state))
   }
+  // The provisional nudge must say what the switch actually did: the way down
+  // is on a backup model, the way back is not.
+  {
+    const world = goalWorld({ id: 'g-down-text', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-down-text', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-down-text' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    await advance(4000)
+    const said = agent.followed.map((m) => m.content?.[0]?.text)
+    A('T162 the way-down fallback names the backup model', said.length === 1 && said[0] === 'Continuing on a backup model.', JSON.stringify(said))
+  }
+  {
+    const world = goalWorld({ id: 'g-back-text', revision: 3, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-back-text', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-back-text' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    emitEvent('goal/activation-changed', { sessionId: 'goal-back-text', goal: { ...world.state.goal } })
+    emitEvent('session/event', { id: 'goal-back-text' }, { type: 'turn/start', data: { turn: 2 } })
+    await advance(0)
+    emitEvent('session/event', { id: 'goal-back-text' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+    await advance(0)
+    await advance(4000)
+    const before = agent.followed.length
+    // The goal is still armed, so the restore skips its own message and owes a
+    // provisional one instead. Let that fallback be the thing that speaks.
+    for (let pass = 0; pass < 40 && agent.selection.model !== 'b'; pass += 1) await goalEngine.restoreNow()
+    await advance(0)
+    A('T162 the way back skipped its own message', agent.selection.model === 'b' && agent.followed.length === before, JSON.stringify({ model: agent.selection.model, said: agent.followed.map((m) => m.content?.[0]?.text) }))
+    await advance(4000)
+    const said = agent.followed.slice(before).map((m) => m.content?.[0]?.text)
+    A('T162 the way-back fallback does not claim a backup model', said.length === 1 && said[0] !== 'Continuing on a backup model.', JSON.stringify(said))
+  }
   // The activation listener is owned by the engine: dispose() must remove it.
     const before = listeners.get('goal/activation-changed')?.length ?? 0
     goalEngine.dispose()
