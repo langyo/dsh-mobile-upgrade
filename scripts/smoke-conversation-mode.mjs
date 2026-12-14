@@ -7344,6 +7344,9 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 and the resume carried the exact revision the goal still had',
       world.state.attempts === 1 && world.state.resumes.length === 1 && world.state.resumes[0].revision === 3,
       JSON.stringify({ attempts: world.state.attempts, resumes: world.state.resumes }))
+    // The goal loop queues its own round once re-armed; a nudge on top of that
+    // would be a second user message and a second turn for the same failure.
+    A('T162 a re-armed goal means no extra continue message', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
   }
   {
     // The case this engine actually owns. An engine that never saw this goal
@@ -7473,7 +7476,16 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 and the engine still records the demotion', goalEngine.inspect().demoted.some((entry) => entry.original?.model === 'b'), JSON.stringify(goalEngine.inspect().demoted.map((entry) => entry.original)))
   }
   {
-    // An edit in the goal panel bumps the revision and keeps the goal armed without
+    // Without a goal there is nothing to carry the conversation on: the nudge goes.
+  {
+    const world = goalWorld({ id: 'g-none', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-less', { provider: 'goal-routed', model: 'b' })
+    // The engine never sees this goal armed: no activation edge, so no memory.
+    await failAndSwitch(agent, world)
+    A('T162 a switch with no remembered goal still sends the continue', world.state.resumes.length === 0 && agent.followed.length === 1, JSON.stringify({ resumes: world.state.resumes, followed: agent.followed.length }))
+  }
+  // An edit in the goal panel bumps the revision and keeps the goal armed without
   // any activation edge. Forgetting on it would leave the next switch unable to
   // restore an armed goal — one edit would silently disable the guard.
   {
