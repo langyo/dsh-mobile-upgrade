@@ -6795,11 +6795,14 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
   // rules this PR deleted was the actions-slot `display: none`, so hiding that
   // through the slot selector has to be refused as loudly as hiding the row.
   const hidesHeaderChrome = (rule) => {
-    // `:not([data-mfx-collector])` is a slot rule excluding the plugin, not a rule
-    // about the plugin: exclude only the dead count-label rule and the scrollbars.
-    if (/scrollbar/.test(rule.selector) || /mfx-count-label/.test(rule.selector)) return false
-    const touchesHeader = /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot=conversation\.session\.header\.(actions|utilities)/.test(rule.selector)
-    return touchesHeader && /display:\s*none|visibility:\s*hidden/.test(rule.body)
+    // Exemptions are PER MEMBER: a selector list like
+    //   `[data-slot=…header.actions], .mfx-count-label { display: none }`
+    // must not slip through because one member is the dead count-label rule.
+    // The attribute operator is not assumed either (`=` or `*=` both count),
+    // and the declaration is matched with optional whitespace before the colon.
+    const members = splitTop(rule.selector).filter((one) => !/scrollbar/.test(one) && !/mfx-count-label/.test(one))
+    const touchesHeader = members.some((one) => /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot[^\]]*conversation\.session\.header\.(actions|utilities)/.test(one))
+    return touchesHeader && /display\s*:\s*none|visibility\s*:\s*hidden/.test(rule.body)
   }
   A('T151 no rule hides any part of the session header chrome',
     rulesOf(canonical).every((rule) => !hidesHeaderChrome(rule)),
