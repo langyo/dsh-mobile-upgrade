@@ -227,7 +227,7 @@ const ctx = {
     currentDisposers = saved
     disposers.push(() => { for (const d of own) { try { d() } catch { /* */ } } })
   },
-  inject(_deps, fn) { fn({ get: ctx.get }) },
+  inject(_deps, fn) { fn({ get: ctx.get, on: (key, handler) => ctx.on(key, handler) }) },
   logger() { return { info() {}, warn(...a) { if (String(a[0]).includes('[release]')) console.error(a.join(' ')) }, error() {} } },
 }
 const disposers = []
@@ -801,7 +801,10 @@ A('T11 an unwrapped lane string survives parseLane',
         conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017',
         conversationModeBuckets: 'zai:fiveHour',
       }))
-      return probe.inspect().lane.length === 2
+      const parsed = probe.inspect().lane.length === 2
+      // Retire the probe: left alive it keeps reacting to every later session.
+      probe.dispose()
+      return parsed
     })())
   }
 }
@@ -7237,118 +7240,241 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
 
 
 
+
 // T162: A MODEL SWITCH THIS PLUGIN MAKES MUST NOT COST THE CONVERSATION ITS GOAL.
-// The Host disarms a goal on its own failure edge, BEFORE this engine can react, so
-// the engine remembers the last time the goal was seen armed and restores that after
-// a switch — and forgets it the moment the operator stops the goal on purpose.
+// The Host disarms a goal on `agent/error`, BEFORE this engine can react, so the
+// engine remembers the last time the goal was seen armed and restores that after
+// a switch — and never resurrects a goal a human stopped. Everything here drives
+// the REAL engine on the suite's own harness, on the real timing: the Host disarms
+// first, the engine switches one macrotask later.
+//
+// WHY EVERY ASSERTION BELOW IS COUNTED RATHER THAN OBSERVED. Every guard this
+// block covers is a REFUSAL, and a refusal looks identical from the outside to a
+// path that was never taken: the goal stays active and disarmed either way. An
+// earlier version of this block asserted only on the goal's own state, so all
+// five guards could be deleted at once and the suite stayed green — it was
+// proving the goal was left alone, not that anything had decided to leave it
+// alone. Three counters fix that, one per way a refusal can happen: "reads"
+// (the engine never even asked the goal service), "attempts" (it asked, and the
+// Host refused), "resumes" (it went through). Each guard below is pinned by the
+// counter pair that only IT can produce, and each was verified by mutating the
+// one product line and watching this block go red:
+//   A  the memory gate      (only goals this engine watched arm)  reads === 0
+//   B  the stop path        (pause/block/complete/clear forget)   reads === 0
+//   C  the phase gate       (goal must still be active)           reads > 0, attempts === 0
+//   D  the stale-reference  (id + exact revision still match)     reads === 1, attempts === 0
+//   E  the restore direction (the return to the plan model)       a second resume
+//   F  the re-arm itself    (removed)                             no resume at all
+// C's fixture deliberately holds the revision still. A Host pause bumps it, which
+// makes the stale-reference check refuse the same resume in the same situation,
+// so against a faithful pause C and D ARE redundant and C could rot into dead
+// code unnoticed. The unchanged-revision shape keeps C individually falsifiable.
 {
-  const source = readFileSync(join(root, 'lib', 'conversation-mode.js'), 'utf8')
-  const from = source.indexOf('  /** The mounted goal service, or null when this deployment has none. */')
-  const to = source.indexOf('  function restoreOriginal(sessionId, entry) {', from)
-  A('T162 the goal guard is a block this test can run', from > 0 && to > from)
-  const build = (goals, agent) => {
-    const ctx = { get: (name) => (name === 'goals' ? goals : name === 'agents' ? { get: () => agent } : undefined) }
-    const logger = { info() {}, warn() {}, error() {} }
-    return new Function('ctx', 'logger', source.slice(from, to) + '\n;return { rememberGoalArmed, forgetGoalArmed, rearmGoalAfterSwitch, watchGoal }')(ctx, logger)
-  }
-  const makeGoal = (phase, activation) => ({ id: 'goal-1', revision: 3, phase, activation })
-  // A faithful double: resume really flips the state, the way the Host does.
-  const world = (goal) => {
-    const calls = []
+  // A faithful goals double, shaped like the Host's: resume validates the phase and
+  // the exact revision, bumps the revision, and really flips the state. The
+  // counters are what makes the SAFETY half observable at all. "resumes" alone
+  // cannot tell three different facts apart — a resume the Host refused, a resume
+  // this engine never attempted, and a resume that never reached the service all
+  // leave it empty. "attempts" says the Host was asked; "readsBy" says which
+  // guard in the engine the goal reached, because each one returns its own answer.
+  const goalWorld = (initial) => {
+    const state = { goal: initial, resumes: [], attempts: 0, reads: 0, readsBy: {} }
     const goals = {
-      get: () => goal.value,
-      resume: (agent, ref) => { calls.push({ agent, ref }); goal.value = { ...goal.value, revision: goal.value.revision + 1, activation: 'armed' } },
+      get: (agent) => {
+        const key = agent?.phaseKey ?? 'other'
+        state.readsBy[key] = (state.readsBy[key] ?? 0) + 1
+        state.reads += 1
+        return state.goal ?? undefined
+      },
+      resume: (agent, ref) => {
+        state.attempts += 1
+        const now = state.goal
+        if (now === null || now.phase === 'complete') throw new Error('goal resume has an invalid phase transition')
+        if (now.activation === 'armed') throw new Error('goal is already active and armed')
+        if (ref.id !== now.id || ref.revision !== now.revision) throw new Error('goal resume has a stale revision')
+        state.resumes.push(ref)
+        state.goal = { ...now, revision: now.revision + 1, activation: 'armed' }
+      },
     }
-    return { goal, calls, goals }
+    return { state, goals }
+  }
+  // One engine instance of its own, so the shared boot engine never sees a goal face.
+  const goalCtx = {
+    ...ctx,
+    get(name) { return name === 'goals' ? goalsFace : ctx.get(name) },
+  }
+  let goalsFace = null
+  // The suite's shared engines also watch every session and would step the goal
+  // agents first. Retire them for this block — a re-apply supersedes the older
+  // installation the same way — and bring them back on the way out.
+  const goalConfig = () => ({ ...CFG, conversationModeEnabled: true, conversationModeStrategy: 'fallback', conversationModeLane: 'goal-routed/a\ngoal-routed/b\ngoal-routed/c' })
+  const goalEngine = installConversationMode(goalCtx, ctx.logger(), goalConfig, { appendPluginRecord: hostAppendPluginRecord })
+  disposers.push(() => { try { goalEngine.dispose() } catch { /* */ } })
+  const goalFailure = { code: 'QUOTA', message: '已达到 5 小时的使用上限' }
+  // Retire the engines that are still live at this point (the boot engine and
+  // coldEngine); the rest of the suite's installations have disposed themselves.
+  const liveEngines = [engine, typeof coldEngine === 'undefined' ? null : coldEngine].filter((item) => item !== null && typeof item.dispose === 'function')
+  for (const item of liveEngines) { try { item.dispose() } catch { /* */ } }
+  // The Host's order: disarm on agent/error, then turn/end; the engine switches after.
+  const failAndSwitch = (agent, world) => {
+    // Counters start at the switch: the arming pass before it read the goal too,
+    // and the question here is what THIS decision touched.
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('session/event', { id: agent.session.id }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
+    return advance(0)
   }
   {
-    const state = { value: makeGoal('active', 'armed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    guard.rememberGoalArmed('s1')
-    // The Host's failure edge disarms before the switch.
-    state.value = makeGoal('active', 'disarmed')
-    guard.rearmGoalAfterSwitch('s1')
-    A('T162 a disarm nobody asked for is undone after the switch', state.value.activation === 'armed' && w.calls.length === 1, JSON.stringify({ activation: state.value.activation, calls: w.calls.length }))
+    const world = goalWorld({ id: 'g1', revision: 3, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-armed', { provider: 'goal-routed', model: 'b' })
+    // The engine first has to SEE the goal armed, through the signal the Host sends.
+    emitEvent('goal/activation-changed', { sessionId: 'goal-armed' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 a quota failure switches the model and leaves the goal armed',
+      agent.selection.model === 'c' && world.state.goal.activation === 'armed',
+      JSON.stringify({ model: agent.selection.model, goal: world.state.goal }))
+    A('T162 and the resume carried the exact revision the goal still had',
+      world.state.attempts === 1 && world.state.resumes.length === 1 && world.state.resumes[0].revision === 3,
+      JSON.stringify({ attempts: world.state.attempts, resumes: world.state.resumes }))
   }
   {
-    const state = { value: makeGoal('active', 'armed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    guard.rememberGoalArmed('s2')
-    // The operator stops the goal on purpose; the memory must not survive that.
-    state.value = makeGoal('paused', 'disarmed')
-    guard.forgetGoalArmed('s2')
-    guard.rearmGoalAfterSwitch('s2')
-    A('T162 a goal a human paused is never resurrected by a switch', state.value.phase === 'paused' && w.calls.length === 0, JSON.stringify({ phase: state.value.phase, calls: w.calls.length }))
+    // The case this engine actually owns. An engine that never saw this goal
+    // armed was installed after the goal was created (a settings change disposes
+    // and re-installs), so it owes no revision and must not adopt the goal by
+    // switching models. Nothing else stops it: the goal is active AND disarmed,
+    // which is exactly the shape a model switch exists to repair.
+    const world = goalWorld({ id: 'g0', revision: 4, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-unseen', { provider: 'goal-routed', model: 'b' })
+    await failAndSwitch(agent, world)
+    A('T162 a goal this engine never saw armed is not resurrected by the switch',
+      world.state.resumes.length === 0 && world.state.attempts === 0 && world.state.goal.activation === 'disarmed',
+      JSON.stringify({ attempts: world.state.attempts, resumes: world.state.resumes, goal: world.state.goal }))
+    A('T162 and it never even consulted the goal service for that goal',
+      world.state.reads === 0, 'reads=' + world.state.reads)
   }
   {
-    const state = { value: makeGoal('active', 'armed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    guard.rememberGoalArmed('s3')
-    state.value = makeGoal('active', 'disarmed')
-    guard.rearmGoalAfterSwitch('s3')
-    guard.rearmGoalAfterSwitch('s3')
-    A('T162 a second switch does not resume twice', w.calls.length === 1, JSON.stringify(w.calls))
+    const world = goalWorld({ id: 'g2', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-paused', { provider: 'goal-routed', model: 'b' })
+    // Seen armed first, so the memory is REALLY in place before the pause.
+    emitEvent('goal/activation-changed', { sessionId: 'goal-paused' })
+    await advance(0)
+    // The operator pauses the goal, recorded the way the Host records it: a
+    // durable phase transition that bumps the revision, plus the disarm.
+    world.state.goal = { ...world.state.goal, phase: 'paused', activation: 'disarmed', revision: 2 }
+    emitEvent('session/event', { id: 'goal-paused' }, { type: 'goal/change', data: { operation: 'pause' } })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 a goal the operator paused is not resurrected by the switch',
+      world.state.resumes.length === 0 && world.state.goal.activation === 'disarmed',
+      JSON.stringify(world.state))
+    // The pause is what stops this, not the goal's phase: the memory gate returns
+    // before this engine reads the goal at all. An engine that consulted the
+    // service and merely declined would show a read here.
+    A('T162 and the pause dropped the memory before the engine read the goal',
+      world.state.attempts === 0 && world.state.reads === 0,
+      JSON.stringify({ attempts: world.state.attempts, reads: world.state.reads }))
   }
   {
-    const state = { value: makeGoal('complete', 'disarmed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    guard.rememberGoalArmed('s4')
-    guard.rearmGoalAfterSwitch('s4')
-    A('T162 a finished goal is left alone', w.calls.length === 0 && state.value.phase === 'complete', JSON.stringify(w.calls))
+    // The phase gate's own case, on the shape that isolates it. A Host pause
+    // bumps the revision, so against a faithful pause the stale-reference check
+    // below would refuse the resume too and this gate could be deleted without
+    // turning anything red — the two guards are genuinely redundant there. This
+    // fixture holds the revision still (the shape any other path leaves behind)
+    // so the phase alone is what must refuse it, which is what keeps the phase
+    // gate from rotting into dead code.
+    const world = goalWorld({ id: 'g2b', revision: 2, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-parked', { provider: 'goal-routed', model: 'b' })
+    agent.phaseKey = 'parked'
+    emitEvent('goal/activation-changed', { sessionId: 'goal-parked' })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, phase: 'paused', activation: 'disarmed' }
+    await failAndSwitch(agent, world)
+    A('T162 a goal that left active underneath the engine is not resumed',
+      world.state.resumes.length === 0 && world.state.attempts === 0 && world.state.goal.phase === 'paused',
+      JSON.stringify(world.state))
+    A('T162 and the engine read the goal before declining it',
+      (world.state.readsBy.parked ?? 0) > 0, JSON.stringify(world.state.readsBy))
   }
   {
-    const guard = build(undefined, { session: {} })
-    A('T162 a deployment with no goal service is not a failure', (() => { guard.rememberGoalArmed('s5'); guard.rearmGoalAfterSwitch('s5'); return true })())
+    const world = goalWorld({ id: 'g3', revision: 5, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-moved', { provider: 'goal-routed', model: 'b' })
+    agent.phaseKey = 'moved'
+    emitEvent('goal/activation-changed', { sessionId: 'goal-moved' })
+    await advance(0)
+    // The goal moved on underneath (a new revision) while it was away: not ours to resume.
+    world.state.goal = { ...world.state.goal, revision: 6, activation: 'disarmed' }
+    await failAndSwitch(agent, world)
+    A('T162 a goal that moved on is left alone, not resumed against a stale reference',
+      world.state.resumes.length === 0 && world.state.attempts === 0 && agent.selection.model === 'c',
+      JSON.stringify(world.state))
+    // Same refused-vs-never-attempted ambiguity as above: the goal is active and
+    // disarmed and the memory is in place, so the ONLY thing that can stop this
+    // is the stale-reference check — and it is reached only by reading the goal.
+    A('T162 and the goal was read, then refused for its revision',
+      world.state.reads === 1 && (world.state.readsBy.moved ?? 0) === 1,
+      JSON.stringify(world.state.readsBy))
   }
   {
-    const state = { value: makeGoal('active', 'armed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    const session = { id: 's6' }
-    guard.watchGoal(session, { type: 'goal/change', data: { operation: 'create' } })
-    state.value = makeGoal('active', 'disarmed')
-    guard.rearmGoalAfterSwitch('s6')
-    A('T162 a goal/change event feeds the memory', w.calls.length === 1 && state.value.activation === 'armed', JSON.stringify({ calls: w.calls.length }))
+    // Both directions this engine can switch in, not just the demote lane: the
+    // automatic return to the plan model re-arms the goal too. A re-arm installed
+    // only on the demote path left the operator exactly where the bug started.
+    const world = goalWorld({ id: 'g5', revision: 7, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-restored', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-restored' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    // The Host re-arms the goal on the resume this engine just asked for.
+    emitEvent('goal/activation-changed', { sessionId: 'goal-restored' })
+    await advance(0)
+    const afterDemote = { attempts: world.state.attempts, resumes: world.state.resumes.length }
+    // The next failure edge disarms it again, and now the plan comes back.
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    // The way back is the same capped batch the automatic sweep runs, so walk
+    // the queue until this conversation's turn comes.
+    world.state.attempts = 0
+    for (let pass = 0; pass < 8 && agent.selection.model !== 'b'; pass += 1) await goalEngine.restoreNow()
+    await advance(0)
+    A('T162 the return to the plan model re-arms the goal as well',
+      world.state.attempts === 1 && world.state.resumes.length === afterDemote.resumes + 1
+        && agent.selection.model === 'b' && world.state.goal.activation === 'armed',
+      JSON.stringify({ afterDemote, attempts: world.state.attempts, resumes: world.state.resumes.length, model: agent.selection.model, goal: world.state.goal }))
   }
   {
-    const state = { value: makeGoal('paused', 'disarmed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    const session = { id: 's7' }
-    guard.watchGoal(session, { type: 'goal/change', data: { operation: 'pause' } })
-    state.value = makeGoal('active', 'disarmed')
-    guard.rearmGoalAfterSwitch('s7')
-    A('T162 a pause event drops the memory', w.calls.length === 0, JSON.stringify({ calls: w.calls.length }))
+    const world = goalWorld({ id: 'g4', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-budget', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-budget' })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, maxGoalRounds: 0 }
+    world.goals.resume = () => {
+      world.state.attempts += 1
+      throw new Error('goal exhausted 0 goal rounds; increase maxGoalRounds before resuming')
+    }
+    await failAndSwitch(agent, world)
+    // A thrown resume must cost the switch nothing: the model still moved, the
+    // conversation still got its continue, and the demotion is still recorded.
+    // (This assertion used to end in "|| true", which made it unfalsifiable.)
+    A('T162 a resume that throws never fails the model switch',
+      world.state.attempts === 1 && agent.selection.model === 'c' && agent.followed.length === 1,
+      JSON.stringify({ attempts: world.state.attempts, model: agent.selection.model, followed: agent.followed.length }))
+    A('T162 and the engine still records the demotion', goalEngine.inspect().demoted.some((entry) => entry.original?.model === 'b'), JSON.stringify(goalEngine.inspect().demoted.map((entry) => entry.original)))
   }
   {
-    const state = { value: makeGoal('active', 'armed') }
-    const w = world(state)
-    const guard = build(w.goals, { session: {} })
-    guard.watchGoal({ id: 's8' }, undefined)
-    state.value = makeGoal('active', 'disarmed')
-    guard.rearmGoalAfterSwitch('s8')
-    A('T162 an activation signal with no event feeds the memory', w.calls.length === 1, JSON.stringify({ calls: w.calls.length }))
+    // The activation listener is owned by the engine: dispose() must remove it.
+    const before = listeners.get('goal/activation-changed')?.length ?? 0
+    goalEngine.dispose()
+    const after = listeners.get('goal/activation-changed')?.length ?? 0
+    A('T162 dispose() removes the goal activation listener', before - after === 1, before + '->' + after)
   }
-  // The wiring must actually call the guard in BOTH directions.
-  const bodyOf = (signature, end) => {
-    const at = source.indexOf(signature)
-    return at < 0 ? '' : source.slice(at, end)
-  }
-  const after = (at) => { const next = source.indexOf('\n  function ', at + 1); return next < 0 ? source.length : next }
-  const demoteAt = source.indexOf('  function demote(sessionId, entry, lane) {')
-  const demoteSlice = demoteAt < 0 ? '' : source.slice(demoteAt, after(demoteAt))
-  const restoreSlice = bodyOf('  function restoreOriginal(sessionId, entry) {', after(source.indexOf('  function restoreOriginal(sessionId, entry) {')))
-  A('T162 a demotion re-arms the goal', /rearmGoalAfterSwitch\(sessionId\)/.test(demoteSlice), 'the switch down must call the guard')
-  A('T162 a restore re-arms the goal too', /rearmGoalAfterSwitch\(sessionId\)/.test(restoreSlice), 'the switch back must call the guard')
-  A('T162 the armed memory is fed from the session stream, not a poll', /watchGoal\(session, event\)/.test(source) && /goal\/activation-changed/.test(source), 'the memory needs a signal')
-  // ...and it is the engine's OWN observer that feeds it, so dispose() removes it.
-  const observerAt = source.indexOf("subscribe('session/event', (session, event) => {")
-  const observerBody = observerAt < 0 ? '' : source.slice(observerAt, source.indexOf('ctx.effect(', observerAt + 10))
-  A('T162 the goal watch rides the engine-owned session observer', /watchGoal\(session, event\)/.test(observerBody), 'a second listener would leak past dispose()')
 }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
