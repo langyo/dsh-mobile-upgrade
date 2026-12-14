@@ -7469,11 +7469,47 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 and the engine still records the demotion', goalEngine.inspect().demoted.some((entry) => entry.original?.model === 'b'), JSON.stringify(goalEngine.inspect().demoted.map((entry) => entry.original)))
   }
   {
-    // The activation listener is owned by the engine: dispose() must remove it.
+    // The already-armed gate: a goal still armed at switch time is left alone, and
+  // the engine reads it to find that out (so the gate, not the memory, is what stops it).
+  {
+    const world = goalWorld({ id: 'g-armed', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-still-armed', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-still-armed' })
+    await advance(0)
+    // The Host never disarmed this one: the switch happens with the goal still armed.
+    emitEvent('session/event', { id: 'goal-still-armed' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 a goal still armed at switch time is not resumed again',
+      world.state.resumes.length === 0 && world.state.reads >= 1 && world.state.attempts === 0,
+      JSON.stringify(world.state))
+  }
+  // The activation listener is owned by the engine: dispose() must remove it.
     const before = listeners.get('goal/activation-changed')?.length ?? 0
     goalEngine.dispose()
     const after = listeners.get('goal/activation-changed')?.length ?? 0
     A('T162 dispose() removes the goal activation listener', before - after === 1, before + '->' + after)
+  }
+  // The other three deliberate stops share the pause branch; each must leave the
+  // goal stopped. The phase is put back to active+disarmed afterwards so a phase
+  // gate alone would NOT stop the resume. Note what this does and does not prove:
+  // every real stop bumps the revision, so the stale-reference gate would catch
+  // the same resume — dropping the memory alone cannot be observed here. The
+  // behaviour is pinned; the single layer is redundant by the Host's design.
+  for (const [operation, phase] of [['block', 'blocked'], ['complete', 'complete'], ['clear', 'active']]) {
+    const world = goalWorld({ id: 'g-stop', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-stop-' + operation, { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-stop-' + operation })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, phase, activation: 'disarmed', revision: 2 }
+    emitEvent('session/event', { id: 'goal-stop-' + operation }, { type: 'goal/change', data: { operation } })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, phase: 'active', activation: 'disarmed' }
+    await failAndSwitch(agent, world)
+    A('T162 a ' + operation + ' leaves the goal stopped across the switch',
+      world.state.resumes.length === 0 && world.state.goal.activation === 'disarmed',
+      JSON.stringify({ op: operation, resumes: world.state.resumes.length, reads: world.state.reads }))
   }
 }
 
