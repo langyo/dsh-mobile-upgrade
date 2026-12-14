@@ -7804,6 +7804,25 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 and the block dropped the memory for later switches', world.state.attempts === 0 && world.state.goal.phase === 'blocked', JSON.stringify({ attempts: world.state.attempts, goal: world.state.goal }))
   }
 
+  // An operator Stop inside the window: the Host only disarms an ordinary turn
+  // (phase stays active), so the deadline's phase check cannot be what saves it.
+  // The Stop itself must retire the provisional nudge.
+  {
+    const world = goalWorld({ id: 'g-winstop', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-winstop', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-winstop' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 the window-stop case starts re-armed with a timer owed', world.state.resumes.length === 1 && agent.followed.length === 0, JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.length }))
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-winstop', goal: { ...world.state.goal } })
+    emitEvent('session/event', { id: 'goal-winstop' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+    await advance(0)
+    await advance(4000)
+    A('T162 a Stop inside the window owes no continuation', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
+  }
+
   // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
   {
