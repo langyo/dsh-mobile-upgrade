@@ -7492,9 +7492,8 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     await advance(0)
     A('T162 a refused resume is not asked again by the next switch', world.state.attempts === 0 && world.state.reads === 0, JSON.stringify({ attempts: world.state.attempts, reads: world.state.reads }))
   }
-  {
-    // Without a goal there is nothing to carry the conversation on: the nudge goes.
-  {
+   // Without a goal there is nothing to carry the conversation on: the nudge goes.
+ {
     const world = goalWorld({ id: 'g-none', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
     goalsFace = world.goals
     const agent = fakeAgent('goal-less', { provider: 'goal-routed', model: 'b' })
@@ -7781,6 +7780,30 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     A('T162 a different goal does not inherit the memory through an edit', world.state.resumes.length === 0, JSON.stringify({ resumes: world.state.resumes, goal: world.state.goal }))
   }
 
+  // The Host writes `block` when it could not queue the round we just armed.
+  // That is the one moment the loop did NOT pick the conversation up, so the
+  // provisional nudge is still owed — even though the memory is dropped.
+  {
+    const world = goalWorld({ id: 'g-blocked', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-blocked', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-blocked' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 the block case starts re-armed with a timer owed', world.state.resumes.length === 1 && agent.followed.length === 0, JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.length }))
+    // The Host cannot queue the round: it blocks the goal.
+    world.state.goal = { ...world.state.goal, phase: 'blocked', activation: 'disarmed', revision: 2 }
+    emitEvent('session/event', { id: 'goal-blocked' }, { type: 'goal/change', data: { operation: 'block' } })
+    await advance(0)
+    await advance(4000)
+    A('T162 a goal the Host blocked still gets its provisional nudge', agent.followed.length === 1, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
+    // The block still dropped the memory: a later switch does not resume it.
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-blocked' }, { type: 'turn/end', data: { turn: 3, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 and the block dropped the memory for later switches', world.state.attempts === 0 && world.state.goal.phase === 'blocked', JSON.stringify({ attempts: world.state.attempts, goal: world.state.goal }))
+  }
+
   // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
   {
@@ -7790,10 +7813,14 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     emitEvent('goal/activation-changed', { sessionId: 'goal-still-armed' })
     await advance(0)
     // The Host never disarmed this one: the switch happens with the goal still armed.
+    // Counters start at the switch: the activation edge above read the goal too.
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
     emitEvent('session/event', { id: 'goal-still-armed' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
     await advance(0)
     A('T162 a goal still armed at switch time is not resumed again',
-      world.state.resumes.length === 0 && world.state.reads >= 1 && world.state.attempts === 0,
+      world.state.resumes.length === 0 && world.state.reads >= 1 && world.state.attempts === 0 && agent.selection.model === 'c',
       JSON.stringify(world.state))
   }
   // The other three deliberate stops share the pause branch; each must leave the
@@ -7931,9 +7958,8 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     const before = listeners.get('goal/activation-changed')?.length ?? 0
     goalEngine.dispose()
     const after = listeners.get('goal/activation-changed')?.length ?? 0
-    A('T162 dispose() removes the goal activation listener', before - after === 1, before + '->' + after)
-  }
-}
+   A('T162 dispose() removes the goal activation listener', before - after === 1, before + '->' + after)
+ }
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
