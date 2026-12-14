@@ -6789,10 +6789,21 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
     }
     return out
   }
-  const hidesTheCrumbRow = (rule) => /crumb/.test(rule.selector) && !/scrollbar/.test(rule.selector) && /display:\s*none/.test(rule.body)
-  A('T151 no rule hides the crumbs row at any width',
-    rulesOf(canonical).every((rule) => !hidesTheCrumbRow(rule)),
-    JSON.stringify(rulesOf(canonical).filter(hidesTheCrumbRow)))
+  // What must never come back: any rule that hides a piece of the Host's header
+  // chrome — the crumbs row (the lineage chip lives in it), the two chip rows,
+  // the title cluster, or the actions/utilities slot outlets. One of the three
+  // rules this PR deleted was the actions-slot `display: none`, so hiding that
+  // through the slot selector has to be refused as loudly as hiding the row.
+  const hidesHeaderChrome = (rule) => {
+    // `:not([data-mfx-collector])` is a slot rule excluding the plugin, not a rule
+    // about the plugin: exclude only the dead count-label rule and the scrollbars.
+    if (/scrollbar/.test(rule.selector) || /mfx-count-label/.test(rule.selector)) return false
+    const touchesHeader = /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot=conversation\.session\.header\.(actions|utilities)/.test(rule.selector)
+    return touchesHeader && /display:\s*none|visibility:\s*hidden/.test(rule.body)
+  }
+  A('T151 no rule hides any part of the session header chrome',
+    rulesOf(canonical).every((rule) => !hidesHeaderChrome(rule)),
+    JSON.stringify(rulesOf(canonical).filter(hidesHeaderChrome)))
   A('T151 the header chip rows stay inside the session header scope',
     selectorsOf(canonical).filter((line) => /_headerActions|_headerUtilities/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
     JSON.stringify(selectorsOf(canonical).filter((line) => /_headerActions|_headerUtilities/.test(line))))
@@ -6938,7 +6949,9 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
     }
     const api = new Function(
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
-      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, warn: warnMissingCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
+      // No `warned` in the probe: it was never read by an assertion, and naming a
+      // module-level variable here made a pure rename of it a hard ReferenceError.
+      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, warn: warnMissingCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs } } }',
     )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
       (fn) => {
         if (options.rafThrows === true) throw new Error('no frames')
