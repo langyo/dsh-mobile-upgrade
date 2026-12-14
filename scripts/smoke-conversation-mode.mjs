@@ -6766,10 +6766,39 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
   A('T151 every selector that touches a crumb sits under the header scope',
     selectorsOf(canonical).filter((line) => /crumb/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
     JSON.stringify(selectorsOf(canonical).filter((line) => /crumb/.test(line))))
+  // A selector being scoped says nothing about what the rule DOES. The one
+  // thing this feature must never do again is hide the crumbs row (the Host's
+  // lineage capsule lives in it) — at any width, in or out of the media block.
+  const rulesOf = (text) => {
+    const out = []
+    for (let index = 0; index < text.length; index += 1) {
+      if (text[index] !== '{') continue
+      const head = text.slice(0, index)
+      // A rule nested in an at-rule sits right after that at-rule's opening
+      // brace: cut there too, or the selector keeps the `@media (...) {` prefix
+      // and the `@` filter below throws the whole rule away.
+      const bar = Math.max(head.lastIndexOf('}'), head.lastIndexOf(';'), head.lastIndexOf('{'))
+      const selector = head.slice(bar + 1).trim()
+      let depth = 1
+      let cursor = index + 1
+      for (; cursor < text.length && depth > 0; cursor += 1) {
+        if (text[cursor] === '{') depth += 1
+        else if (text[cursor] === '}') depth -= 1
+      }
+      if (selector !== '' && !selector.startsWith('@')) out.push({ selector, body: text.slice(index + 1, cursor - 1) })
+    }
+    return out
+  }
+  const hidesTheCrumbRow = (rule) => /crumb/.test(rule.selector) && !/scrollbar/.test(rule.selector) && /display:\s*none/.test(rule.body)
+  A('T151 no rule hides the crumbs row at any width',
+    rulesOf(canonical).every((rule) => !hidesTheCrumbRow(rule)),
+    JSON.stringify(rulesOf(canonical).filter(hidesTheCrumbRow)))
+  A('T151 the header chip rows stay inside the session header scope',
+    selectorsOf(canonical).filter((line) => /_headerActions|_headerUtilities/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
+    JSON.stringify(selectorsOf(canonical).filter((line) => /_headerActions|_headerUtilities/.test(line))))
   const widePart = canonical.slice(0, canonical.indexOf('@media'))
-  A('T151 the pinned row scrolls, opens on the current session, and hides only when narrow',
-    widePart.includes('overflow-x: auto') && widePart.includes('scrollbar-width: none') && widePart.includes('> :last-child')
-      && canonical.slice(canonical.indexOf('@media')).includes('display: none'),
+  A('T151 the pinned row scrolls and keeps the current crumb unshrunk',
+    widePart.includes('overflow-x: auto') && widePart.includes('scrollbar-width: none') && widePart.includes('> :last-child'),
     widePart)
   // ---- the scroll pin, executed
   const pinSource = (() => {
