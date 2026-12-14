@@ -462,7 +462,8 @@ function sectionListenersDrained(client) {
     'wakeBatch pacing')
   A('wake-all applies the configured rule, never a third one',
     /if \(current\.mode === 'pause'\)/.test(engine)
-      && /if \(demote\(id, entry, current\.lane\)\)/.test(engine)
+      && /const moved = demote\(id, entry, current\.lane\)/.test(engine)
+      && /if \(moved\) \{/.test(engine)
       && /summary\.submitted \+= 1/.test(engine),
     'rule reused')
 }
