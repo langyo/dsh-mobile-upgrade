@@ -7711,6 +7711,76 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     await advance(0)
     A('T162 and a failed read leaves the memory for the next switch', world.state.resumes.length === 1, JSON.stringify({ resumes: world.state.resumes, model: agent.selection.model }))
   }
+  // Parked inside the window: the conversation now waits for the plan on
+  // purpose. The provisional nudge must not run one more turn on a drained plan.
+  {
+    const world = goalWorld({ id: 'g-parked', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-parked-fast', { provider: 'goal-routed', model: 'c' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-parked-fast' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 the parked case starts re-armed with a timer owed', world.state.resumes.length === 1 && agent.followed.length === 0, JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.length }))
+    // The lane runs out under it: one more failure parks the conversation.
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-parked-fast', goal: { ...world.state.goal } })
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-parked-fast' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 precondition: it is parked', goalEngine.inspect().waiting.some((w) => w.sessionId === 'goal-parked-fast'), JSON.stringify(goalEngine.inspect().waiting.map((w) => w.sessionId)))
+    await advance(4000)
+    A('T162 a conversation parked inside the window is not nudged out of it', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
+  }
+  // The stale gate compares BOTH halves, and its refusal drops the memory.
+  {
+    const world = goalWorld({ id: 'g-swap', revision: 5, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-swap', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-swap' })
+    await advance(0)
+    // The engine was not looking: a DIFFERENT goal sits under this session at
+    // the same revision (clear + create while the plugin was unloaded).
+    // It is disarmed (the Host disarms a fresh goal on agent/created), so the
+    // armed gate is not what stops it — only the id half of the stale gate can.
+    world.state.goal = { ...world.state.goal, id: 'g-other', activation: 'disarmed' }
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-swap' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 a different goal under the same session is not resumed on the old reference', world.state.resumes.length === 0 && world.state.attempts === 0, JSON.stringify({ resumes: world.state.resumes, attempts: world.state.attempts }))
+    // The refusal drops the memory: the next switch does not read the goal again.
+    // Put the ORIGINAL goal back, resumable again: a memory that survived the
+    // refusal would resume it now; a dropped one has nothing to act on.
+    world.state.goal = { ...world.state.goal, id: 'g-swap', revision: 5 }
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-swap' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    // `attempts` is the rearm's own counter; `reads` also counts the activation
+    // listener's refresh on the edge above, which is not a resume attempt.
+    A('T162 and a stale refusal drops the memory for the next switch', world.state.attempts === 0 && world.state.resumes.length === 0 && world.state.goal.activation === 'disarmed', JSON.stringify({ attempts: world.state.attempts, resumes: world.state.resumes, goal: world.state.goal }))
+  }
+  // The memory follows an edit only for the SAME goal: a different goal that
+  // happens to arrive disarmed must not inherit it.
+  {
+    const world = goalWorld({ id: 'g-follow', revision: 5, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-follow', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-follow' })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, activation: 'disarmed', id: 'g-other' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-follow', goal: { ...world.state.goal } })
+    world.state.goal = { ...world.state.goal, revision: 6 }
+    emitEvent('session/event', { id: 'goal-follow' }, { type: 'goal/change', data: { operation: 'edit' } })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 a different goal does not inherit the memory through an edit', world.state.resumes.length === 0, JSON.stringify({ resumes: world.state.resumes, goal: world.state.goal }))
+  }
+
   // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
   {
@@ -7728,10 +7798,10 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   }
   // The other three deliberate stops share the pause branch; each must leave the
   // goal stopped. The phase is put back to active+disarmed afterwards so a phase
-  // gate alone would NOT stop the resume. Note what this does and does not prove:
-  // every real stop bumps the revision, so the stale-reference gate would catch
-  // the same resume — dropping the memory alone cannot be observed here. The
-  // behaviour is pinned; the single layer is redundant by the Host's design.
+  // gate alone would NOT stop the resume, and the disarm edge failAndSwitch
+  // sends carries the memory to the stop's new revision, so the stale gate
+  // cannot catch it either. Each forget is therefore visible on its own
+  // (measured: removing 'block' from the list turns its row red).
   for (const [operation, phase] of [['block', 'blocked'], ['complete', 'complete'], ['clear', 'active']]) {
     const world = goalWorld({ id: 'g-stop', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
     goalsFace = world.goals
