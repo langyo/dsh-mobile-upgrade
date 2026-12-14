@@ -7606,6 +7606,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       { type: 'turn/start', data: { turn: 1 } },
       { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
     )
+    const wakeIntervalBefore = CFG.conversationModeWakeIntervalMs
     emitEvent('goal/activation-changed', { sessionId: 'goal-wake' })
     await advance(0)
     // The failure edge that made it abnormal also disarmed the goal.
@@ -7620,9 +7621,12 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
         world.state.resumes.length === 1 && agent.followed.length === 0,
         JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.map((m) => m.content?.[0]?.text) }))
     } else {
-      A('T162 a wake-all demote re-arms the goal without a second message', true, 'wake-all did not demote here: ' + JSON.stringify(summary))
+      // A fixture that stops demoting would otherwise pass this silently — the
+      // assertion is about what a demote does, so no demote means no evidence.
+      A('T162 a wake-all demote re-arms the goal without a second message', false, 'wake-all did not demote here: ' + JSON.stringify(summary))
     }
     agent.session.__events.length = 0
+    CFG.conversationModeWakeIntervalMs = wakeIntervalBefore
   }
   // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
