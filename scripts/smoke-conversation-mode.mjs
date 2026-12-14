@@ -7660,6 +7660,78 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       world.state.resumes.length === 0 && world.state.goal.activation === 'disarmed',
       JSON.stringify({ op: operation, resumes: world.state.resumes.length, reads: world.state.reads }))
   }
+  // A goal still armed at switch time carries the conversation itself: no nudge,
+  // and no provisional nudge owed once the loop took over.
+  {
+    const world = goalWorld({ id: 'g-still', revision: 6, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-still', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-still' })
+    await advance(0)
+    emitEvent('session/event', { id: 'goal-still' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 an armed goal is not nudged on top of the round it will queue', world.state.resumes.length === 0 && agent.followed.length === 0, JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.map((m) => m.content?.[0]?.text) }))
+    emitEvent('session/event', { id: 'goal-still' }, { type: 'turn/start', data: { turn: 2 } })
+    await advance(0)
+    await advance(4000)
+    A('T162 and no provisional nudge is owed once it took over', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
+  }
+  // The way back with the goal still armed: the loop carries it, so the restore
+  // must not add a message on top.
+  {
+    const world = goalWorld({ id: 'g-back', revision: 5, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-back', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-back' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 the way down re-armed it', world.state.resumes.length === 1 && world.state.goal.activation === 'armed' && agent.selection.model === 'c', JSON.stringify({ goal: world.state.goal, model: agent.selection.model }))
+    emitEvent('goal/activation-changed', { sessionId: 'goal-back', goal: { ...world.state.goal } })
+    emitEvent('session/event', { id: 'goal-back' }, { type: 'turn/start', data: { turn: 2 } })
+    await advance(0)
+    emitEvent('session/event', { id: 'goal-back' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+    await advance(0)
+    await advance(4000)
+    // The batch is capped at one; earlier cases leave their rows in the queue.
+    for (let pass = 0; pass < 40 && agent.selection.model !== 'b'; pass += 1) await goalEngine.restoreNow()
+    await advance(0)
+    A('T162 the way back put it on the plan model', agent.selection.model === 'b', JSON.stringify(agent.selection))
+    A('T162 the way back leaves an armed goal to its own loop', world.state.resumes.length === 1 && agent.followed.length === 0, JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.map((m) => m.content?.[0]?.text) }))
+    emitEvent('session/event', { id: 'goal-back' }, { type: 'turn/start', data: { turn: 3 } })
+    await advance(0)
+    await advance(4000)
+    A('T162 and no provisional nudge is owed once it did', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
+  }
+  // A stop inside the window cancels the provisional nudge: a goal that was
+  // stopped owes no continuation.
+  {
+    const world = goalWorld({ id: 'g-stopfast', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-stopfast', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-stopfast' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 the stop case starts re-armed', world.state.resumes.length === 1 && agent.followed.length === 0, JSON.stringify({ resumes: world.state.resumes.length, followed: agent.followed.length }))
+    world.state.goal = { ...world.state.goal, phase: 'paused', activation: 'disarmed', revision: 2 }
+    emitEvent('session/event', { id: 'goal-stopfast' }, { type: 'goal/change', data: { operation: 'pause' } })
+    await advance(0)
+    await advance(4000)
+    A('T162 a goal stopped inside the window is not nudged afterwards', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
+  }
+  // An operator Stop is not a failure: the goal must not come back on the next
+  // switch. This is the same signal wake-all already reads as 'the user stopped'.
+  {
+    const world = goalWorld({ id: 'g-stopped', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-stopped', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-stopped' })
+    await advance(0)
+    // The operator stops an ordinary turn (not a goal round).
+    emitEvent('session/event', { id: 'goal-stopped' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 a goal the operator stopped is not resurrected by the next switch', world.state.resumes.length === 0 && world.state.goal.activation === 'disarmed', JSON.stringify(world.state))
+  }
   // The activation listener is owned by the engine: dispose() must remove it.
     const before = listeners.get('goal/activation-changed')?.length ?? 0
     goalEngine.dispose()
