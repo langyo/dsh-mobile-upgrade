@@ -7307,7 +7307,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
   // The suite's shared engines also watch every session and would step the goal
   // agents first. Retire them for this block — a re-apply supersedes the older
   // installation the same way — and bring them back on the way out.
-  const goalConfig = () => ({ ...CFG, conversationModeEnabled: true, conversationModeStrategy: 'fallback', conversationModeLane: 'goal-routed/a\ngoal-routed/b\ngoal-routed/c' })
+  const goalConfig = () => ({ ...CFG, conversationModeEnabled: true, conversationModeStrategy: 'fallback', conversationModeLane: 'goal-routed/a\ngoal-routed/b\ngoal-routed/c\ngoal-routed/d' })
   const goalEngine = installConversationMode(goalCtx, ctx.logger(), goalConfig, { appendPluginRecord: hostAppendPluginRecord })
   disposers.push(() => { try { goalEngine.dispose() } catch { /* */ } })
   const goalFailure = { code: 'QUOTA', message: '已达到 5 小时的使用上限' }
@@ -7454,6 +7454,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
       world.state.attempts === 1 && world.state.resumes.length === afterDemote.resumes + 1
         && agent.selection.model === 'b' && world.state.goal.activation === 'armed',
       JSON.stringify({ afterDemote, attempts: world.state.attempts, resumes: world.state.resumes.length, model: agent.selection.model, goal: world.state.goal }))
+    A('T162 and the return path does not nudge a goal loop that continues itself', agent.followed.length === 0, JSON.stringify(agent.followed.map((m) => m.content?.[0]?.text)))
   }
   {
     const world = goalWorld({ id: 'g4', revision: 1, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
@@ -7499,6 +7500,29 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     await advance(0)
     await failAndSwitch(agent, world)
     A('T162 an edited goal is still re-armed after the switch', world.state.goal.activation === 'armed' && world.state.resumes.length === 1 && world.state.resumes[0].revision === 4, JSON.stringify(world.state))
+  }
+  // Two switch episodes in a row: each one restores the goal once, never twice.
+  {
+    const world = goalWorld({ id: 'g-twice', revision: 2, phase: 'active', activation: 'armed', objective: 'x', maxGoalRounds: 9 })
+    goalsFace = world.goals
+    const agent = fakeAgent('goal-twice', { provider: 'goal-routed', model: 'b' })
+    emitEvent('goal/activation-changed', { sessionId: 'goal-twice' })
+    await advance(0)
+    await failAndSwitch(agent, world)
+    A('T162 the first switch restores the goal exactly once', world.state.resumes.length === 1 && world.state.attempts === 1, JSON.stringify({ resumes: world.state.resumes.length, attempts: world.state.attempts }))
+    // The Host re-arms it on our resume; the next failure disarms it again.
+    emitEvent('goal/activation-changed', { sessionId: 'goal-twice' })
+    await advance(0)
+    world.state.goal = { ...world.state.goal, activation: 'disarmed' }
+    emitEvent('goal/activation-changed', { sessionId: 'goal-twice', goal: { ...world.state.goal } })
+    world.state.reads = 0
+    world.state.readsBy = {}
+    world.state.attempts = 0
+    emitEvent('session/event', { id: 'goal-twice' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: goalFailure } } })
+    await advance(0)
+    A('T162 the second switch restores it exactly once more, not twice',
+      world.state.resumes.length === 2 && world.state.attempts === 1 && world.state.goal.activation === 'armed',
+      JSON.stringify({ resumes: world.state.resumes.length, attempts: world.state.attempts, goal: world.state.goal }))
   }
   // The already-armed gate: a goal still armed at switch time is left alone, and
   // the engine reads it to find that out (so the gate, not the memory, is what stops it).
