@@ -239,10 +239,20 @@ const connectionFace = {
 }
 const ctx = {
   sessions: sessionsFace,
-  slots: { inject() {}, register: () => ({}) },
+  // `register` records what the plugin puts into the Host's slots. The
+  // narrow-header collector is retired: the Host header carries its own
+  // title row, lineage capsule and session panel, and re-registering the
+  // pill would put a second (empty) entry into that row.
+  slots: {
+    // the real outlet runs the entry factory at once; so does this one, or
+    // a `register` inside it would never be reached and never recorded
+    inject: (_name, factory) => { try { factory() } catch (e) { /* a face this smoke does not fake */ } },
+    register: (options) => { registeredSlotIds.push(options.id); return {} },
+  },
   remote: { settings: { describe: async () => [] } },
   get: (name) => (name === 'connection' ? connectionFace : undefined),
 }
+const registeredSlotIds = []
 
 // ---- boot -------------------------------------------------------------------
 
@@ -250,6 +260,9 @@ eval(src)
 const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
+A('the retired narrow-header collector is not registered in the header slot',
+  !registeredSlotIds.includes('mfx-header-collector'),
+  'registered: ' + registeredSlotIds.join(','))
 const dbg = () => windowStub.__mfxListSyncDebug()
 // The 7b connection card renders on a 500ms tick against the same fake clock
 // and writes the stuck-list story into this row's data-on attribute.

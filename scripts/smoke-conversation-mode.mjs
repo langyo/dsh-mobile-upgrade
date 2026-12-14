@@ -6735,7 +6735,7 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
 @media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { min-width: 0 !important; overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important }
 header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none !important }
 [class*=_titleCluster] { flex: 1 1 auto !important; min-width: 0 !important }
-[class*=_headerActions], [class*=_headerUtilities] { flex: 0 0 auto !important }
+header[data-window-drag] [class*=_headerActions], header[data-window-drag] [class*=_headerUtilities] { flex: 0 0 auto !important }
 [class*=_tabs] { overflow-x: auto !important; scrollbar-width: none !important }
 [class*=_tabs]::-webkit-scrollbar { display: none !important }
 @container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`

@@ -2360,7 +2360,10 @@ function mfxTr(hans, hant, en) {
 			"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { overflow-x: auto !important; scrollbar-width: none !important; overscroll-behavior-x: contain !important; min-width: 0 !important; }",
 			"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label]::-webkit-scrollbar { display: none !important; }",
 			"  [class*=\"_titleCluster\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
-			"  [class*=\"_headerActions\"], [class*=\"_headerUtilities\"] { flex: 0 0 auto !important; }",
+			// Scoped to the session header on purpose: the sidebar's workspace
+			// section header carries a class with the same _headerActions suffix,
+			// and this rule is not for it.
+			"  header[data-window-drag] [class*=\"_headerActions\"], header[data-window-drag] [class*=\"_headerUtilities\"] { flex: 0 0 auto !important; }",
 			"  [class*=\"_tabs\"] { overflow-x: auto !important; scrollbar-width: none !important; }",
 			"  [class*=\"_tabs\"]::-webkit-scrollbar { display: none !important; }",
 				// count-chip label collapse: the collector pill is the query
