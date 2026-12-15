@@ -3766,6 +3766,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   let listCalls = 0
   let reads = 0
   let ctxH = null
+  let resolvesH = 0
   const mkCtx = () => {
     ctxH = {
     get: (n) => {
@@ -3775,7 +3776,21 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
         listSessions: async () => { listCalls += 1; return Array.from({ length: 30 }, (_, i) => ({ header: { id: 'h-' + i, createdAt: 1000 + i, title: 'h-' + i }, live: false, persisted: true })) },
         readSession: async (id) => { reads += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
       }
-      if (n === 'sessionController') return { resolveAgent: async (id) => { const a = aMapH.get(id) ?? {}; aMapH.set(id, a); return { agent: a } } }
+      // A REAL agent, or wakeAllAbnormal skips it (`session?.id` undefined) and
+      // every 'starts nothing' assertion below is true for the wrong reason.
+      if (n === 'sessionController') return { resolveAgent: async (id) => {
+        resolvesH += 1
+        let a = aMapH.get(id)
+        if (a === undefined) {
+          a = { session: fakeSession(id), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+          Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+          a.session.__events.push(...turnLog('open'))
+          a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+          a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+          aMapH.set(id, a)
+        }
+        return { agent: a }
+      } }
       return undefined
     },
     on: (k, fn) => { return () => {} },
@@ -3790,8 +3805,9 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     Object.assign(CFG, { conversationModeBootFastLane: true }, over)
     aMapH.clear()
     const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    resolvesH = 0
     const claimed = await eng._bootFastLane()
-    const out = { claimed, size: eng._recovery.bootRevived.size, considered: eng._recovery.fastLane?.considered ?? 0 }
+    const out = { claimed, size: eng._recovery.bootRevived.size, considered: eng._recovery.fastLane?.considered ?? 0, resolves: resolvesH }
     eng.dispose()
     // restore EXACTLY: keys laneWith added must go, not linger as 0/true
     for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
@@ -3800,7 +3816,9 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   }
   A('T74g the lane caps at REVIVE_BATCH (12) of thirty candidates',
     (await laneWith({})).considered === 12, JSON.stringify(await laneWith({})))
-  A('T74g a disabled policy starts nothing', (await laneWith({ conversationModeEnabled: false })).size === 0, '')
+  // A disabled policy must not even MATERIALIZE the batch: resolveAgent replays
+  // a whole log per conversation, which is the cost the lane exists to avoid.
+  A('T74g a disabled policy resolves nothing', (await laneWith({ conversationModeEnabled: false })).resolves === 0, JSON.stringify(await laneWith({ conversationModeEnabled: false })))
   A('T74g a zero revive window starts nothing', (await laneWith({ conversationModeReviveWindowMin: 0 })).size === 0, '')
   // the window is measured from bootAt; age it and the lane must stand down
   {
@@ -3815,7 +3833,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     A('T74g an expired revive window starts nothing', aged === 0 && eng._recovery.bootRevived.size === 0, JSON.stringify({ aged, size: eng._recovery.bootRevived.size }))
   }
 
-  A('T74g the flag itself turns the lane off', (await laneWith({ conversationModeBootFastLane: false })).size === 0, '')
+  A('T74g the flag itself turns the lane off', (await laneWith({ conversationModeBootFastLane: false })).resolves === 0, JSON.stringify(await laneWith({ conversationModeBootFastLane: false })))
   // WALK_MAX_READS: the walk reads at most 120 logs and then says so
   reads = 0
   {
@@ -3917,10 +3935,16 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   let resolveFails = true
   const ctxH4 = {
     get: (n) => {
-      if (n === 'agents') return { get: id => aMapH2.get(id), list: () => [...aMapH2.values()] }
+      if (n === 'agents') return { get: id => aMapH4.get(id), list: () => [...aMapH4.values()] }
       if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
-      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'fail-1', createdAt: 9000, title: 'fail-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'fail-1' }, inheritedEventCount: 0, events: [] }) }
-      if (n === 'sessionController') return { resolveAgent: async () => { if (resolveFails) throw new Error('writer-held'); return { agent: null } } }
+      if (n === 'sessionQuery') return { listSessions: async () => ['fail-throw', 'fail-error'].map((id, i) => ({ header: { id, createdAt: 9000 - i, title: id }, live: false, persisted: true })), readSession: async () => ({ session: { id: 'fail-1' }, inheritedEventCount: 0, events: [] }) }
+      // Two refusal shapes the Host really produces: a throw (writer-held) and
+      // a resolved { error } (not-attached). Both must leave the id unclaimed.
+      if (n === 'sessionController') return { resolveAgent: async (id) => {
+        if (id === 'fail-throw') throw new Error('writer-held')
+        if (id === 'fail-error') return { error: 'not-attached' }
+        return { agent: null }
+      } }
       if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
       return undefined
     },
@@ -3929,9 +3953,18 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     inject: (_d, fn) => fn({ get: () => undefined }),
     logger: () => ({ info() {}, warn() {}, error() {} }),
   }
+  const aMapH4 = new Map()
+  {
+    const a = { session: fakeSession('fail-error'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapH4.set('fail-error', a)
+  }
   const engineH4 = installConversationMode(ctxH4, ctxH4.logger(), () => CFG, { test: true })
   await engineH4._bootFastLane()
-  A('T74h a conversation the lane could not resolve is NOT claimed', engineH4._recovery.bootRevived.has('fail-1') === false, JSON.stringify([...engineH4._recovery.bootRevived]))
+  A('T74h a conversation the lane could not resolve is NOT claimed', engineH4._recovery.bootRevived.size === 0, JSON.stringify([...engineH4._recovery.bootRevived]))
   engineH4.dispose()
   CFG.conversationModeBootFastLane = false
   CFG.conversationModeWakeBatch = 1
