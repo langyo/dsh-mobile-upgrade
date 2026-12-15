@@ -285,9 +285,17 @@ const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
 const HEADER_SLOTS = ['conversation.session.header.actions', 'conversation.session.header.utilities', 'conversation.session.header.lineage']
+// The host declares a whole family of slots inside the same `header`: the
+// single `conversation.session.header` itself, `.lineage`, `.actions`,
+// `.utilities`, `.corner`, `.views.actions`, plus `conversation.header.leading`
+// (dsh-client-ui-conversation apply.ts). Enumerating three of them would make
+// the assertion's own name a lie, so match the family instead.
+const isHeaderSlot = (name) => typeof name === 'string'
+  && (name === 'conversation.session.header' || name.startsWith('conversation.session.header.')
+    || name === 'conversation.header' || name.startsWith('conversation.header.'))
 // Either spelling can name a header slot: the outlet it was injected into, or
 // the `name` handed to `register` (the one the Host actually resolves).
-const inHeaderSlots = registeredSlots.filter((entry) => HEADER_SLOTS.includes(entry.slot) || HEADER_SLOTS.includes(entry.name))
+const inHeaderSlots = registeredSlots.filter((entry) => isHeaderSlot(entry.slot) || isHeaderSlot(entry.name))
 A('nothing of this plugin is registered in the session header slots (the collector is retired, whatever id it goes by)',
   inHeaderSlots.length === 0,
   'registered in header slots: ' + JSON.stringify(inHeaderSlots) + ' / all: ' + JSON.stringify(registeredSlots.map((entry) => (entry.slot || entry.name) + '#' + entry.id)))
