@@ -3433,6 +3433,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
       mk('arch-1', 9000),
       mk('sub-1', 8000, { origin: 'subagent' }),
       { ...mk('live-1', 7000), live: true },
+      mk('busy-1', 6500), // idle in the snapshot, but its agent is mid-turn
       // older than the batch would reach only if ordering were wrong
       mk('old-1', 1000),
     ],
@@ -3470,6 +3471,18 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   // (the engine unhooks its OWN subscriptions, not the bus copy). Snapshot
   // it so this fixture's handlers cannot leak into T74 and make ITS walk
   // classify rec-b through a retired engine.
+  // busy-1 has a live agent mid-turn: the lane must leave it alone even though
+  // the corpus snapshot still lists it as idle.
+  {
+    const busy = {
+      session: fakeSession('busy-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'running',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    busy.model = { current: () => ({ ...busy.selection }), select(next) { busy.selection = { ...next } } }
+    aMapF.set('busy-1', busy)
+  }
   const busBefore = new Map([...listeners].map(([k, v]) => [k, [...v]]))
   const engineF = installConversationMode(ctxF, ctxF.logger(), () => CFG)
   // one tick: the fast lane runs before the walk
@@ -3479,9 +3492,20 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   const got = started.filter(id => !id.startsWith('READ:'))
   A('T74f the fast lane started the newest two conversations',
     got.includes('new-1') && got.includes('new-2'), JSON.stringify(got))
+  // `considered` is the lane's OWN candidate list, before wakeConversation's
+  // own archive refusal can mask a missing exclusion.
+  A('T74f an archived conversation is not even a candidate', snap.fastLane.considered === 3, JSON.stringify(snap.fastLane))
   A('T74f the fast lane never started an archived conversation', !got.includes('arch-1'), JSON.stringify(got))
   A('T74f the fast lane never started a subagent run', !got.includes('sub-1'), JSON.stringify(got))
   A('T74f the fast lane left live conversations alone', !got.includes('live-1'), JSON.stringify(got))
+  // and live ones are not candidates either: the fake has no running agent, so
+  // this is asserted through the candidate count. Five records minus archived,
+  // subagent and live leave exactly three (new-1, new-2, old-1).
+  A('T74f live conversations are not candidates', snap.fastLane.considered === 3, JSON.stringify(snap.fastLane))
+  // The lane itself must not start it; a later wake pass judging the fake's
+  // never-landing turn is a different actor and not under test here.
+  const laneStarts = started.filter(id => !id.startsWith('READ:')).slice(0, snap.fastLane.started)
+  A('T74f a conversation whose agent is mid-turn is not started by the lane', !laneStarts.includes('busy-1'), JSON.stringify(laneStarts))
   A('T74f newest-first: the older one only starts after the newer ones',
     got.indexOf('new-1') < got.indexOf('new-2') && (got.indexOf('old-1') === -1 || got.indexOf('old-1') > got.indexOf('new-2')),
     JSON.stringify(got))
@@ -3492,7 +3516,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   const firstStart = started.findIndex(id => !id.startsWith('READ:'))
   A('T74f the fast lane started conversations before any log was read',
     firstStart !== -1 && (firstRead === -1 || firstStart < firstRead), JSON.stringify(started.slice(0, 4)))
-  A('T74f the lane reports what it did', snap.fastLane !== null && snap.fastLane.started === got.length, JSON.stringify(snap.fastLane))
+  A('T74f the lane reports what it did', snap.fastLane !== null && snap.fastLane.started === laneStarts.length && laneStarts.length > 0, JSON.stringify({ fastLane: snap.fastLane, laneStarts }))
   A('T74f nothing the lane started is started a second time by the walk',
     got.every(id => started.filter(x => x === id).length === 1), JSON.stringify(started))
   engineF.dispose()
