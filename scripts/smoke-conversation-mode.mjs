@@ -3593,16 +3593,18 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   const started = []
   const mk = (id, createdAt, extra = {}) => ({ header: { id, createdAt, title: id, ...extra }, live: false, persisted: true })
   sessionQueryFace = {
+    // Deliberately NOT in createdAt order: the lane must do the sorting itself
+    // (a fixture already sorted newest-first made deleting the .sort invisible).
     listSessions: async () => [
-      mk('new-1', 5000),
+      mk('old-1', 1000),
       mk('new-2', 4000),
+      mk('new-1', 5000),
       // the three exclusions, each newer than the ones that should start
       mk('arch-1', 9000),
       mk('sub-1', 8000, { origin: 'subagent' }),
       { ...mk('live-1', 7000), live: true },
       mk('busy-1', 6500), // idle in the snapshot, but its agent is mid-turn
       // older than the batch would reach only if ordering were wrong
-      mk('old-1', 1000),
     ],
     // the lane must not read a single log
     readSession: async (id) => { started.push('READ:' + id); return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
