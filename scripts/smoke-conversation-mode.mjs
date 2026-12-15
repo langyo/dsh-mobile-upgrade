@@ -6732,25 +6732,97 @@ function firstDifference(actual, expected) {
 header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none !important }
 header[data-window-drag] nav[class*=_crumbs][aria-label] [class*=_crumb] { white-space: nowrap !important }
 header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important }
-@media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { display: none !important }
-[class*=_headerActions] { flex: 1 1 auto !important; min-width: 0 !important }
-[data-slot=conversation.session.header.actions] > *:not([data-mfx-collector]) { display: none !important }
-[class*=_headerUtilities] { display: none !important }
+@media (max-width: 1023px) { header[data-window-drag] nav[class*=_crumbs][aria-label] { min-width: 0 !important; overflow-x: auto !important; overscroll-behavior-x: contain !important; scrollbar-width: none !important }
+header[data-window-drag] nav[class*=_crumbs][aria-label]::-webkit-scrollbar { display: none !important }
+[class*=_titleCluster] { flex: 1 1 auto !important; min-width: 0 !important }
+header[data-window-drag] [class*=_headerActions], header[data-window-drag] [class*=_headerUtilities] { flex: 0 0 auto !important }
 [class*=_tabs] { overflow-x: auto !important; scrollbar-width: none !important }
 [class*=_tabs]::-webkit-scrollbar { display: none !important }
 @container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`
   const canonical = canonBody(0, css.length)
-  A('T151 the stylesheet is exactly the four pinned rules',
+  A('T151 the stylesheet is exactly the pinned rules (4 wide-screen, 6 narrow-screen, plus one dead container query)',
     canonical === PINNED_STYLESHEET,
     canonical === PINNED_STYLESHEET ? '' : 'first difference near: ' + firstDifference(canonical, PINNED_STYLESHEET))
-  const selectorsOf = (text) => text.split('\n').map((line) => line.slice(0, line.indexOf(' { '))).filter((line) => !line.startsWith('@'))
+  // A rule nested inside an @media block is emitted ON THE SAME LINE as the
+  // block's own header (`@media (...) { rule { ... }`), so a plain line split
+  // never sees it as a selector of its own — the narrow-screen crumbs rule,
+  // the FIRST child of that block, was invisible to the scope check below.
+  // Split on depth instead: every `{` opens a rule whose selector is the text
+  // back to the previous `{`, `}` or `;`.
+  const selectorsOf = (text) => {
+    const out = []
+    let start = 0
+    for (let index = 0; index < text.length; index += 1) {
+      const char = text[index]
+      if (char !== '{') continue
+      const head = text.slice(start, index).trim()
+      const bar = Math.max(head.lastIndexOf('}'), head.lastIndexOf(';'))
+      const selector = head.slice(bar + 1).trim()
+      if (selector !== '' && !selector.startsWith('@')) out.push(selector)
+      start = index + 1
+    }
+    return out
+  }
   A('T151 every selector that touches a crumb sits under the header scope',
     selectorsOf(canonical).filter((line) => /crumb/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
     JSON.stringify(selectorsOf(canonical).filter((line) => /crumb/.test(line))))
+  // A selector being scoped says nothing about what the rule DOES. The one
+  // thing this feature must never do again is hide the crumbs row (the Host's
+  // lineage capsule lives in it) — at any width, in or out of the media block.
+  const rulesOf = (text) => {
+    const out = []
+    for (let index = 0; index < text.length; index += 1) {
+      if (text[index] !== '{') continue
+      const head = text.slice(0, index)
+      // A rule nested in an at-rule sits right after that at-rule's opening
+      // brace: cut there too, or the selector keeps the `@media (...) {` prefix
+      // and the `@` filter below throws the whole rule away.
+      const bar = Math.max(head.lastIndexOf('}'), head.lastIndexOf(';'), head.lastIndexOf('{'))
+      const selector = head.slice(bar + 1).trim()
+      let depth = 1
+      let cursor = index + 1
+      for (; cursor < text.length && depth > 0; cursor += 1) {
+        if (text[cursor] === '{') depth += 1
+        else if (text[cursor] === '}') depth -= 1
+      }
+      if (selector !== '' && !selector.startsWith('@')) out.push({ selector, body: text.slice(index + 1, cursor - 1) })
+    }
+    return out
+  }
+  // What must never come back: any rule that hides a piece of the Host's header
+  // chrome — the crumbs row (the lineage chip lives in it), the two chip rows,
+  // the title cluster, or the actions/utilities slot outlets. One of the three
+  // rules this PR deleted was the actions-slot `display: none`, so hiding that
+  // through the slot selector has to be refused as loudly as hiding the row.
+  const hidesHeaderChrome = (rule) => {
+    // Exemptions are PER MEMBER: a selector list like
+    //   `[data-slot=…header.actions], .mfx-count-label { display: none }`
+    // must not slip through because one member is the dead count-label rule.
+    // The attribute operator is not assumed either (`=` or `*=` both count),
+    // and the declaration is matched with optional whitespace before the colon.
+    // The exemption is for the dead rule's OWN selector compound, not for any
+    // selector that merely mentions the class: `:has(.mfx-count-label)` hides a
+    // real chip row and must not ride on that exemption.
+    const members = splitTop(rule.selector).filter((one) => !/scrollbar/.test(one) && !/^(header\[data-window-drag\] )?\[data-mfx-collector\] \[data-mfx-counts\] \.mfx-count-label$/.test(one))
+    // The family root (`data-slot="conversation.session.header"`) and the
+    // per-entry wrapper (`data-slot-item`) are in the list on purpose: hiding
+    // either is, verbatim, the failure this PR removed.
+    const touchesHeader = members.some((one) => /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot-item|data-slot[^\]]*conversation\.session\.header/.test(one))
+    return touchesHeader && /display\s*:\s*none|visibility\s*:\s*hidden/.test(rule.body)
+  }
+  // Scoped by name to what is actually checked: the crumbs row, the two chip
+  // rows, the title cluster and the two header slot outlets. Other header
+  // parts (the lineage slot, the session-panel button, …) and other ways of
+  // hiding (height 0, opacity, …) are NOT covered — say so here, not in a name.
+  A('T151 no rule hides the crumbs row, the chip rows, the title cluster, the header slot family or a slot entry wrapper',
+    rulesOf(canonical).every((rule) => !hidesHeaderChrome(rule)),
+    JSON.stringify(rulesOf(canonical).filter(hidesHeaderChrome)))
+  A('T151 the header chip rows stay inside the session header scope',
+    selectorsOf(canonical).filter((line) => /_headerActions|_headerUtilities/.test(line)).every((line) => splitTop(line).every((member) => member.startsWith('header[data-window-drag] '))),
+    JSON.stringify(selectorsOf(canonical).filter((line) => /_headerActions|_headerUtilities/.test(line))))
   const widePart = canonical.slice(0, canonical.indexOf('@media'))
-  A('T151 the pinned row scrolls, opens on the current session, and hides only when narrow',
-    widePart.includes('overflow-x: auto') && widePart.includes('scrollbar-width: none') && widePart.includes('> :last-child')
-      && canonical.slice(canonical.indexOf('@media')).includes('display: none'),
+  A('T151 the pinned row scrolls and keeps the current crumb unshrunk',
+    widePart.includes('overflow-x: auto') && widePart.includes('scrollbar-width: none') && widePart.includes('> :last-child'),
     widePart)
   // ---- the scroll pin, executed
   const pinSource = (() => {
@@ -6890,7 +6962,9 @@ header[data-window-drag] nav[class*=_crumbs][aria-label] > :last-child { flex: 0
     }
     const api = new Function(
       'document', 'MutationObserver', 'ResizeObserver', 'requestAnimationFrame', 'window', 'console', 'Date',
-      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, warn: warnMissingCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs, warned: headerCrumbWarned } } }',
+      // No `warned` in the probe: it was never read by an assertion, and naming a
+      // module-level variable here made a pure rename of it a hard ReferenceError.
+      wiring + '\n; return { pin: pinHeaderCrumbs, note: noteReaderScroll, adopt: adoptHeaderCrumbs, schedule: scheduleCrumbAdopt, warn: warnMissingCrumbs, state: function () { return { pinned: headerCrumbPinned, adopted: headerCrumbs } } }',
     )(doc, FakeMutation, options.noResizeObserver === true ? undefined : FakeResize,
       (fn) => {
         if (options.rafThrows === true) throw new Error('no frames')

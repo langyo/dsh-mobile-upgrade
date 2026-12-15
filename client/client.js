@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	   never declared in `inject` and never touched as bare properties: a
 	   declared-but-missing service keeps the whole plugin from activating
 	   (cordis fiber gate), and direct property access on an undeclared name
-	   throws. The collector degrades per-face instead (no jobs service -> no
+	   throws. The optional faces degrade per-face instead (no jobs service -> no
 	   job rows; no uiWorkspace -> legacy open paths). */
 
 	// Identity shared with the host half: the settings section key and the
@@ -92,16 +92,15 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 //      mouseover/mouseout pair the host's own hover machinery already
 //      understands, making click a proper toggle (ancestor crumbs keep
 //      their navigate click).
-// 12. narrow header collector: below 1024px the header's chips (lineage,
-//      jobs, preset) are wider than the phone and hover-only. They fold
-//      into one pill (title + one compact agent/job summary chip whose
-//      single flex:none width can never paint past the pill's border,
-//      the failure mode the old badge pair hit on phones; below ~160px of
-//      pill content width the chip's labels collapse to bare counts
-//      via a container query); tapping it opens a full-width sheet with the
-//      lineage, the live subagent tree (rows from the session list;
-//      branches fetch their catalog on demand, guarded), and this
-//      session's background jobs.
+// 12. narrow header styles: the plugin no longer draws or hides anything in
+//      the session header. On 0.3.0 the Host header already carries the title
+//      row (with the lineage chip), the session panel (subagents, background
+//      jobs, environment) and the cost/usage cards other plugins mount. This
+//      block keeps ONLY the narrow-screen rules that make that header usable
+//      on a phone: the title row scrolls sideways instead of clipping, the
+//      two chip rows keep their own width, and the view tabs scroll. The old
+//      collector pill + full-width sheet are retired (CollectorPill returns
+//      null and is no longer registered); the dead code below is kept for now.
 // 13. list render throttle: the host's control stream pushes a whole-value
 //      projection frame for EVERY projection change of EVERY attached
 //      session — a running subagent's timing view changes on each
@@ -168,7 +167,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 //   mfx-questions (default on) — the capped, scrollable question region
 //   mfx-selfupdate (default on) — reload the page when the plugin is upgraded
 //   mfx-agents   (default on) — the catalog-refresh guard + click-to-open chips
-//   mfx-header   (default on) — the narrow-header collector pill + sheet
+//   mfx-header   (default on) — the narrow-screen header styles (the collector pill is retired)
 //   mfx-listthrottle (default on) — the session-list render throttle
 //   mfx-conn     (default on) — the connection card with manual refresh
 //   mfx-listsync (default on) — the session-list watchdog with auto-resync
@@ -2195,25 +2194,11 @@ function mfxTr(hans, hant, en) {
 			}, true);
 		}
 
-		// ---------- 13. narrow header: one collector pill, one full-width sheet ----------
-		// Below 1024px the session header's own controls cannot fit a phone:
-		// the breadcrumb lineage (one chip per ancestor), the jobs count, the
-		// preset label — a row far wider than the viewport, and the chips it
-		// is made of open on hover, which a phone cannot do at all. On narrow
-		// screens this feature folds the whole row into ONE pill:
-		//   [≡ current title …] (dot) 64 agents · 3 jobs
-		// Tapping it opens a full-width sheet (portal, 10px margins) with
-		//   * the lineage — one breadcrumb row, root › … › current: every
-		//     ancestor a tappable crumb with its descendant count, the
-		//     current session the non-focusable current crumb;
-		//   * the subagent tree rooted at the family root — rows render from
-		//     the LIVE session list (titles and running dots arrive with the
-		//     baseline, no request), the path to the current session opens
-		//     by itself, further branches expand on demand and only then
-		//     fetch that branch's catalog (through the guarded refresh);
-		//   * this session's background jobs, mirroring the host's list.
-		// Popups opened from here span the phone width — the same treatment
-		// the model menu already gets. On wide screens nothing changes.
+		// ---------- 13. narrow header: carry the Host header, do not redraw it ----------
+		// Below 1024px the Host header keeps its own title row, lineage chip and
+		// session panel; the stylesheet above only lets the title row scroll instead
+		// of clipping. The retired collector pill (see CollectorPill, kept as dead code)
+		// and its sheet are no longer registered with the Host.
 		if (flag("header", true)) {
 			var createPortalFn = null;
 			try { createPortalFn = require("react-dom").createPortal; } catch (e) {}
@@ -2232,7 +2217,9 @@ function mfxTr(hans, hant, en) {
 			     while `ctx.jobs.watchRows(sessionId)` holds the feed open;
 			   * `openSubagent`/`open` left the sessions face — navigation goes
 			     through `ctx.uiWorkspace.openSession(idOrAddress)`.
-			   The helpers below bridge the pill onto those faces. All host
+			   The helpers below were the pill's bridge onto those faces; the pill is
+			   retired, and the helpers stay only because its (dead) body still calls
+			   them. All host
 			   reads are feature-detected: an older host keeps its paths, a
 			   newer one must never throw inside a slot render (a throw hands
 			   the entry to the host's error boundary, which is exactly how
@@ -2260,7 +2247,7 @@ function mfxTr(hans, hant, en) {
 
 			var mfxJobsHook = null;
 			// optional lookup: the jobs service does not exist on hosts older
-			// than 0.1.7 — the collector then simply carries no job rows
+			// than 0.1.7 — the retired collector then simply carries no job rows
 			function mfxJobsFace() {
 				try {
 					if (typeof ctx.get === "function") return ctx.get("jobs") || null;
@@ -2322,8 +2309,8 @@ function mfxTr(hans, hant, en) {
 				// ancestors stay in the row and the Host keeps compressing them. Only past
 				// that does the row overflow, and the scroll below is the fallback for that
 				// case: the row opens on the current session, never on the root. Below
-				// 1024px this row is hidden and the collector pill takes its place (media
-				// block below).
+				// 1024px this row scrolls (media block below) — the Host lineage chip still
+				// lives in it, so the row is never hidden.
 				//
 				// SCOPED to the header's own breadcrumb. A bare nav[class*="_crumbs"]
 				// also matches the slash menu's folder breadcrumb (dsh-client-ui-input-
@@ -2348,29 +2335,28 @@ function mfxTr(hans, hant, en) {
 				// Matching the position instead of a class covers all three.
 				"header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] > :last-child { flex: 0 0 auto !important; min-width: 0 !important; }",
 				"@media (max-width: 1023px) {",
-				// The host's own header chips fold away; the collector pill
-				// (data-mfx-collector on its root) takes the whole row. The
-				// slot outlet renders one display:contents anchor
-				// div[data-slot=...] around the entry list, so the sibling
-				// chips are the anchor's children, not the container's.
-				"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { display: none !important; }",
-				"  [class*=\"_headerActions\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
-				"  [data-slot=\"conversation.session.header.actions\"] > *:not([data-mfx-collector])",
-				"  { display: none !important; }",
-				"  [class*=\"_headerUtilities\"] { display: none !important; }",
-				// view tabs, if a session grows more than one, scroll instead
-				// of overflowing the row
-				"  [class*=\"_tabs\"] { overflow-x: auto !important; scrollbar-width: none !important; }",
-				"  [class*=\"_tabs\"]::-webkit-scrollbar { display: none !important; }",
-				// count-chip label collapse: the collector pill is the query
-				// container (container-type:inline-size on the button), so a
-				// pill whose content box is narrower than ~160px (~183px
-				// border-box with the pill's own padding and border) — phones,
-				// or a device that keeps more header utilities — drops the
-				// 代理/任务 labels and keeps the bare counts instead of
-				// clipping them. A host without container-query support
-				// simply ignores the rule and keeps the labels (the button's
-				// own overflow:hidden then clips the chip at the pill edge).
+			// Carry, not redraw (0.3.0). The Host header already owns everything a
+			// phone needs: the lineage capsule sits inside the title crumbs
+			// (nav[class*=\"_crumbs\"]), the session panel with subagents + background
+			// jobs sits in _headerUtilities (so do the cards Claude Style mounts),
+			// and the cost-meter card sits in _headerActions. The old rules hid all
+			// three and replaced
+			// them with a plugin-drawn pill; none of them is hidden or restyled now.
+			// What a phone still needs is the one thing the desktop row already has
+			// above (rule set 1): a title row that scrolls sideways instead of being
+			// clipped, and chips that keep their natural width so nothing collapses.
+			"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label] { overflow-x: auto !important; scrollbar-width: none !important; overscroll-behavior-x: contain !important; min-width: 0 !important; }",
+			"  header[data-window-drag] nav[class*=\"_crumbs\"][aria-label]::-webkit-scrollbar { display: none !important; }",
+			"  [class*=\"_titleCluster\"] { flex: 1 1 auto !important; min-width: 0 !important; }",
+			// Scoped to the session header on purpose: the sidebar's workspace
+			// section header carries a class with the same _headerActions suffix,
+			// and this rule is not for it.
+			"  header[data-window-drag] [class*=\"_headerActions\"], header[data-window-drag] [class*=\"_headerUtilities\"] { flex: 0 0 auto !important; }",
+			"  [class*=\"_tabs\"] { overflow-x: auto !important; scrollbar-width: none !important; }",
+			"  [class*=\"_tabs\"]::-webkit-scrollbar { display: none !important; }",
+				// DEAD RULE, kept because the pinned stylesheet still spells it: the
+				// collector pill that these count labels belonged to is retired and no
+				// longer renders anywhere, so nothing matches `data-mfx-collector`.
 				"  @container (max-width: 160px) {",
 				"    [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none; }",
 				"}",
@@ -2586,7 +2572,7 @@ function mfxTr(hans, hant, en) {
 				}, text);
 			}
 
-			// One compact summary chip for the collector pill ("14 代理 ·
+			// (retired) one compact summary chip for the collector pill ("14 代理 ·
 			// 4 任务", a live dot per segment). It replaces the old pair of
 			// bordered badges: both were flex:none, so on a phone the header
 			// row regularly gave the pill less than their combined
@@ -2829,6 +2815,11 @@ function mfxTr(hans, hant, en) {
 			}
 
 			function CollectorPill(props) {
+				// Retired on 0.3.0: the Host header now carries its own title row,
+				// lineage capsule, session panel and the cards other plugins mount,
+				// and the narrow-screen stylesheet below no longer hides any of them.
+				// Nothing is drawn here any more.
+				return null
 				var sessionId = props.sessionId;
 				var useSessions = props.useSessions;
 				var narrow = useMfxNarrow();
@@ -3594,16 +3585,9 @@ function mfxTr(hans, hant, en) {
 					sheet);
 			}
 
-			ctx.slots.inject("conversation.session.header.actions", function () {
-				return ctx.slots.register({
-					name: "conversation.session.header.actions",
-					id: "mfx-header-collector",
-					// the pill replaces the whole header row on phones; on
-					// desktops it renders null and the host chips stay
-					order: -20,
-					label: function () { return mfxT("顶部收纳", "頂部收納", "Header collector"); }
-				}, CollectorPill);
-			});
+			// The narrow-header collector is retired (0.3.0): the Host header carries its own
+			// title row, lineage capsule and session panel, and the stylesheet no longer hides
+			// any of them, so nothing is registered in this slot any more.
 		}
 
 		// ---------- 14. list render throttle ----------

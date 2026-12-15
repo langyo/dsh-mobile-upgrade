@@ -239,10 +239,50 @@ const connectionFace = {
 }
 const ctx = {
   sessions: sessionsFace,
-  slots: { inject() {}, register: () => ({}) },
+  // `register` records what the plugin puts into the Host's slots. The
+  // narrow-header collector is retired: the Host header carries its own
+  // title row, lineage capsule and session panel, and re-registering the
+  // pill would put a second (empty) entry into that row.
+  slots: {
+    // `register` is recorded TOGETHER with the slot it was offered to: the
+    // retirement is about a slot (nothing of this plugin in the session
+    // header), not about one id — a pill re-registered under a new id must
+    // be caught just the same.
+    //
+    // Two things the real outlet does that a naive fake does not:
+    //   * the Host's authoritative slot name is `register`'s own `name`
+    //     (dsh-client-ui-slots reads `records.get(options.name)`), so an
+    //     entry can name a header slot without any `inject` wrapper;
+    //   * the entry factory may be a generator (the Host and its own plugins
+    //     write `function* () { yield ctx.slots.register(...) }`), in which
+    //     case calling it without iterating runs nothing at all.
+    inject: (name, factory) => {
+      // the outlet is synchronous: a `register` inside the factory happens
+      // before the call returns, so the slot name is known at that moment
+      currentSlot = name
+      try {
+        const result = factory()
+        if (result !== null && typeof result === 'object' && typeof result[Symbol.iterator] === 'function') {
+          for (const _ of result) { /* a generator factory: drain it so its registers run */ }
+        }
+      } catch (e) { /* a face this smoke does not fake */ } finally { currentSlot = null }
+    },
+    register: (options) => {
+      registeredSlots.push({ slot: currentSlot, name: options.name, id: options.id })
+      return {}
+    },
+    // the host also runs factory slots inside the header (`contextMenu.button`);
+    // an entry put back through that door must be seen, not crash the fake
+    registerFactory: (options) => {
+      registeredSlots.push({ slot: currentSlot, name: options.name, id: options.id || '(factory)' })
+      return {}
+    },
+  },
   remote: { settings: { describe: async () => [] } },
   get: (name) => (name === 'connection' ? connectionFace : undefined),
 }
+const registeredSlots = []
+let currentSlot = null
 
 // ---- boot -------------------------------------------------------------------
 
@@ -250,6 +290,20 @@ eval(src)
 const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
+// The host declares a whole family of slots inside the same `header`: the
+// single `conversation.session.header` itself, `.lineage`, `.actions`,
+// `.utilities`, `.corner`, `.views.actions`, plus `conversation.header.leading`
+// (dsh-client-ui-conversation apply.ts). Enumerating three of them would make
+// the assertion's own name a lie, so match the family instead.
+const isHeaderSlot = (name) => typeof name === 'string'
+  && (name === 'conversation.session.header' || name.startsWith('conversation.session.header.')
+    || name === 'conversation.header' || name.startsWith('conversation.header.'))
+// Either spelling can name a header slot: the outlet it was injected into, or
+// the `name` handed to `register` (the one the Host actually resolves).
+const inHeaderSlots = registeredSlots.filter((entry) => isHeaderSlot(entry.slot) || isHeaderSlot(entry.name))
+A('nothing of this plugin is registered in the session header slots (the collector is retired, whatever id it goes by)',
+  inHeaderSlots.length === 0,
+  'registered in header slots: ' + JSON.stringify(inHeaderSlots) + ' / all: ' + JSON.stringify(registeredSlots.map((entry) => (entry.slot || entry.name) + '#' + entry.id)))
 const dbg = () => windowStub.__mfxListSyncDebug()
 // The 7b connection card renders on a 500ms tick against the same fake clock
 // and writes the stuck-list story into this row's data-on attribute.
