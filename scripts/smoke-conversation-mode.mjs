@@ -874,6 +874,25 @@ A('T11b a malformed schedule list is dropped, not fatal',
       && half.activeProfile === 'good'
   })())
 
+A('T11b a minute past 59 is rejected, not rolled over',
+  (() => {
+    // 10:60 used to parse as 11:00 and then MATCH at 11:10; the user never
+    // wrote a time that means 11:00 by typing 10:60.
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'bad', windows: ['10:60-11:30'], lane: 'bad/lane' },
+    ]) })
+    return seen.profiles.length === 0 && seen.activeProfile === null
+  })())
+
+A('T11b a bad window line only drops itself, never its siblings',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      // both shapes of bad line: one the regex rejects, one the range check rejects
+      { name: 'mixed', windows: ['oops', '10:60-11:30', '09:00-18:00'], lane: 'good/lane' },
+    ]) })
+    return seen.profiles.length === 1 && seen.profiles[0].windows.length === 1
+      && seen.profiles[0].windows[0] === '09:00-18:00'
+  })())
 A('T11b a wrapping window really matches on both sides of midnight',
   (() => {
     // The old probe only checked that the window PARSED. Flipping the wrap
