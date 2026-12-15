@@ -4834,129 +4834,139 @@ function mfxTr(hans, hant, en) {
 								"下面的路線清單只改「" + form.profiles[form.active].name + "」這個方案；點上面的「全時段兜底」切回去。",
 								"The route list below edits only \"" + form.profiles[form.active].name + "\"; pick All-day to go back.")));
 
-				// The editor opens as a second-level window: a schedule is a small form
-				// of its own and inlining it would push the route list off-screen.
-				var draftBlock = draft === null || createPortalFn === null ? null : createPortalFn(
-					h("div", {
-						role: "dialog",
-						"aria-modal": "true",
-						"aria-label": cmT("分时方案", "分時方案", "Schedule"),
+				/**
+				 * The schedule editor, mounted as a second-level window.
+				 *
+				 * A schedule is a small form of its own; inlining it would push the route
+				 * list off-screen. Written as its own function so the element tree stays
+				 * readable: an earlier inline version ended up with the panel closing
+				 * early and its buttons painting outside the dialog.
+				 */
+				function renderDraft() {
+					if (draft === null || createPortalFn === null) return null;
+					var windowRows = draft.windows.map(function (window, index) {
+						var setSide = function (side, value) {
+							setDraft(function (prev) {
+								var windows = prev.windows.map(function (item, at) {
+									return at === index ? Object.assign({}, item, { [side]: value }) : item;
+								});
+								return Object.assign({}, prev, { windows: windows });
+							});
+						};
+						return h("div", {
+							key: "window-" + index,
+							style: { display: "flex", alignItems: "center", gap: "8px", paddingTop: "6px", flexWrap: "wrap" },
+						},
+							h("input", {
+								type: "time",
+								value: window.from,
+								"aria-label": cmT("开始", "開始", "From"),
+								style: Object.assign({}, fieldStyle, { width: "128px" }),
+								onChange: function (event) { setSide("from", event.target.value); },
+							}),
+							h("span", { style: { opacity: "0.6" } }, "\u2013"),
+							h("input", {
+								type: "time",
+								value: window.to,
+								"aria-label": cmT("结束", "結束", "To"),
+								style: Object.assign({}, fieldStyle, { width: "128px" }),
+								onChange: function (event) { setSide("to", event.target.value); },
+							}),
+							draft.windows.length > 1
+								? h(kit.Button, {
+									variant: "ghost", size: "sm",
+									onClick: function () {
+										setDraft(function (prev) {
+											return Object.assign({}, prev, {
+												windows: prev.windows.filter(function (_, at) { return at !== index; }),
+											});
+										});
+									},
+								}, cmT("删除", "刪除", "Remove"))
+								: null);
+					});
+					var panel = h("div", {
 						style: {
-							position: "fixed", inset: "0", zIndex: 2147483000,
-							background: "rgba(15, 18, 24, 0.42)",
-							display: "flex", alignItems: "center", justifyContent: "center",
-							padding: "16px",
+							width: "min(520px, 100%)", maxHeight: "82vh", overflow: "auto",
+							background: "var(--dsw-alias-bg-l1, #fff)", borderRadius: "12px",
+							padding: "18px", boxShadow: "0 18px 48px rgba(0,0,0,0.28)",
 						},
 					},
+						h("div", { style: headingStyle },
+							draft.index < 0
+								? cmT("新建分时方案", "新建分時方案", "New schedule")
+								: cmT("编辑分时方案", "編輯分時方案", "Edit schedule")),
+						descStyle && h("div", { style: descStyle },
+							cmT("时段用时钟选择；同一方案内可以有多段，跨午夜直接写 22:00 - 06:00。",
+								"時段用時鐘選擇；同一方案內可以有多段，跨午夜直接寫 22:00 - 06:00。",
+								"Pick the windows with the clock fields; a schedule may hold several, and a window may wrap past midnight.")),
+						h("div", { style: { paddingTop: "14px" } },
+							h("div", { style: Object.assign({}, descStyle, { paddingBottom: "4px" }) },
+								cmT("名称", "名稱", "Name")),
+							h("input", {
+								id: "mfx-cm-profile-name",
+								type: "text",
+								value: draft.name,
+								placeholder: cmT("峰时", "峰時", "Peak"),
+								style: fieldStyle,
+								onChange: function (event) {
+									var value = event.target.value;
+									setDraft(function (prev) { return Object.assign({}, prev, { name: value }); });
+								},
+							})),
+						h("div", { style: { paddingTop: "14px" } },
+							h("div", { style: Object.assign({}, descStyle, { paddingBottom: "4px" }) },
+								cmT("生效时段", "生效時段", "Windows")),
+							windowRows,
+							h("div", { style: { paddingTop: "10px" } },
+								h(kit.Button, {
+									variant: "outline", size: "sm",
+									onClick: function () {
+										setDraft(function (prev) {
+											return Object.assign({}, prev, {
+												windows: prev.windows.concat([{ from: "09:00", to: "18:00" }]),
+											});
+										});
+									},
+								}, cmT("＋ 添加时段", "＋ 新增時段", "+ Add window")))),
 						h("div", {
 							style: {
-								width: "min(520px, 100%)", maxHeight: "82vh", overflow: "auto",
-								background: "var(--dsw-alias-bg-l1, #fff)", borderRadius: "12px",
-								padding: "18px", boxShadow: "0 18px 48px rgba(0,0,0,0.28)",
+								display: "flex", justifyContent: "flex-end", gap: "8px",
+								paddingTop: "18px", flexWrap: "wrap",
 							},
 						},
-							h("div", { style: headingStyle },
-								draft.index < 0
-									? cmT("新建分时方案", "新建分時方案", "New schedule")
-									: cmT("编辑分时方案", "編輯分時方案", "Edit schedule")),
-							descStyle && h("div", { style: descStyle },
-								cmT("时段用时钟选择；同一方案内可以有多段，跨午夜直接写 22:00 - 06:00。",
-									"時段用時鐘選擇；同一方案內可以有多段，跨午夜直接寫 22:00 - 06:00。",
-									"Pick the windows with the clock fields; a schedule may hold several, and a window may wrap past midnight.")),
-							h("div", { style: { paddingTop: "14px" } },
-								h("div", { style: Object.assign({}, descStyle, { paddingBottom: "4px" }) },
-									cmT("名称", "名稱", "Name")),
-								h("input", {
-									id: "mfx-cm-profile-name",
-									type: "text",
-									value: draft.name,
-									placeholder: cmT("峰时", "峰時", "Peak"),
-									style: fieldStyle,
-									onChange: function (event) {
-										var value = event.target.value;
-										setDraft(function (prev) { return Object.assign({}, prev, { name: value }); });
-									},
-								}))),
-							h("div", { style: { paddingTop: "14px" } },
-								h("div", { style: Object.assign({}, descStyle, { paddingBottom: "4px" }) },
-									cmT("生效时段", "生效時段", "Windows")),
-								draft.windows.map(function (window, index) {
-									var setSide = function (side, value) {
-										setDraft(function (prev) {
-											var windows = prev.windows.map(function (item, at) {
-												return at === index ? Object.assign({}, item, { [side]: value }) : item;
-											});
-											return Object.assign({}, prev, { windows: windows });
-										});
-									};
-									return h("div", {
-										key: "window-" + index,
-										style: { display: "flex", alignItems: "center", gap: "8px", paddingTop: "6px" },
-									},
-										h("input", {
-											type: "time",
-											value: window.from,
-											"aria-label": cmT("开始", "開始", "From"),
-											style: Object.assign({}, fieldStyle, { width: "128px" }),
-											onChange: function (event) { setSide("from", event.target.value); },
-										}),
-										h("span", { style: { opacity: "0.6" } }, "\u2013"),
-										h("input", {
-											type: "time",
-											value: window.to,
-											"aria-label": cmT("结束", "結束", "To"),
-											style: Object.assign({}, fieldStyle, { width: "128px" }),
-											onChange: function (event) { setSide("to", event.target.value); },
-										}),
-										draft.windows.length > 1
-											? h(kit.Button, {
-												variant: "ghost", size: "sm",
-												onClick: function () {
-													setDraft(function (prev) {
-														return Object.assign({}, prev, {
-															windows: prev.windows.filter(function (_, at) { return at !== index; }),
-														});
-													});
-												},
-											}, cmT("删除", "刪除", "Remove"))
-											: null);
-								}),
-								h("div", { style: { paddingTop: "10px" } },
-									h(kit.Button, {
-										variant: "outline", size: "sm",
-										onClick: function () {
-											setDraft(function (prev) {
-												return Object.assign({}, prev, {
-													windows: prev.windows.concat([{ from: "09:00", to: "18:00" }]),
-												});
-											});
-										},
-									}, cmT("＋ 添加时段", "＋ 新增時段", "+ Add window")))),
-							h("div", {
-								style: {
-									display: "flex", justifyContent: "flex-end", gap: "8px",
-									paddingTop: "18px", flexWrap: "wrap",
-								},
+							draft.index < 0
+								? null
+								: h(kit.Button, {
+									id: "mfx-cm-profile-delete",
+									variant: "ghost", size: "md",
+									onClick: deleteDraft,
+								}, cmT("删除这个方案", "刪除這個方案", "Delete this schedule")),
+							h(kit.Button, {
+								id: "mfx-cm-profile-cancel",
+								variant: "outline", size: "md",
+								onClick: function () { setDraft(null); },
+							}, cmT("取消", "取消", "Cancel")),
+							h(kit.Button, {
+								id: "mfx-cm-profile-save",
+								variant: "primary", size: "md",
+								onClick: saveDraft,
+							}, cmT("保存", "儲存", "Save"))));
+					return createPortalFn(
+						h("div", {
+							role: "dialog",
+							"aria-modal": "true",
+							"aria-label": cmT("分时方案", "分時方案", "Schedule"),
+							style: {
+								position: "fixed", inset: "0", zIndex: 2147483000,
+								background: "rgba(15, 18, 24, 0.42)",
+								display: "flex", alignItems: "center", justifyContent: "center",
+								padding: "16px",
 							},
-								draft.index < 0
-									? null
-									: h(kit.Button, {
-										id: "mfx-cm-profile-delete",
-										variant: "ghost", size: "md",
-										onClick: deleteDraft,
-									}, cmT("删除这个方案", "刪除這個方案", "Delete this schedule")),
-								h(kit.Button, {
-									id: "mfx-cm-profile-cancel",
-									variant: "outline", size: "md",
-									onClick: function () { setDraft(null); },
-								}, cmT("取消", "取消", "Cancel")),
-								h(kit.Button, {
-									id: "mfx-cm-profile-save",
-									variant: "primary", size: "md",
-									onClick: saveDraft,
-								}, cmT("保存", "儲存", "Save"))
-							)),
-					document.body);
+						}, panel),
+						document.body);
+				}
+				var draftBlock = renderDraft();
 				
 				var laneBlock = h("div", null,
 					text({ marginTop: "16px" },

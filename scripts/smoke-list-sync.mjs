@@ -647,6 +647,19 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+  A('the schedule editor keeps its actions inside the dialog panel',
+    // The dialog is built panel-first, then handed to the portal. An earlier
+    // version lost a paren, the panel closed early and Save/Cancel painted on
+    // top of the page behind it. This pins the order that makes that impossible:
+    // every control is inside `panel` before the portal is even called.
+    (() => {
+      const panelAt = client.indexOf('var panel = h(\"div\", {')
+      const saveAt = client.indexOf('id: \"mfx-cm-profile-save\"')
+      const portalAt = client.indexOf('return createPortalFn(')
+      return panelAt > 0 && saveAt > panelAt && portalAt > saveAt
+    })(),
+    'dialog actions outside the panel')
+
   A('no state declaration is swallowed by a line comment',
     // A `//` comment and a `var ... = React.useState(` merged onto one line
     // compiles fine and then throws `X is not defined` at render, which is a
