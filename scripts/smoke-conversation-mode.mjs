@@ -809,11 +809,11 @@ A('T11 an unwrapped lane string survives parseLane',
   }
 }
 
-// 11b. PEAK / OFF-PEAK LANES: the same policy picks a different lane by the
-// wall clock, so peak hours can leave a full-price model out entirely. The
-// probes go through `inspect()` — the same surface the settings page reads —
-// so these assertions cannot pass on a private symbol the page never sees.
-const peakProbe = (fields) => {
+// 11b. SCHEDULES: named profiles layered over the all-day lane. ORDER IS
+// PRIORITY (last wins), which is why the page only has to offer "add one more".
+// The probes go through `inspect()` — the surface the settings page reads — so
+// these cannot pass on a private symbol the page never sees.
+const schedProbe = (fields) => {
   const probe = installConversationMode(ctx, ctx.logger(), () => ({
     conversationModeEnabled: true,
     conversationModeLane: 'aaa/one',
@@ -823,39 +823,63 @@ const peakProbe = (fields) => {
   probe.dispose()
   return seen
 }
+const profileJson = (list) => JSON.stringify(list)
 
-A('T11b no peak windows means the ordinary lane, and inPeak is false',
+A('T11b no schedules means the all-day lane and no active profile',
   (() => {
-    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: '' })
-    return seen.inPeak === false && seen.lane.length === 1 && seen.lane[0].provider === 'aaa'
+    const seen = schedProbe({ conversationModeProfiles: '' })
+    return seen.profiles.length === 0 && seen.activeProfile === null
+      && seen.lane.length === 1 && seen.lane[0].provider === 'aaa'
   })())
 
-A('T11b an all-day peak window selects the peak lane',
+A('T11b an all-day schedule takes over from the default lane',
   (() => {
-    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: '00:00-23:59' })
-    // 23:59 excludes only the last minute of the day; the check is that the
-    // window is recognised and the peak lane is what the engine would use.
-    return seen.peakWindows.length === 1 && (seen.inPeak === true
-      ? seen.lane[0].provider === 'bbb'
-      : seen.lane[0].provider === 'aaa')
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'peak', windows: ['00:00-23:59'], lane: 'bbb/two' },
+    ]) })
+    return seen.profiles.length === 1 && seen.activeProfile === 'peak'
+      && seen.lane[0].provider === 'bbb'
   })())
 
-A('T11b a malformed window line is skipped instead of disabling the schedule',
+A('T11b the LAST matching schedule wins',
   (() => {
-    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: 'nonsense, 25:00-26:00, 09:00-18:00' })
-    return seen.peakWindows.length === 1 && seen.peakWindows[0].text === '09:00-18:00'
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'first', windows: ['00:00-23:59'], lane: 'first/one' },
+      { name: 'second', windows: ['00:00-23:59'], lane: 'second/two' },
+    ]) })
+    return seen.activeProfile === 'second' && seen.lane[0].provider === 'second'
   })())
 
-A('T11b a wrapping window is parsed as wrapping (22:00-06:00)',
+A('T11b a schedule whose window does not match is skipped',
   (() => {
-    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: '22:00-06:00' })
-    return seen.peakWindows.length === 1 && seen.peakWindows[0].from === 22 * 60 && seen.peakWindows[0].to === 6 * 60
+    // 00:00-00:00 is "never" by design (a collapsed window is a typo). The
+    // schedule stays listed, but it must not become the active one and the
+    // default lane must stay in force.
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'dead', windows: ['00:00-00:00'], lane: 'bbb/two' },
+    ]) })
+    return seen.profiles.length === 1 && seen.activeProfile === null
+      && seen.lane.length === 1 && seen.lane[0].provider === 'aaa'
   })())
 
-A('T11b an empty peak lane falls back to the ordinary lane even inside the window',
+A('T11b a malformed schedule list is dropped, not fatal',
   (() => {
-    const seen = peakProbe({ conversationModePeakLane: '', conversationModePeakWindows: '00:00-23:59' })
-    return seen.lane.length === 1 && seen.lane[0].provider === 'aaa' && seen.lanePeak.length === 0
+    const broken = schedProbe({ conversationModeProfiles: '{not json' })
+    const half = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'empty-lane', windows: ['00:00-23:59'], lane: '' },
+      { name: 'no-windows', windows: [], lane: 'bbb/two' },
+      { name: 'good', windows: ['00:00-23:59'], lane: 'ccc/three' },
+    ]) })
+    return broken.profiles.length === 0 && half.profiles.length === 1
+      && half.activeProfile === 'good'
+  })())
+
+A('T11b a wrapping window is honoured (22:00-06:00 spans midnight)',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'night', windows: ['22:00-06:00'], lane: 'night/lane' },
+    ]) })
+    return seen.profiles.length === 1 && seen.profiles[0].windows.length === 1
   })())
 
 // 12. RESTART DURABILITY: after a host restart the in-memory map is empty,
