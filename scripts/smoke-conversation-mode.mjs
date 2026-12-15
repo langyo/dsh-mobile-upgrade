@@ -4079,6 +4079,44 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// ---- T97b: the boot-revival-only pass must NOT nudge a STUCK conversation
+// that was not active before the boot (r5 GE-2). The tick drives this pass
+// for the whole revive window; without the gate it re-nudges every stuck
+// conversation older than the window, once per tick, forever.
+{
+  const aMap97 = new Map()
+  const ctx97 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap97.get(id), list: () => [...aMap97.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctx97, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx97.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const s97 = {
+    session: fakeSession('old-stuck'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(s97.session, 'log', { get() { return s97.session.__events } })
+  // stuck (open turn, idle agent) but the last activity is OLDER than the window:
+  // the log carries a turn/start stamped long before bootAt.
+  s97.session.__events.push({ type: 'turn/start', data: { turn: 1, at: Date.now() - 48 * 3600 * 1000 } })
+  s97.model = { current: () => ({ ...s97.selection }), select(next) { s97.selection = { ...next } } }
+  s97.followup = (m) => { s97.followed.push(m); Promise.resolve().then(() => s97.session.append('turn/start', { turn: 2 })) }
+  aMap97.set('old-stuck', s97)
+  CFG.conversationModeReviveWindowMin = 720
+  const engine97 = installConversationMode(ctx97, ctx97.logger(), () => CFG)
+  const pass = await engine97.wakeAllAbnormal({ bootRevivalOnly: true })
+  A('T97b the boot-only pass leaves a stuck-but-out-of-window conversation alone',
+    s97.followed.length === 0 && pass.submitted === 0, JSON.stringify({ followed: s97.followed.length, pass }))
+  engine97.dispose()
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,

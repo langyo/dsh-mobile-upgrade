@@ -663,21 +663,29 @@ function sectionListenersDrained(client) {
         else if (client[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
       }
       const body = client.slice(open + 1, end)
-      const attempt = (key, value, form) => {
+      const attempt = (key, value, form, refused) => {
+        const state = { out: form, notices: [] }
         const run = new Function('key', 'value', 'form', 'setForm', 'setNotice', 'cmT', 'cmWrite', body)
         run(key, value, form,
-          (fn) => { attempt.out = fn(form) },
-          () => {},
+          (fn) => { state.out = fn(state.out) },
+          (n) => { state.notices.push(n) },
           (a, b, c) => c,
-          () => ({ then: () => ({ catch() {} }) }))
-        return attempt.out
+          // a real cmWrite answers asynchronously; the refused branch rolls the
+          // form back INSIDE .then, which must run before we look at state.out
+          () => ({ then: (fn) => { fn({ ok: !refused }); return { catch() {} } } }))
+        return state
       }
       const base = { lane: ['a/b'], enabled: true, mode: 'fallback', profiles: [{ name: 'p', windows: ['00:00-23:59'], lane: ['a/b'] }], active: 0 }
-      const afterEnabled = attempt('conversationModeEnabled', false, base)
-      const afterMode = attempt('conversationModeStrategy', 'pause', base)
+      const afterEnabled = attempt('conversationModeEnabled', false, base, false).out
+      const afterMode = attempt('conversationModeStrategy', 'pause', base, false).out
       const kept = (f) => f !== undefined && f.profiles.length === 1 && f.active === 0 && Array.isArray(f.lane)
-      return afterEnabled.enabled === false && afterEnabled.mode === 'fallback' && kept(afterEnabled)
+      const okToggle = afterEnabled.enabled === false && afterEnabled.mode === 'fallback' && kept(afterEnabled)
         && afterMode.mode === 'pause' && afterMode.enabled === true && kept(afterMode)
+      // r5 GE-3: when the Host REFUSES the write, the switch must roll back —
+      // otherwise the page shows a state that was never saved.
+      const refused = attempt('conversationModeEnabled', false, base, true)
+      const rolledBack = refused.out.enabled === true && kept(refused.out) && refused.notices.some(n => n.warn === true)
+      return okToggle && rolledBack
     })(),
     'commitField preserves profiles/active')
 
