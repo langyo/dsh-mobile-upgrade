@@ -3992,6 +3992,54 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   prod.dispose()
   test.dispose()
 }
+
+// ---- T74j: every policy action shares the pass budget (r4 S2-2) ----------
+// The demote/park branches ignored wakeBatch, so a lane batch of drained
+// conversations was re-billed all at once while the lane reported 0 started.
+{
+  const aMapJ = new Map()
+  const ctxJ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapJ.get(id), list: () => [...aMapJ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => Array.from({ length: 8 }, (_, i) => ({ header: { id: 'j-' + i, createdAt: 9000 - i, title: 'j-' + i }, live: false, persisted: true })) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapJ.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxJ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxJ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (let i = 0; i < 8; i += 1) {
+    const id = 'j-' + i
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapJ.set(id, a)
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineJ = installConversationMode(ctxJ, ctxJ.logger(), () => CFG, { test: true })
+  const started = await engineJ._bootFastLane()
+  const acted = [...aMapJ.values()].filter(a => a.followed.length > 0 || a.selection.model !== 'glm-5.3-flash').length
+  const fl = engineJ._recovery.fastLane
+  A('T74j at wakeBatch 1 the lane acts on exactly ONE drained conversation', acted === 1, JSON.stringify({ acted, started, fl }))
+  A('T74j the lane report counts every action it took, not only continues',
+    (fl.started + fl.demoted + fl.parked) === 1, JSON.stringify(fl))
+  A('T74j the rest stay unclaimed for the next tick', engineJ._recovery.bootRevived.size === 1, JSON.stringify([...engineJ._recovery.bootRevived]))
+  engineJ.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
