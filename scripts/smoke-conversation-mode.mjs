@@ -6804,14 +6804,17 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
     // selector that merely mentions the class: `:has(.mfx-count-label)` hides a
     // real chip row and must not ride on that exemption.
     const members = splitTop(rule.selector).filter((one) => !/scrollbar/.test(one) && !/^(header\[data-window-drag\] )?\[data-mfx-collector\] \[data-mfx-counts\] \.mfx-count-label$/.test(one))
-    const touchesHeader = members.some((one) => /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot[^\]]*conversation\.session\.header\.(actions|utilities)/.test(one))
+    // The family root (`data-slot="conversation.session.header"`) and the
+    // per-entry wrapper (`data-slot-item`) are in the list on purpose: hiding
+    // either is, verbatim, the failure this PR removed.
+    const touchesHeader = members.some((one) => /crumb|_headerActions|_headerUtilities|_titleCluster|data-slot-item|data-slot[^\]]*conversation\.session\.header/.test(one))
     return touchesHeader && /display\s*:\s*none|visibility\s*:\s*hidden/.test(rule.body)
   }
   // Scoped by name to what is actually checked: the crumbs row, the two chip
   // rows, the title cluster and the two header slot outlets. Other header
   // parts (the lineage slot, the session-panel button, …) and other ways of
   // hiding (height 0, opacity, …) are NOT covered — say so here, not in a name.
-  A('T151 no rule hides the crumbs row, the chip rows, the title cluster or the actions/utilities outlets',
+  A('T151 no rule hides the crumbs row, the chip rows, the title cluster, the header slot family or a slot entry wrapper',
     rulesOf(canonical).every((rule) => !hidesHeaderChrome(rule)),
     JSON.stringify(rulesOf(canonical).filter(hidesHeaderChrome)))
   A('T151 the header chip rows stay inside the session header scope',

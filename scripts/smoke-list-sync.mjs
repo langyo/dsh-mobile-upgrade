@@ -271,6 +271,12 @@ const ctx = {
       registeredSlots.push({ slot: currentSlot, name: options.name, id: options.id })
       return {}
     },
+    // the host also runs factory slots inside the header (`contextMenu.button`);
+    // an entry put back through that door must be seen, not crash the fake
+    registerFactory: (options) => {
+      registeredSlots.push({ slot: currentSlot, name: options.name, id: options.id || '(factory)' })
+      return {}
+    },
   },
   remote: { settings: { describe: async () => [] } },
   get: (name) => (name === 'connection' ? connectionFace : undefined),
@@ -284,7 +290,6 @@ eval(src)
 const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
-const HEADER_SLOTS = ['conversation.session.header.actions', 'conversation.session.header.utilities', 'conversation.session.header.lineage']
 // The host declares a whole family of slots inside the same `header`: the
 // single `conversation.session.header` itself, `.lineage`, `.actions`,
 // `.utilities`, `.corner`, `.views.actions`, plus `conversation.header.leading`

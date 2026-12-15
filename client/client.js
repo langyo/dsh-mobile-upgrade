@@ -2338,8 +2338,9 @@ function mfxTr(hans, hant, en) {
 			// Carry, not redraw (0.3.0). The Host header already owns everything a
 			// phone needs: the lineage capsule sits inside the title crumbs
 			// (nav[class*=\"_crumbs\"]), the session panel with subagents + background
-			// jobs sits in _headerUtilities, and the cost / usage cards Claude Style
-			// mounts sit in _headerActions. The old rules hid all three and replaced
+			// jobs sits in _headerUtilities (so do the cards Claude Style mounts),
+			// and the cost-meter card sits in _headerActions. The old rules hid all
+			// three and replaced
 			// them with a plugin-drawn pill; none of them is hidden or restyled now.
 			// What a phone still needs is the one thing the desktop row already has
 			// above (rule set 1): a title row that scrolls sideways instead of being
