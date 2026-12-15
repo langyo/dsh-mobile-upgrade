@@ -3527,6 +3527,49 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   sessionQueryFace = undefined
   sessionControllerFace = undefined
 }
+// ---- T41f: a continue queued by ANOTHER plugin is respected (auto-continue)
+// auto-continue sends its own "continue" 3 s after an interrupted turn. Our
+// nudge only recognised ITS OWN source in the inbox, so the two stacked and one
+// recovery produced two turns. Any queued user message now blocks ours.
+{
+  const aMapG = new Map()
+  const ctxG = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapG.get(id), list: () => [...aMapG.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapG.get(id) }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxG, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxG.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const agent = {
+    session: fakeSession('foreign-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(agent.session, 'log', { get() { return agent.session.__events } })
+  agent.model = { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next } } }
+  agent.followup = (message) => { agent.followed.push(message); Promise.resolve().then(() => agent.session.append('turn/start', { turn: 1 })) }
+  aMapG.set('foreign-1', agent)
+  const probe = installConversationMode(ctxG, ctxG.logger(), () => CFG)
+  // another plugin's queued continue, exactly as the host would hold it
+  agent.inbox.nextTurn.push({ id: 'x', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'auto-continue' } })
+  const first = await probe.reviveByIds(['foreign-1'], {})
+  A('T41f a continue queued by another plugin blocks ours',
+    first.results[0].started === false && agent.followed.length === 0,
+    JSON.stringify({ result: first.results[0], followed: agent.followed.length }))
+  // once the foreign message is gone, ours goes through again
+  agent.inbox.nextTurn.length = 0
+  const second = await probe.reviveByIds(['foreign-1'], {})
+  A('T41f our nudge resumes once the foreign one is gone',
+    second.results[0].started === true && agent.followed.length === 1,
+    JSON.stringify({ result: second.results[0], followed: agent.followed.length }))
+  probe.dispose()
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
