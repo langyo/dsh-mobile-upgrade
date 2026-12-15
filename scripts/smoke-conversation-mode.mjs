@@ -2699,7 +2699,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   for (let i = 1; i <= 5; i += 1) makeAgent('cnt-' + i)
   CFG.conversationModeWakeBatch = 1
   CFG.conversationModeLane = 'celestia/backup'
-  const engineC = installConversationMode(ctxC, ctxC.logger(), () => CFG)
+  const engineC = installConversationMode(ctxC, ctxC.logger(), () => CFG, { test: true })
   for (let i = 1; i <= 5; i += 1) await engineC.handleFailure('cnt-' + i, { code: 'QUOTA', message: 'plan exhausted' })
   const demotedCount = () => [...aMapC.values()].filter(a => a.selection.provider === 'celestia').length
   const restoredCount = () => 5 - demotedCount()
@@ -2752,6 +2752,20 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T66c the override is spent by the run that consumed it',
     after.restored === 1 && after.effectiveBatchSize === 1,
     JSON.stringify({ after: after.restored, effective: after.effectiveBatchSize }))
+  // ...and the AUTOMATIC sweep does not inherit it either. restoreNow()
+  // overwrites the field on every call, so the manual path cannot show a
+  // stuck value — only restoreSweep (the 15 s tick) can. Top the queue up,
+  // arm `all`, consume it through a plain run, then run the sweep: it must
+  // move wakeBatch (1), not the whole queue.
+  engineC.setManualRun({ all: true })
+  const spentAll = await engineC.restoreNow()
+  for (const id of ['cnt-1', 'cnt-2', 'cnt-3']) await engineC.handleFailure(id, { code: 'QUOTA', message: 'plan exhausted' })
+  const pendingForSweep = engineC.inspect().restore.pending
+  await engineC._restoreSweep()
+  const pendingAfterSweep = engineC.inspect().restore.pending
+  A('T66c an `all` override never leaks into the automatic sweep',
+    pendingForSweep >= 3 && pendingAfterSweep === pendingForSweep - 1,
+    JSON.stringify({ spentAll: spentAll.restored, pendingForSweep, pendingAfterSweep }))
   engineC.dispose()
   CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
   CFG.conversationModeWakeBatch = 1
@@ -3007,7 +3021,12 @@ A('T66 the manual batch caps itself at the configured batch size',
     async restoreNow() { seen.push(['restoreNow']); return { ok: true, restored: 2, pending: 0 } },
   }
   const makeReq = () => ({ method: 'POST', on(event, fn) { if (event === 'data') this.data = fn; else if (event === 'end') this.end = fn; else this['on_' + event] = fn; return this } })
-  const makeRes = () => ({ code: 0, body: null, writeHead(c) { this.code = c; return this }, end(t) { this.body = t } })
+  // like a real ServerResponse: a second writeHead after headers went out throws
+  const makeRes = () => ({
+    code: 0, body: null, headersSent: false, writableEnded: false,
+    writeHead(c) { if (this.headersSent) throw new Error('ERR_HTTP_HEADERS_SENT'); this.headersSent = true; this.code = c; return this },
+    end(t) { this.body = t; this.writableEnded = true },
+  })
   const req = makeReq(), res = makeRes()
   run(req, res, engineR, '/conversation-mode/restore-batch')
   A('T67b the route waits for the request body before answering', typeof req.end === 'function' && res.code === 0, `${typeof req.end}/${res.code}`)
@@ -3043,6 +3062,18 @@ A('T66 the manual batch caps itself at the configured batch size',
   reqT.on_error?.(new Error('socket hang up'))
   const parsedT = resT.body === null ? null : JSON.parse(resT.body)
   A('T67b a torn request is answered, not left hanging', resT.code === 200 && parsedT?.ok === false && parsedT?.reason === 'request-error', JSON.stringify(parsedT))
+  // The real sequence on a torn request is aborted THEN error (Node's order).
+  // Both fire reply(); the second must be a no-op, or writeHead throws inside
+  // the EventEmitter callback — outside the route's try — and the host's
+  // fail-loud boot exits the whole process (r7 S1).
+  const reqS = makeReq(), resS = makeRes()
+  run(reqS, resS, engineL, '/conversation-mode/restore-batch')
+  let threw = null
+  try { reqS.on_aborted?.(); reqS.on_error?.(new Error('socket hang up')) } catch (error) { threw = String(error) }
+  const parsedS = resS.body === null ? null : JSON.parse(resS.body)
+  A('T67b aborted-then-error answers once and never throws',
+    threw === null && resS.code === 200 && parsedS?.reason === 'request-aborted',
+    JSON.stringify({ threw, code: resS.code, parsedS }))
   // a route the request is NOT for must do nothing at all
   const req3 = makeReq(), res3 = makeRes()
   run(req3, res3, engineQ, '/conversation-mode/other')
