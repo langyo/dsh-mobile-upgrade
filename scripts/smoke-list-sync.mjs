@@ -648,6 +648,39 @@ function sectionListenersDrained(client) {
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
 
+  A('commitField keeps the whole form (profiles/active must survive a toggle)',
+    // r2 S1: commitField returned only {lane,enabled,mode}; the schedule chips
+    // read form.profiles on the next render and the section crashed. The fix is
+    // Object.assign({}, prev, ...); this runs the real reducer so a regression
+    // back to three fields turns red instead of taking the page down.
+    (() => {
+      const at = client.indexOf('function commitField(key, value) {')
+      if (at < 0) return false
+      const open = client.indexOf('{', at)
+      let depth = 0, end = -1
+      for (let i = open; i < client.length; i += 1) {
+        if (client[i] === '{') depth += 1
+        else if (client[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+      }
+      const body = client.slice(open + 1, end)
+      const attempt = (key, value, form) => {
+        const run = new Function('key', 'value', 'form', 'setForm', 'setNotice', 'cmT', 'cmWrite', body)
+        run(key, value, form,
+          (fn) => { attempt.out = fn(form) },
+          () => {},
+          (a, b, c) => c,
+          () => ({ then: () => ({ catch() {} }) }))
+        return attempt.out
+      }
+      const base = { lane: ['a/b'], enabled: true, mode: 'fallback', profiles: [{ name: 'p', windows: ['00:00-23:59'], lane: ['a/b'] }], active: 0 }
+      const afterEnabled = attempt('conversationModeEnabled', false, base)
+      const afterMode = attempt('conversationModeStrategy', 'pause', base)
+      const kept = (f) => f !== undefined && f.profiles.length === 1 && f.active === 0 && Array.isArray(f.lane)
+      return afterEnabled.enabled === false && afterEnabled.mode === 'fallback' && kept(afterEnabled)
+        && afterMode.mode === 'pause' && afterMode.enabled === true && kept(afterMode)
+    })(),
+    'commitField preserves profiles/active')
+
   A('a schedule with no route is refused at the single write point (the delete key path)',
     // The dialog checks this; the lane list's delete key reaches commitProfiles
     // without the dialog. The guard has to live at the write itself. The real
