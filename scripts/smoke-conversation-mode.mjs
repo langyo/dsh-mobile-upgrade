@@ -4135,6 +4135,70 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     s97.followed.length === 0 && pass.submitted === 0, JSON.stringify({ followed: s97.followed.length, pass }))
   engine97.dispose()
 }
+
+// ---- T74k: the parked-release block obeys `only` and the budget (r5 C-1/C-2)
+// It walks the WHOLE parked set, before the stuck loop. Through the lane's
+// `only` pass it un-parked conversations outside the batch; through the
+// operator's wake-all it released all 8 at wakeBatch 1.
+{
+  const mkParkCtx = (aMap) => ({
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap.get(id), list: () => [...aMap.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'q-0', createdAt: 9000, title: 'q-0' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'q-0' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMap.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: () => undefined }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  })
+  const mkParkedAgent = (aMap, id) => {
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'celestia', model: 'backup' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMap.set(id, a)
+    return a
+  }
+  const saved = { ...CFG }
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeReviveWindowMin = 720
+  // C-1: the LANE pass (only) must not release parked conversations at all
+  {
+    const aMap = new Map()
+    for (let i = 0; i < 5; i += 1) mkParkedAgent(aMap, 'q-' + i)
+    const eng = installConversationMode(mkParkCtx(aMap), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    for (let i = 0; i < 5; i += 1) eng._waiting.set('q-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: eng._recovery && {} })
+    const pass = await eng.wakeAllAbnormal({ only: new Set(['q-0']) })
+    const released = [...aMap.values()].filter(a => a.followed.length > 0).length
+    A('T74k the lane pass releases no parked conversation outside its batch', released === 0 && pass.submitted === 0, JSON.stringify({ released, pass }))
+    A('T74k the lane pass leaves the parked set intact', eng._waiting.size === 5, String(eng._waiting.size))
+    eng.dispose()
+  }
+  // C-2: the OPERATOR wake-all releases at most wakeBatch parked per call
+  {
+    const aMap = new Map()
+    for (let i = 0; i < 8; i += 1) mkParkedAgent(aMap, 'p-' + i)
+    const eng = installConversationMode(mkParkCtx(aMap), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    for (let i = 0; i < 8; i += 1) eng._waiting.set('p-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+    const pass = await eng.wakeAllAbnormal()
+    const released = [...aMap.values()].filter(a => a.followed.length > 0).length
+    A('T74k the operator wake-all releases at most wakeBatch parked per call', released === 1 && pass.submitted === 1, JSON.stringify({ released, pass }))
+    A('T74k the rest stay parked for the next call', eng._waiting.size === 7, String(eng._waiting.size))
+    eng.dispose()
+  }
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
