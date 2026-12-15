@@ -3874,6 +3874,9 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   const cAgent = mkAgentH2('c-1', turnLog('aborted'))
   const bAgent = mkAgentH2('b-1', turnLog('blocked'))
   const okAgent = mkAgentH2('ok-1', turnLog('open'))
+  // LIVE but NOT in the lane's batch (the corpus list below omits it): the
+  // lane must leave it to the walk, or `only` is not really restricting.
+  const outAgent = mkAgentH2('out-1', turnLog('open'))
   queryH2 = {
     listSessions: async () => ['d-1', 'c-1', 'b-1', 'ok-1'].map((id, i) => ({ header: { id, createdAt: 4000 - i, title: id }, live: false, persisted: true })),
     readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
@@ -3894,6 +3897,9 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     dAgent.selection.model !== 'glm-5.3-flash' && dText.includes('backup'), JSON.stringify({ selection: dAgent.selection, dText }))
   A('T74h a user-cancelled conversation is left alone', cAgent.followed.length === 0, String(cAgent.followed.length))
   A('T74h a host-blocked conversation is left alone', bAgent.followed.length === 0, String(bAgent.followed.length))
+  A('T74h a live conversation outside the batch is left for the walk',
+    outAgent.followed.length === 0 && outAgent.selection.model === 'glm-5.3-flash' && !engineH2._recovery.bootRevived.has('out-1'),
+    JSON.stringify({ followed: outAgent.followed.length, model: outAgent.selection.model }))
   engineH2.dispose()
   // healthy plan: the interrupted one IS nudged
   healthyH2 = true
