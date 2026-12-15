@@ -3735,6 +3735,19 @@ function mfxTr(hans, hant, en) {
 			};
 			/** Device mirror, written only when the Host refuses a lane write. */
 			var CM_LOCAL_KEY = "mfx-conversation-lane";
+			/** Device mirror for the schedule list, for the same reason. */
+			var CM_PROFILES_KEY = "mfx-conversation-profiles";
+			/**
+			 * A schedule write that the Host has not echoed back yet.
+			 *
+			 * The page polls the namespace every few seconds. Without this slot a poll
+			 * that lands between the write and the Host applying it reads the OLD list
+			 * and paints it back, so a schedule the user just added disappears and
+			 * reappears ("flickering"). While a write is outstanding the local value
+			 * wins; it is dropped as soon as the Host echoes the same bytes, or after
+			 * a grace period so a silently dropped write cannot pin the page forever.
+			 */
+			var cmProfilesPending = null;
 			/** While the page is mounted, how often the engine state is re-read. */
 			var CM_STATE_MS = 5000;
 			/** One lane entry: `provider/model`, or `provider/model/effort`. */
@@ -3905,6 +3918,10 @@ function mfxTr(hans, hant, en) {
 			 * extra profiles" instead of blanking the page.
 			 */
 			function cmReadProfiles() {
+				if (cmProfilesPending !== null && Date.now() - cmProfilesPending.at < 15000) {
+					return cmProfilesPending.parsed;
+				}
+				if (cmProfilesPending !== null) cmProfilesPending = null;
 				var raw = cmField("conversationModeProfiles", "");
 				if (typeof raw !== "string" || raw.trim().length === 0) return [];
 				try {
@@ -4027,6 +4044,11 @@ function mfxTr(hans, hant, en) {
 						var lane = cmReadLane();
 						var enabled = cmField("conversationModeEnabled", true) !== false;
 						var mode = cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback";
+						var hostProfiles = cmField("conversationModeProfiles", "");
+						if (cmProfilesPending !== null && typeof hostProfiles === "string"
+							&& hostProfiles === cmProfilesPending.value) {
+							cmProfilesPending = null;
+						}
 						var profiles = cmReadProfiles();
 						setForm(function (prev) {
 							// The peak fields ride along in the same comparison: a page
@@ -4039,7 +4061,8 @@ function mfxTr(hans, hant, en) {
 								&& lane.every(function (entry, i) { return entry === prev.lane[i]; })
 								&& JSON.stringify(profiles) === JSON.stringify(prev.profiles);
 							if (sameLane && enabled === prev.enabled && mode === prev.mode) return prev;
-							return { lane: lane, enabled: enabled, mode: mode, profiles: profiles, active: prev.active };
+							return { lane: lane, enabled: enabled, mode: mode, profiles: profiles,
+							active: Math.min(prev.active, profiles.length - 1) };
 						});
 					};
 					sectionListeners.push(sync);
@@ -4138,6 +4161,8 @@ function mfxTr(hans, hant, en) {
 							lane: profile.lane.join("\n"),
 						};
 					}));
+					cmProfilesPending = { value: encoded, parsed: next, at: Date.now() };
+					try { window.localStorage.setItem(CM_PROFILES_KEY, encoded); } catch (e) {}
 					void cmWrite("conversationModeProfiles", encoded).then(function (result) {
 						if (result.ok) return;
 						setNotice({
@@ -4762,7 +4787,12 @@ function mfxTr(hans, hant, en) {
 					};
 					return { from: clock(parts[0]), to: clock(parts[1]) };
 				}
-				function openProfile(index) {
+				/** Switch the editor to a schedule WITHOUT opening its form. */
+				function selectProfile(index) {
+					setForm(function (prev) { return Object.assign({}, prev, { active: index }); });
+				}
+				/** Open the schedule's own form (name, windows); `index < 0` = new. */
+				function openDraft(index) {
 					var source = index < 0 ? null : form.profiles[index];
 					setDraft({
 						index: index,
@@ -4776,6 +4806,16 @@ function mfxTr(hans, hant, en) {
 					var windows = draft.windows
 						.filter(function (window) { return window.from !== window.to; })
 						.map(function (window) { return window.from + "-" + window.to; });
+					// A schedule with no usable window would be saved and then silently
+					// dropped by the engine (it can never match), which reads as "I added it
+					// and it vanished". Refuse instead, with the reason.
+					if (windows.length === 0) {
+						setNotice({ text: cmT(
+							"至少需要一个有效时段：开始和结束不能相同。",
+							"至少需要一個有效時段：開始和結束不能相同。",
+							"A schedule needs at least one usable window — start and end must differ."), warn: true });
+						return;
+					}
 					var name = draft.name.trim().length > 0
 						? draft.name.trim()
 						: cmT("分时方案", "分時方案", "Schedule");
@@ -4811,14 +4851,14 @@ function mfxTr(hans, hant, en) {
 						key: "profile-" + index,
 						variant: form.active === index ? "primary" : "outline",
 						size: "sm",
-						onClick: function () { openProfile(index); },
+						onClick: function () { selectProfile(index); },
 					}, profile.name + (profile.windows.length > 0 ? "  " + profile.windows.join(" ") : "")));
 				});
 				scheduleChips.push(h(kit.Button, {
 					key: "add",
 					variant: "outline",
 					size: "sm",
-					onClick: function () { openProfile(-1); },
+					onClick: function () { openDraft(-1); },
 				}, cmT("＋ 新建方案", "＋ 新建方案", "+ New schedule")));
 				var scheduleBlock = h("div", { id: "mfx-cm-schedules", style: { marginTop: "22px" } },
 					h("div", { style: headingStyle }, cmT("分时方案", "分時方案", "Schedules")),
@@ -4826,7 +4866,15 @@ function mfxTr(hans, hant, en) {
 						cmT("越靠后优先级越高：后添加的方案会盖住前面方案的时段。默认的「全时段兜底」始终在最后接住，不用额外配置。",
 							"越靠後優先級越高：後添加的方案會蓋住前面方案的時段。預設的「全時段兜底」始終在最後接住，不用額外設定。",
 							"Later entries win: a newly added schedule overrides the windows above it. The all-day schedule is always the final fallback.")),
-					h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "10px" } }, scheduleChips),
+					h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "10px", alignItems: "center" } },
+						scheduleChips,
+						form.active < 0 || form.profiles[form.active] === undefined
+							? null
+							: h(kit.Button, {
+								id: "mfx-cm-profile-edit",
+								variant: "outline", size: "sm",
+								onClick: function () { openDraft(form.active); },
+							}, cmT("编辑这个方案", "編輯這個方案", "Edit this schedule"))),
 					form.active < 0 || form.profiles[form.active] === undefined
 						? null
 						: descStyle && h("div", { style: Object.assign({}, descStyle, { marginTop: "10px" }) },

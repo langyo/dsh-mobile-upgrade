@@ -647,6 +647,27 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+  A('a schedule chip switches the editor instead of opening its form',
+    // Clicking a chip used to jump straight into the edit dialog, so there was
+    // no way to simply point the lane list at another schedule.
+    /onClick: function \(\) \{ selectProfile\(index\); \}/.test(client)
+      && /function selectProfile\(index\)/.test(client)
+      && /id: \"mfx-cm-profile-edit\"/.test(client)
+      && /onClick: function \(\) \{ openDraft\(form\.active\); \}/.test(client),
+    'chip selects, edit is separate')
+  A('an in-flight schedule write is not painted over by the namespace poll',
+    // The poll runs every few seconds; without the pending slot it reads the
+    // pre-write list and repaints it, which shows up as schedules flickering.
+    /var cmProfilesPending = null/.test(client)
+      && /if \(cmProfilesPending !== null && Date\.now\(\) - cmProfilesPending\.at < 15000\)/.test(client)
+      && /cmProfilesPending = \{ value: encoded, parsed: next, at: Date\.now\(\) \}/.test(client)
+      && /hostProfiles === cmProfilesPending\.value/.test(client),
+    'pending write wins over the poll')
+  A('a schedule that could never match is refused instead of saved',
+    /if \(windows\.length === 0\) \{/.test(client)
+      && /至少需要一个有效时段/.test(client),
+    'refuse a windowless schedule')
+
   A('the schedule editor keeps its actions inside the dialog panel',
     // The dialog is built panel-first, then handed to the portal. An earlier
     // version lost a paren, the panel closed early and Save/Cancel painted on
