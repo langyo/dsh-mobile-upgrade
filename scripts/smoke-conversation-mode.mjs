@@ -874,6 +874,26 @@ A('T11b a malformed schedule list is dropped, not fatal',
       && half.activeProfile === 'good'
   })())
 
+A('T11b a wrapping window really matches on both sides of midnight',
+  (() => {
+    // The old probe only checked that the window PARSED. Flipping the wrap
+    // branch from || to && kept the whole suite green while the window stopped
+    // matching anything, so this asks the engine which lane it would use at
+    // four specific minutes — no clock read, no flakiness.
+    const probe = installConversationMode(ctx, ctx.logger(), () => ({
+      conversationModeEnabled: true,
+      conversationModeLane: 'plain/lane',
+      conversationModeProfiles: JSON.stringify([
+        { name: 'night', windows: ['22:00-06:00'], lane: 'night/lane' },
+      ]),
+    }))
+    const at = (h, m) => probe.inspect().laneAt(h * 60 + m).join(',')
+    const inside = at(23, 30) === 'night/lane' && at(3, 0) === 'night/lane'
+    const outside = at(21, 59) === 'plain/lane' && at(6, 0) === 'plain/lane'
+    probe.dispose()
+    return inside && outside
+  })())
+
 A('T11b a wrapping window is honoured (22:00-06:00 spans midnight)',
   (() => {
     const seen = schedProbe({ conversationModeProfiles: profileJson([
