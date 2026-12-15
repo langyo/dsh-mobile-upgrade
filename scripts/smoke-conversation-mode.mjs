@@ -2894,7 +2894,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     p.model = { current: () => ({ ...p.selection }), select(next) { p.selection = { ...next } } }
     p.followup = (m) => { p.followed.push(m); Promise.resolve().then(() => p.session.append('turn/start', { turn: 1 })) }
     aMapP.set('p-1', p)
-    const engineP = installConversationMode(ctxP, ctxP.logger(), () => CFG)
+    const engineP = installConversationMode(ctxP, ctxP.logger(), () => CFG, { test: true })
     // park it (plan exhausted), then the plan is healthy again so the wake pass releases it
     planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
     // an empty lane means a quota failure has nowhere to step down to: it parks
@@ -3405,7 +3405,6 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   // The orphaned demotion of rec-b is adopted: the snapshot shows it pending,
   // and the restore batch returns it to the original without a resume burst.
   const bSnap = engineE.inspect().restore
-  console.log('DBG-T75 flag=', CFG.conversationModeBootFastLane, 'rows=', JSON.stringify(bSnap.rows.map(r => r.sessionId)), 'recSnap=', JSON.stringify(engineE.inspect().recovery), 'resumed=', JSON.stringify(resumed))
   const rowB = bSnap.rows.find(r => r.sessionId === 'rec-b')
   A('T75 the orphaned episode of a DONE conversation is adopted, not dropped',
     rowB !== undefined && rowB.original?.model === 'glm-5.4',
@@ -3744,7 +3743,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     inject: (_d, fn) => fn({ get: ctxR.get }),
     logger: () => ({ info() {}, warn() {}, error() {} }),
   }
-  const engineR = installConversationMode(ctxR, ctxR.logger(), () => CFG)
+  const engineR = installConversationMode(ctxR, ctxR.logger(), () => CFG, { test: true })
   engineR.dispose()
   // the ONLY thing dispose leaves in the way is now `done`; take it out
   engineR._recovery.done = false
@@ -3790,7 +3789,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     const saved = { ...CFG }
     Object.assign(CFG, { conversationModeBootFastLane: true }, over)
     aMapH.clear()
-    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG)
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
     const claimed = await eng._bootFastLane()
     const out = { claimed, size: eng._recovery.bootRevived.size }
     eng.dispose()
@@ -3806,7 +3805,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     const saved = { ...CFG }
     Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeReviveWindowMin: 60 })
     aMapH.clear()
-    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG)
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
     eng._recovery.bootAt = Date.now() - 2 * 60 * 60 * 1000
     const aged = await eng._bootFastLane()
     eng.dispose()
@@ -3820,7 +3819,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   {
     const saved = { ...CFG }
     Object.assign(CFG, { conversationModeBootFastLane: false })
-    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG)
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
     eng._recovery.records = Array.from({ length: 400 }, (_, i) => ({ header: { id: 'w-' + i, createdAt: i, title: 'w-' + i }, live: false, persisted: true }))
     for (let i = 0; i < 400; i += 1) { await eng._recoverySweep(); if (eng._recovery.done) break }
     const snap = { reads: eng._recovery.reads, done: eng._recovery.done, note: eng._recovery.note }
