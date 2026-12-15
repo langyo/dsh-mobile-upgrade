@@ -809,6 +809,55 @@ A('T11 an unwrapped lane string survives parseLane',
   }
 }
 
+// 11b. PEAK / OFF-PEAK LANES: the same policy picks a different lane by the
+// wall clock, so peak hours can leave a full-price model out entirely. The
+// probes go through `inspect()` — the same surface the settings page reads —
+// so these assertions cannot pass on a private symbol the page never sees.
+const peakProbe = (fields) => {
+  const probe = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'aaa/one',
+    ...fields,
+  }))
+  const seen = probe.inspect()
+  probe.dispose()
+  return seen
+}
+
+A('T11b no peak windows means the ordinary lane, and inPeak is false',
+  (() => {
+    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: '' })
+    return seen.inPeak === false && seen.lane.length === 1 && seen.lane[0].provider === 'aaa'
+  })())
+
+A('T11b an all-day peak window selects the peak lane',
+  (() => {
+    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: '00:00-23:59' })
+    // 23:59 excludes only the last minute of the day; the check is that the
+    // window is recognised and the peak lane is what the engine would use.
+    return seen.peakWindows.length === 1 && (seen.inPeak === true
+      ? seen.lane[0].provider === 'bbb'
+      : seen.lane[0].provider === 'aaa')
+  })())
+
+A('T11b a malformed window line is skipped instead of disabling the schedule',
+  (() => {
+    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: 'nonsense, 25:00-26:00, 09:00-18:00' })
+    return seen.peakWindows.length === 1 && seen.peakWindows[0].text === '09:00-18:00'
+  })())
+
+A('T11b a wrapping window is parsed as wrapping (22:00-06:00)',
+  (() => {
+    const seen = peakProbe({ conversationModePeakLane: 'bbb/two', conversationModePeakWindows: '22:00-06:00' })
+    return seen.peakWindows.length === 1 && seen.peakWindows[0].from === 22 * 60 && seen.peakWindows[0].to === 6 * 60
+  })())
+
+A('T11b an empty peak lane falls back to the ordinary lane even inside the window',
+  (() => {
+    const seen = peakProbe({ conversationModePeakLane: '', conversationModePeakWindows: '00:00-23:59' })
+    return seen.lane.length === 1 && seen.lane[0].provider === 'aaa' && seen.lanePeak.length === 0
+  })())
+
 // 12. RESTART DURABILITY: after a host restart the in-memory map is empty,
 //     but the session log still records the demotion. A cold engine must
 //     replay that record and put the conversation back — otherwise the

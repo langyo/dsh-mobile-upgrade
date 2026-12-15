@@ -3961,10 +3961,23 @@ function mfxTr(hans, hant, en) {
 						lane: cmReadLane(),
 						enabled: cmField("conversationModeEnabled", true) !== false,
 						mode: cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback",
+						// Peak hours + the lane used inside them. Both are plain
+						// strings so the editor round-trips exactly what the Host
+						// stores; the engine parses them on every decision.
+						peakWindows: cmField("conversationModePeakWindows", "") || "",
+						peakLane: cmField("conversationModePeakLane", "") || "",
 					};
 				});
 				var form = statePair[0];
 				var setForm = statePair[1];
+				// How many conversations THIS click may move. Kept separate from the
+				// policy's wakeBatch on purpose: the batch size is the engine's
+				// automatic cadence, while this is a one-off the user is asking for
+				// right now ("switch back 5 of them"), and conflating the two would
+				// silently change the automatic cadence as a side effect.
+				var runCountPair = React.useState(function () { return 1; });
+				var runCount = runCountPair[0];
+				var setRunCount = runCountPair[1];
 				var noticePair = React.useState(function () { return { text: "", warn: false }; });
 				var notice = noticePair[0];
 				var setNotice = noticePair[1];
@@ -3978,11 +3991,20 @@ function mfxTr(hans, hant, en) {
 						var lane = cmReadLane();
 						var enabled = cmField("conversationModeEnabled", true) !== false;
 						var mode = cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback";
+						var peakWindows = cmField("conversationModePeakWindows", "") || "";
+						var peakLane = cmField("conversationModePeakLane", "") || "";
 						setForm(function (prev) {
+							// The peak fields ride along in the same comparison: a page
+							// that repainted only on lane/enabled/mode would sit on a stale
+							// schedule after another tab edited it.
+							// The peak fields ride along: a page that repainted only on
+							// lane/enabled/mode would sit on a stale schedule after
+							// another tab edited it.
 							var sameLane = lane.length === prev.lane.length
-								&& lane.every(function (entry, i) { return entry === prev.lane[i]; });
+								&& lane.every(function (entry, i) { return entry === prev.lane[i]; })
+								&& peakWindows === prev.peakWindows && peakLane === prev.peakLane;
 							if (sameLane && enabled === prev.enabled && mode === prev.mode) return prev;
-							return { lane: lane, enabled: enabled, mode: mode };
+							return { lane: lane, enabled: enabled, mode: mode, peakWindows: peakWindows, peakLane: peakLane };
 						});
 					};
 					sectionListeners.push(sync);
@@ -4133,6 +4155,14 @@ function mfxTr(hans, hant, en) {
 				// the fetch it guards.
 				var runLatch = false;
 				/** Run one engine action and report what it actually did. */
+				/**
+				 * Payload for the NEXT runAction call. A module-scope carrier rather
+				 * than a third argument so the restore button keeps the exact call
+				 * shape the smoke pins (`runAction(path, describe)`); the value is
+				 * consumed and cleared inside runAction, so a later call cannot
+				 * inherit a stale count.
+				 */
+				var pendingRunPayload = null;
 				function runAction(path, describe) {
 					if (busy || runLatch) return;
 					runLatch = true;
@@ -4140,9 +4170,14 @@ function mfxTr(hans, hant, en) {
 					setNotice({ text: "", warn: false });
 					var request;
 					try {
-						request = fetch(ROUTE_PREFIX + path, {
-							method: "POST", credentials: "same-origin", cache: "no-store",
-						});
+						var init = { method: "POST", credentials: "same-origin", cache: "no-store" };
+						var payload = pendingRunPayload;
+						pendingRunPayload = null;
+						if (payload !== null && payload !== undefined) {
+							init.headers = { "content-type": "application/json" };
+							init.body = JSON.stringify(payload);
+						}
+						request = fetch(ROUTE_PREFIX + path, init);
 					} catch (e) { request = null; }
 					if (!request || typeof request.then !== "function") {
 						runLatch = false;
@@ -4594,6 +4629,85 @@ function mfxTr(hans, hant, en) {
 							],
 						})));
 
+				// Peak hours: while the clock is inside one of these windows the
+				// engine steps down the PEAK lane instead of the ordinary one. The
+				// field is a plain textarea on purpose — a list of windows is data
+				// the user owns, and a date-picker widget would hide the format.
+				var peakBlock = h("div", { id: "mfx-cm-peak", style: { marginTop: "22px" } },
+					h("div", {
+						style: {
+							fontSize: "15px", fontWeight: "600",
+							color: "var(--dsw-alias-text-l1, #1f2329)", paddingBottom: "4px",
+						},
+					}, cmT("分时策略", "分時策略", "Peak hours")),
+					descStyle && h("div", { style: descStyle },
+						cmT("填时段（如 09:00-18:00，可多行，可写跨午夜如 22:00-06:00）；峰时用下面这条路线，其余时间用上面的。留空 = 不分时。",
+							"填時段（如 09:00-18:00，可多行，可寫跨午夜如 22:00-06:00）；峰時用下面這條路線，其餘時間用上面的。留空 = 不分時。",
+							"Windows such as 09:00-18:00, one per line; a window may wrap past midnight (22:00-06:00). Inside them the peak lane below is used; outside them the lane above. Blank = no schedule.")),
+					h("textarea", {
+						id: "mfx-cm-peak-windows",
+						value: form.peakWindows,
+						disabled: !form.enabled,
+						placeholder: "09:00-18:00",
+						rows: 2,
+						"aria-label": cmT("峰时时段", "峰時時段", "Peak windows"),
+						style: {
+							width: "100%", boxSizing: "border-box", resize: "vertical",
+							marginTop: "8px", opacity: form.enabled ? "1" : "0.45",
+							font: "inherit", padding: "8px 10px",
+							border: "1px solid var(--dsw-alias-border-l2, #d0d3d9)",
+							borderRadius: "8px", background: "transparent",
+							color: "var(--dsw-alias-text-l1, #1f2329)",
+						},
+						onChange: function (event) {
+							var next = event.target.value;
+							setForm(function (prev) { return Object.assign({}, prev, { peakWindows: next }); });
+						},
+						onBlur: function (event) {
+							commitField("conversationModePeakWindows", event.target.value);
+						},
+					}),
+					h("div", {
+						style: {
+							fontSize: "15px", fontWeight: "600",
+							color: "var(--dsw-alias-text-l1, #1f2329)",
+							paddingTop: "16px", paddingBottom: "4px",
+						},
+					}, cmT("峰时用的路线", "峰時用的路線", "Peak lane")),
+					descStyle && h("div", { style: descStyle },
+						cmT("格式与上面的路线相同，一行一个 provider/model（可加 /effort）。留空 = 峰时也用上面那条。",
+							"格式與上面的路線相同，一行一個 provider/model（可加 /effort）。留空 = 峰時也用上面那條。",
+							"Same format as the lane above, one provider/model per line (an optional /effort is allowed). Blank = peak hours use the lane above.")),
+					h("textarea", {
+						id: "mfx-cm-peak-lane",
+						value: form.peakLane,
+						disabled: !form.enabled,
+						placeholder: "celestia/deepseek-v4.1-flash-1017",
+						rows: 3,
+						"aria-label": cmT("峰时路线", "峰時路線", "Peak lane"),
+						style: {
+							width: "100%", boxSizing: "border-box", resize: "vertical",
+							marginTop: "8px", opacity: form.enabled ? "1" : "0.45",
+							font: "inherit", padding: "8px 10px",
+							border: "1px solid var(--dsw-alias-border-l2, #d0d3d9)",
+							borderRadius: "8px", background: "transparent",
+							color: "var(--dsw-alias-text-l1, #1f2329)",
+						},
+						onChange: function (event) {
+							var next = event.target.value;
+							setForm(function (prev) { return Object.assign({}, prev, { peakLane: next }); });
+						},
+						onBlur: function (event) {
+							commitField("conversationModePeakLane", event.target.value);
+						},
+					}),
+					h("div", { id: "mfx-cm-peak-live", style: Object.assign({}, descStyle, { paddingTop: "8px" }) },
+						form.peakWindows.trim().length === 0
+							? cmT("未设置时段：全天都按上面的路线走。", "未設定時段：全天都按上面的路線走。", "No windows set — the lane above is used all day.")
+							: cmT("当前时段生效的路线取决于时钟，页面每次都向宿主重新读取。",
+								"當前時段生效的路線取決於時鐘，頁面每次都向宿主重新讀取。",
+								"Which lane is live depends on the clock; the page re-reads it from the Host each time.")));
+
 				var laneBlock = h("div", null,
 					text({ marginTop: "16px" },
 						cmT("自上而下即优先级：越靠上越先使用。拖动 \u283f 或使用 \u2191 \u2193 调整顺序。",
@@ -4749,8 +4863,35 @@ function mfxTr(hans, hant, en) {
 							icon: kit.icons.IconRefreshOutlineRegular === null
 								? undefined
 								: h(kit.icons.IconRefreshOutlineRegular),
-							onClick: function () { runAction("/conversation-mode/restore-batch", describeRestore); },
-						}, cmT("手动切回一批", "手動切回一批", "Switch back one batch")),
+							onClick: function () { pendingRunPayload = { batchSize: runCount }; runAction("/conversation-mode/restore-batch", describeRestore); },
+						}, cmT("手动切回", "手動切回", "Switch back")),
+						h("input", {
+							id: "mfx-cm-restore-count",
+							type: "number",
+							min: 1,
+							max: Math.max(1, pending),
+							value: String(runCount),
+							disabled: busy || !form.enabled || pending === 0,
+							"aria-label": cmT("本次切回数量", "本次切回數量", "How many to switch back"),
+							style: {
+								width: "72px", font: "inherit", padding: "6px 8px",
+								border: "1px solid var(--dsw-alias-border-l2, #d0d3d9)",
+								borderRadius: "8px", background: "transparent",
+								color: "var(--dsw-alias-text-l1, #1f2329)",
+								opacity: form.enabled ? "1" : "0.45",
+							},
+							onChange: function (event) {
+								var next = Number.parseInt(event.target.value, 10);
+								if (!Number.isFinite(next)) return;
+								setRunCount(Math.max(1, Math.min(Math.max(1, pending), next)));
+							},
+						}),
+						h(kit.Button, {
+							id: "mfx-cm-restore-all",
+							variant: "outline", size: "md",
+							disabled: busy || !form.enabled || pending === 0,
+							onClick: function () { pendingRunPayload = { all: true }; runAction("/conversation-mode/restore-batch", describeRestore); },
+						}, cmT("全部切回", "全部切回", "Switch all back")),
 						h(kit.Button, {
 							id: "mfx-cm-wake",
 							variant: "outline", size: "md",
@@ -4914,7 +5055,7 @@ function mfxTr(hans, hant, en) {
 						display: "flex", flexDirection: "column",
 						width: "100%", color: "var(--dsw-alias-label-primary)",
 					},
-				}, policyBlock, laneBlock, stateBlock);
+				}, policyBlock, laneBlock, peakBlock, stateBlock);
 			}
 
 			// The editor is a settings SECTION, not a row that opens a self-drawn
