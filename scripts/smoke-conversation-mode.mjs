@@ -4061,7 +4061,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     get: (n) => {
       if (n === 'agents') return { get: id => aMapJ.get(id), list: () => [...aMapJ.values()] }
       if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
-      if (n === 'sessionQuery') return { listSessions: async () => Array.from({ length: 8 }, (_, i) => ({ header: { id: 'j-' + i, createdAt: 9000 - i, title: 'j-' + i }, live: false, persisted: true })) }
+      if (n === 'sessionQuery') return { listSessions: async () => Array.from({ length: 8 }, (_, i) => ({ header: { id: 'j-' + i, createdAt: 9000 - i, title: 'j-' + i }, live: false, persisted: true })), readSession: async () => ({ session: { id: 'x' }, inheritedEventCount: 0, events: [] }) }
       if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapJ.get(id) }) }
       if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
       return undefined
@@ -4250,6 +4250,58 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   await engineL.wakeAllAbnormal()
   A('T74l the operator wake-all reaches it again once it is stuck afresh', l.followed.length === 2, String(l.followed.length))
   engineL.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74m: the lane survives a slow cold corpus list (r6 S2) ---------------
+// On the real host (1062 records) the cold listSessions took longer than the
+// 20 s list budget; the lane gave up before writing its report and never ran.
+// It now shares the walk's once-per-process snapshot (no budget), so a slow
+// first list delays it instead of killing it.
+{
+  const aMapM = new Map()
+  let lists = 0
+  const ctxM = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapM.get(id), list: () => [...aMapM.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        // the smoke's clock is faked, so 'slow' is expressed as an extra await, not a timer
+        listSessions: async () => { lists += 1; await Promise.resolve(); return [{ header: { id: 'slow-1', createdAt: 9000, title: 'slow-1' }, live: false, persisted: true }] },
+        readSession: async () => ({ session: { id: 'x' }, inheritedEventCount: 0, events: [] }),
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapM.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxM, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxM.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const sm = {
+    session: fakeSession('slow-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(sm.session, 'log', { get() { return sm.session.__events } })
+  sm.session.__events.push(...turnLog('open'))
+  sm.model = { current: () => ({ ...sm.selection }), select(next) { sm.selection = { ...next } } }
+  sm.followup = (m) => { sm.followed.push(m); Promise.resolve().then(() => sm.session.append('turn/start', { turn: 1 })) }
+  aMapM.set('slow-1', sm)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineM = installConversationMode(ctxM, ctxM.logger(), () => CFG, { test: true })
+  const started = await engineM._bootFastLane()
+  A('T74m the lane runs after a slow cold corpus list', started === 1 && sm.followed.length === 1, JSON.stringify({ started, followed: sm.followed.length, fl: engineM._recovery.fastLane }))
+  A('T74m the lane leaves a report instead of null', engineM._recovery.fastLane !== null && engineM._recovery.fastLane.started === 1, JSON.stringify(engineM._recovery.fastLane))
+  // the walk must find the snapshot already there: a lane that listed on its own
+  // would leave the walk to list a second time (the real host pays 20 s each)
+  await engineM._recoverySweep()
+  A('T74m the corpus is listed once, shared with the walk', lists === 1, 'lists=' + lists)
+  engineM.dispose()
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
