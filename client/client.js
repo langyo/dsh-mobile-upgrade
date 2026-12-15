@@ -3750,6 +3750,12 @@ function mfxTr(hans, hant, en) {
 			var cmProfilesPending = null;
 			/** While the page is mounted, how often the engine state is re-read. */
 			var CM_STATE_MS = 5000;
+			/**
+			 * Cadence for a hidden tab: the page is not on screen, so a 5 s
+			 * heartbeat buys nothing and the Host is exactly what this poll costs.
+			 * A visible tab returns to CM_STATE_MS immediately on focus.
+			 */
+			var CM_STATE_HIDDEN_MS = 30000;
 			/** One lane entry: `provider/model`, or `provider/model/effort`. */
 			var CM_ENTRY_RE = /^[^\s\/]+\/[^\s\/]+(?:\/[^\s\/]+)?$/;
 			/** A refused lane write is outstanding: the mirror beats the poll. */
@@ -4098,10 +4104,29 @@ function mfxTr(hans, hant, en) {
 						}, function () { /* a 5 s tick must not surface rejections */ });
 					};
 					read();
-					var timer = setInterval(read, CM_STATE_MS);
+					var timer = null;
+					var schedule = function () {
+						var delay = document.hidden ? CM_STATE_HIDDEN_MS : CM_STATE_MS;
+						timer = setTimeout(function () {
+							// A hidden tab does not talk to the Host at all; it resumes the
+							// moment the page is visible again (see the listener below).
+							if (!document.hidden) read();
+							schedule();
+						}, delay);
+						timer.unref?.();
+					};
+					schedule();
+					var onVisible = function () {
+						if (document.hidden) return;
+						if (timer !== null) clearTimeout(timer);
+						read();
+						schedule();
+					};
+					document.addEventListener("visibilitychange", onVisible);
 					return function () {
 						live = false;
-						clearInterval(timer);
+						document.removeEventListener("visibilitychange", onVisible);
+						if (timer !== null) clearTimeout(timer);
 					};
 				}, []);
 

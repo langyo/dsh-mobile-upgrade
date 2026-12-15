@@ -778,10 +778,17 @@ function sectionListenersDrained(client) {
     /待恢复 " \+ recovery\.pending/.test(client)
       && /已唤醒 " \+ recovery\.materialized \+ "/.test(client),
     'counts rendered')
-  A('the state poll is torn down with the page',
-    /var timer = setInterval\(read, CM_STATE_MS\)/.test(client)
-      && /clearInterval\(timer\)/.test(client),
-    'poll cleanup')
+  A('the state poll is torn down with the page, and idles while hidden',
+    // The cadence is a self-scheduling timeout rather than a fixed interval,
+    // so a hidden tab can stop talking to the Host entirely and a visible one
+    // resumes at once. Both halves are pinned: the teardown must clear the
+    // timer, and a hidden document must not be polled.
+    /var timer = null/.test(client)
+      && /clearTimeout\(timer\)/.test(client)
+      && /if \(!document\.hidden\) read\(\)/.test(client)
+      && /CM_STATE_HIDDEN_MS/.test(client)
+      && /addEventListener\("visibilitychange", onVisible\)/.test(client),
+    'poll cleanup and idle cadence')
 }
 
 if (failures > 0) {
