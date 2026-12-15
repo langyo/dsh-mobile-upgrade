@@ -3748,6 +3748,8 @@ function mfxTr(hans, hant, en) {
 			 * a grace period so a silently dropped write cannot pin the page forever.
 			 */
 			var cmProfilesPending = null;
+			/** The Host refused a schedule write: the device mirror is the truth. */
+			var cmProfilesLocalOnly = false;
 			/** While the page is mounted, how often the engine state is re-read. */
 			var CM_STATE_MS = 5000;
 			/**
@@ -3923,12 +3925,8 @@ function mfxTr(hans, hant, en) {
 			 * fixed set of fields could not grow. A malformed value reads as "no
 			 * extra profiles" instead of blanking the page.
 			 */
-			function cmReadProfiles() {
-				if (cmProfilesPending !== null && Date.now() - cmProfilesPending.at < 15000) {
-					return cmProfilesPending.parsed;
-				}
-				if (cmProfilesPending !== null) cmProfilesPending = null;
-				var raw = cmField("conversationModeProfiles", "");
+			/** Parse one JSON schedule list (Host value or device mirror). */
+			function cmParseProfilesRaw(raw) {
 				if (typeof raw !== "string" || raw.trim().length === 0) return [];
 				try {
 					var list = JSON.parse(raw);
@@ -3941,6 +3939,21 @@ function mfxTr(hans, hant, en) {
 						};
 					});
 				} catch (e) { return []; }
+			}
+
+			/** The schedules the page edits: an in-flight write wins, then a refused
+			 *  one on this device, then the Host value. */
+			function cmReadProfiles() {
+				if (cmProfilesPending !== null && Date.now() - cmProfilesPending.at < 15000) {
+					return cmProfilesPending.parsed;
+				}
+				if (cmProfilesPending !== null) cmProfilesPending = null;
+				if (cmProfilesLocalOnly) {
+					var mirrored = null;
+					try { mirrored = window.localStorage.getItem(CM_PROFILES_KEY); } catch (e) { mirrored = null; }
+					if (typeof mirrored === "string" && mirrored.length > 0) return cmParseProfilesRaw(mirrored);
+				}
+				return cmParseProfilesRaw(cmField("conversationModeProfiles", ""));
 			}
 
 			/** The lane list the editor is currently pointed at. */
@@ -4189,7 +4202,8 @@ function mfxTr(hans, hant, en) {
 					cmProfilesPending = { value: encoded, parsed: next, at: Date.now() };
 					try { window.localStorage.setItem(CM_PROFILES_KEY, encoded); } catch (e) {}
 					void cmWrite("conversationModeProfiles", encoded).then(function (result) {
-						if (result.ok) return;
+						if (result.ok) { cmProfilesLocalOnly = false; return; }
+						cmProfilesLocalOnly = true;
 						setNotice({
 							text: cmT("宿主拒绝写入分时方案，改动只保存在本设备。",
 								"宿主拒絕寫入分時方案，改動只儲存在本裝置。",
@@ -4849,6 +4863,15 @@ function mfxTr(hans, hant, en) {
 					var lane = draft.index < 0
 						? form.lane
 						: (form.profiles[draft.index] === undefined ? form.lane : form.profiles[draft.index].lane);
+					// A schedule with no route can never be used: the engine drops it, so
+					// the chip would stay on screen while the policy silently ignored it.
+					if (lane.length === 0) {
+						setNotice({ text: cmT(
+							"这个方案还需要至少一条路线，否则它永远不会生效。",
+							"這個方案還需要至少一條路線，否則它永遠不會生效。",
+							"This schedule needs at least one route, or it can never apply."), warn: true });
+						return;
+					}
 					var next = form.profiles.slice();
 					var entry = { name: name, windows: windows, lane: lane };
 					if (draft.index < 0) next.push(entry);
@@ -5202,7 +5225,7 @@ function mfxTr(hans, hant, en) {
 							id: "mfx-cm-restore-count",
 							type: "number",
 							min: 1,
-							max: Math.max(1, pending),
+							max: Math.max(1, Math.min(20, pending)),
 							value: String(runCount),
 							disabled: busy || !form.enabled || pending === 0,
 							"aria-label": cmT("本次切回数量", "本次切回數量", "How many to switch back"),
@@ -5216,7 +5239,7 @@ function mfxTr(hans, hant, en) {
 							onChange: function (event) {
 								var next = Number.parseInt(event.target.value, 10);
 								if (!Number.isFinite(next)) return;
-								setRunCount(Math.max(1, Math.min(Math.max(1, pending), next)));
+								setRunCount(Math.max(1, Math.min(20, Math.min(Math.max(1, pending), next))));
 							},
 						}),
 						h(kit.Button, {

@@ -2594,7 +2594,18 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
         .replace(/function restoreBatch\(\{[^}]*\}\)/, '')
         .match(/restoreBatch\(\{ batchSize[, :]/g) ?? []).length === 2,
     'one helper, two callers')
-  A('T66 the manual batch caps itself at the configured batch size',
+  A('T66b a revived or restored conversation gets its goal re-armed',
+  // Both "carry on" paths resume the goal: a restart wipes the process-local
+  // armed memory and a demote episode disarms it, so either way the goal would
+  // sit at active-but-disarmed ("waiting to resume") while the conversation
+  // runs again.
+  /function armGoalAfterRestart\(sessionId\)/.test(engineSrc)
+    && (engineSrc.match(/armGoalAfterRestart\(sessionId\)/g) || []).length >= 3
+    && /goals\.resume\(agent, \{ id: now\.id, revision: now\.revision \}\)/.test(engineSrc)
+    && /now\.phase !== 'active'\) return false/.test(engineSrc),
+  'goal re-armed on revive and restore')
+
+A('T66 the manual batch caps itself at the configured batch size',
     // The cap is read fresh AFTER the health await and travels to the pass as
     // `batchSize` — the same number the answer reports.
     /const batchSize = config\(\)\.wakeBatch/.test(engineSrc)
