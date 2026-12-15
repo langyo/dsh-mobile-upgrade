@@ -242,6 +242,7 @@ const CFG = {
   conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017',
   conversationModeBuckets: 'zai:fiveHour',
   conversationModeWakeBatch: 1,
+  conversationModeBootFastLane: false,
   conversationModeWakeIntervalMs: 4000,
   conversationModeResumeText: '',
 }
@@ -3254,6 +3255,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   // The orphaned demotion of rec-b is adopted: the snapshot shows it pending,
   // and the restore batch returns it to the original without a resume burst.
   const bSnap = engineE.inspect().restore
+  console.log('DBG-T75 flag=', CFG.conversationModeBootFastLane, 'rows=', JSON.stringify(bSnap.rows.map(r => r.sessionId)), 'recSnap=', JSON.stringify(engineE.inspect().recovery), 'resumed=', JSON.stringify(resumed))
   const rowB = bSnap.rows.find(r => r.sessionId === 'rec-b')
   A('T75 the orphaned episode of a DONE conversation is adopted, not dropped',
     rowB !== undefined && rowB.original?.model === 'glm-5.4',
@@ -3399,6 +3401,108 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
 }
 
 
+// ---- T74f: the boot FAST LANE (newest-first, no log reads) ----------------
+// The walk above proves which conversations were interrupted, one log per
+// record; on a thousand-session host that is hours before the first revival.
+// The fast lane starts the newest main, unarchived, idle conversations right
+// away. These pin its three exclusions, its ordering, and that the walk never
+// starts a session the lane already started.
+{
+  const aMapF = new Map()
+  const ctxF = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapF.get(id), list: () => [...aMapF.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'workspaceRegistry') return { archivedSessionIds: ['arch-1'] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const started = []
+  const mk = (id, createdAt, extra = {}) => ({ header: { id, createdAt, title: id, ...extra }, live: false, persisted: true })
+  sessionQueryFace = {
+    listSessions: async () => [
+      mk('new-1', 5000),
+      mk('new-2', 4000),
+      // the three exclusions, each newer than the ones that should start
+      mk('arch-1', 9000),
+      mk('sub-1', 8000, { origin: 'subagent' }),
+      { ...mk('live-1', 7000), live: true },
+      // older than the batch would reach only if ordering were wrong
+      mk('old-1', 1000),
+    ],
+    // the lane must not read a single log
+    readSession: async (id) => { started.push('READ:' + id); return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      started.push(sessionId)
+      // `watchWake` reads `session.log`; the fake exposes the events array
+      // under that name too so the turn the nudge opens is observable.
+      const sess = fakeSession(sessionId)
+      Object.defineProperty(sess, 'log', { get() { return sess.__events } })
+      const agent = {
+        session: sess,
+        selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+        selected: [], followed: [],
+        model: { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) } },
+        followup(message) {
+          agent.followed.push(message)
+          // land the turn on the NEXT microtask: watchWake takes its log offset
+          // before the nudge, so an immediate append would land before it
+          Promise.resolve().then(() => agent.session.append('turn/start', { turn: 1 }))
+        },
+      }
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapF.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  CFG.conversationModeBootFastLane = true
+  CFG.conversationModeWakeBatch = 12
+  // The smoke's event bus is global and dispose() does not unhook from it
+  // (the engine unhooks its OWN subscriptions, not the bus copy). Snapshot
+  // it so this fixture's handlers cannot leak into T74 and make ITS walk
+  // classify rec-b through a retired engine.
+  const busBefore = new Map([...listeners].map(([k, v]) => [k, [...v]]))
+  const engineF = installConversationMode(ctxF, ctxF.logger(), () => CFG)
+  // one tick: the fast lane runs before the walk
+  await advance(16000)
+  await settle()
+  const snap = engineF.inspect().recovery
+  const got = started.filter(id => !id.startsWith('READ:'))
+  A('T74f the fast lane started the newest two conversations',
+    got.includes('new-1') && got.includes('new-2'), JSON.stringify(got))
+  A('T74f the fast lane never started an archived conversation', !got.includes('arch-1'), JSON.stringify(got))
+  A('T74f the fast lane never started a subagent run', !got.includes('sub-1'), JSON.stringify(got))
+  A('T74f the fast lane left live conversations alone', !got.includes('live-1'), JSON.stringify(got))
+  A('T74f newest-first: the older one only starts after the newer ones',
+    got.indexOf('new-1') < got.indexOf('new-2') && (got.indexOf('old-1') === -1 || got.indexOf('old-1') > got.indexOf('new-2')),
+    JSON.stringify(got))
+  // The walk reads logs in the same tick (its job); the lane's own proof is
+  // that it started sessions BEFORE any read could have classified them:
+  // its starts come first in the trace.
+  const firstRead = started.findIndex(id => id.startsWith('READ:'))
+  const firstStart = started.findIndex(id => !id.startsWith('READ:'))
+  A('T74f the fast lane started conversations before any log was read',
+    firstStart !== -1 && (firstRead === -1 || firstStart < firstRead), JSON.stringify(started.slice(0, 4)))
+  A('T74f the lane reports what it did', snap.fastLane !== null && snap.fastLane.started === got.length, JSON.stringify(snap.fastLane))
+  A('T74f nothing the lane started is started a second time by the walk',
+    got.every(id => started.filter(x => x === id).length === 1), JSON.stringify(started))
+  engineF.dispose()
+  listeners.clear()
+  for (const [k, v] of busBefore) listeners.set(k, v)
+  CFG.conversationModeBootFastLane = false
+  CFG.conversationModeWakeBatch = 1
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
