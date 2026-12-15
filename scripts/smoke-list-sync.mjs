@@ -647,6 +647,20 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+  A('the lane handle is a drawn 2x3 dot matrix, not a font glyph',
+    // The lane list is plugin-owned UI: there is no Host icon for it, and a
+    // braille character renders differently per font stack. The handle must
+    // stay a real 2-column x 3-row grid of dots.
+    /function MfxDotHandle\(/.test(client)
+      && /gridTemplateColumns: "repeat\(2, "/.test(client)
+      && /gridTemplateRows: "repeat\(3, "/.test(client)
+      && /h\(MfxDotHandle, \{ size: 12 \}\)/.test(client)
+      // Neither the host drag icon nor the braille glyph may come back as the
+      // handle. The icon name still appears in the kit's resolve table, which is
+      // why this checks the old CALL SITE rather than the bare identifier.
+      && !/Draggable === null/.test(client),
+    'drawn 2x3 dot handle')
+
   A('the sync hook compares instead of repainting unconditionally',
     /var sameLane = lane\.length === prev\.lane\.length/.test(client)
       && /if \(sameLane && enabled === prev\.enabled && mode === prev\.mode\) return prev;/.test(client),

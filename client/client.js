@@ -4402,12 +4402,47 @@ function mfxTr(hans, hant, en) {
 					next.splice(at, 1);
 					commitLane(next);
 				}
+				/**
+				 * The lane's drag handle: a 2x3 dot matrix, drawn rather than typed.
+				 *
+				 * The lane list is plugin-owned UI, so there is no Host icon for it, and a
+				 * braille character (⠿) — the shape the old hint text still names —
+				 * renders differently across font stacks (one block on some, six dots on
+				 * others). Twelve pixels of CSS grid keeps the glyph identical everywhere.
+				 */
+				function MfxDotHandle(props) {
+					var size = props !== null && typeof props === 'object' && typeof props.size === 'number' ? props.size : 12;
+					// 2 columns x 3 rows of round dots: the grid is sized from `size` so the
+					// handle keeps its weight next to 14px row text.
+					var dot = Math.max(1, Math.round(size / 6));
+					var gap = Math.max(1, Math.round(size / 6));
+					var dots = [];
+					for (var i = 0; i < 6; i += 1) {
+						dots.push(h("span", {
+							key: i,
+							style: {
+								width: dot + "px", height: dot + "px",
+								borderRadius: "50%", background: "currentColor",
+							},
+						}));
+					}
+					return h("span", {
+						"aria-hidden": "true",
+						style: {
+							display: "grid",
+							gridTemplateColumns: "repeat(2, " + dot + "px)",
+							gridTemplateRows: "repeat(3, " + dot + "px)",
+							gap: gap + "px",
+							alignItems: "center", justifyItems: "center",
+						},
+					}, dots);
+				}
+
 				function LaneRow(props) {
 					var index = props.index;
 					var entry = props.entry;
 					var canUp = index > 0;
 					var canDown = index < form.lane.length - 1;
-					var Draggable = kit.icons.IconDragHandleOutlineRegular;
 					var UpIcon = kit.icons.IconChevronUpOutlineRegular;
 					var DownIcon = kit.icons.IconChevronDownOutlineRegular;
 					var CloseIcon = kit.icons.IconCloseOutlineRegular;
@@ -4456,7 +4491,7 @@ function mfxTr(hans, hant, en) {
 								userSelect: "none", touchAction: "none",
 								display: "inline-flex", alignItems: "center", justifyContent: "center",
 							},
-						}, Draggable === null ? "\u283f" : h(Draggable, { size: 12 })),
+						}, h(MfxDotHandle, { size: 12 })),
 						h("span", {
 							title: entry,
 							style: {
@@ -4710,9 +4745,9 @@ function mfxTr(hans, hant, en) {
 
 				var laneBlock = h("div", null,
 					text({ marginTop: "16px" },
-						cmT("自上而下即优先级：越靠上越先使用。拖动 \u283f 或使用 \u2191 \u2193 调整顺序。",
-							"由上而下即優先級：越靠上越先使用。拖動 \u283f 或使用 \u2191 \u2193 調整順序。",
-							"Top to bottom is priority \u2014 the highest entry is used first. Drag \u283f or use \u2191 \u2193 to reorder.")),
+						cmT("自上而下即优先级：越靠上越先使用。拖动左侧点阵手柄，或使用 \u2191 \u2193 调整顺序。",
+							"由上而下即優先級：越靠上越先使用。拖動左側點陣手柄，或使用 \u2191 \u2193 調整順序。",
+							"Top to bottom is priority \u2014 the highest entry is used first. Drag the dot handle or use \u2191 \u2193 to reorder.")),
 					h("div", {
 						id: "mfx-cm-list",
 						style: { opacity: form.enabled ? "1" : "0.45" },
