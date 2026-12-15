@@ -3631,6 +3631,44 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     JSON.stringify({ result: second.results[0], followed: agent.followed.length }))
   probe.dispose()
 }
+// ---- T74r: the `superseded` gates hold WITHOUT `recovery.done` (r2-mut S2-1)
+// dispose() sets both `superseded` and `recovery.done`; the four gates this
+// PR added were called redundant because deleting any one stayed green. That
+// is only true while `done` does the blocking. Reset `done` after dispose and
+// the gates must still refuse: a retired engine must never run a sweep again.
+{
+  const aMapR = new Map()
+  let readsAfterDispose = 0
+  const ctxR = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapR.get(id), list: () => [...aMapR.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => [{ header: { id: 'ret-1', createdAt: 1, title: 'ret-1' }, live: false, persisted: true }],
+        readSession: async (id) => { readsAfterDispose += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapR.get(id) }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxR, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxR.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineR = installConversationMode(ctxR, ctxR.logger(), () => CFG)
+  engineR.dispose()
+  // the ONLY thing dispose leaves in the way is now `done`; take it out
+  engineR._recovery.done = false
+  engineR._recovery.fastLaneDone = false
+  readsAfterDispose = 0
+  // dispose() clears the tick, so a timer would never reach the passes; offer
+  // them the corpus directly, as a late `.then(sweep)` would.
+  await engineR._bootFastLane()
+  await engineR._recoverySweep()
+  await settle()
+  A('T74r a retired engine reads no log even with recovery.done cleared', readsAfterDispose === 0, 'reads=' + readsAfterDispose)
+  A('T74r a retired engine claims nothing', engineR._recovery.bootRevived.size === 0 && engineR._recovery.conversations === 0, JSON.stringify({ claimed: [...engineR._recovery.bootRevived], conversations: engineR._recovery.conversations }))
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
