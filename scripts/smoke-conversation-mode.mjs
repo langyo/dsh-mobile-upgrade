@@ -3669,6 +3669,77 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   A('T74r a retired engine reads no log even with recovery.done cleared', readsAfterDispose === 0, 'reads=' + readsAfterDispose)
   A('T74r a retired engine claims nothing', engineR._recovery.bootRevived.size === 0 && engineR._recovery.conversations === 0, JSON.stringify({ claimed: [...engineR._recovery.bootRevived], conversations: engineR._recovery.conversations }))
 }
+// ---- T74g: the fast lane's config gates are BEHAVIOUR (r2-mut S2-2/3) ------
+// Deleting the enabled gate, the revive-window gate, the REVIVE_BATCH cap or
+// the 120-log ceiling each stayed green. These drive the engine through the
+// exposed passes and count what reaches the wire.
+{
+  const aMapH = new Map()
+  let listCalls = 0
+  let reads = 0
+  let ctxH = null
+  const mkCtx = () => {
+    ctxH = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapH.get(id), list: () => [...aMapH.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => { listCalls += 1; return Array.from({ length: 30 }, (_, i) => ({ header: { id: 'h-' + i, createdAt: 1000 + i, title: 'h-' + i }, live: false, persisted: true })) },
+        readSession: async (id) => { reads += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { const a = aMapH.get(id) ?? {}; aMapH.set(id, a); return { agent: a } } }
+      return undefined
+    },
+    on: (k, fn) => { return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: (n) => ctxH.get(n) }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    return ctxH
+  }
+  const laneWith = async (over) => {
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: true }, over)
+    aMapH.clear()
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG)
+    const claimed = await eng._bootFastLane()
+    const out = { claimed, size: eng._recovery.bootRevived.size }
+    eng.dispose()
+    Object.assign(CFG, saved)
+    return out
+  }
+  A('T74g the lane caps at REVIVE_BATCH (12) of thirty candidates',
+    (await laneWith({})).size === 12, JSON.stringify(await laneWith({})))
+  A('T74g a disabled policy starts nothing', (await laneWith({ conversationModeEnabled: false })).size === 0, '')
+  A('T74g a zero revive window starts nothing', (await laneWith({ conversationModeReviveWindowMin: 0 })).size === 0, '')
+  // the window is measured from bootAt; age it and the lane must stand down
+  {
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeReviveWindowMin: 60 })
+    aMapH.clear()
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG)
+    eng._recovery.bootAt = Date.now() - 2 * 60 * 60 * 1000
+    const aged = await eng._bootFastLane()
+    eng.dispose()
+    Object.assign(CFG, saved)
+    A('T74g an expired revive window starts nothing', aged === 0 && eng._recovery.bootRevived.size === 0, JSON.stringify({ aged, size: eng._recovery.bootRevived.size }))
+  }
+
+  A('T74g the flag itself turns the lane off', (await laneWith({ conversationModeBootFastLane: false })).size === 0, '')
+  // WALK_MAX_READS: the walk reads at most 120 logs and then says so
+  reads = 0
+  {
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: false })
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG)
+    eng._recovery.records = Array.from({ length: 400 }, (_, i) => ({ header: { id: 'w-' + i, createdAt: i, title: 'w-' + i }, live: false, persisted: true }))
+    for (let i = 0; i < 400; i += 1) { await eng._recoverySweep(); if (eng._recovery.done) break }
+    const snap = { reads: eng._recovery.reads, done: eng._recovery.done, note: eng._recovery.note }
+    eng.dispose()
+    Object.assign(CFG, saved)
+    A('T74g the walk stops at 120 logs and says why', snap.reads === 120 && snap.done === true && /120/.test(snap.note), JSON.stringify(snap))
+  }
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
