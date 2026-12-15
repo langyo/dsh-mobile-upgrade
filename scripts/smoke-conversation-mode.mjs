@@ -4174,13 +4174,13 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
 // `only` pass it un-parked conversations outside the batch; through the
 // operator's wake-all it released all 8 at wakeBatch 1.
 {
-  const mkParkCtx = (aMap) => ({
+  const mkParkCtx = (aMap, archivedIds = []) => ({
     get: (n) => {
       if (n === 'agents') return { get: id => aMap.get(id), list: () => [...aMap.values()] }
       if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
       if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'q-0', createdAt: 9000, title: 'q-0' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'q-0' }, inheritedEventCount: 0, events: [] }) }
       if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMap.get(id) }) }
-      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: archivedIds }
       return undefined
     },
     on: (k, fn) => { return () => {} },
@@ -4227,6 +4227,20 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     const released = [...aMap.values()].filter(a => a.followed.length > 0).length
     A('T74k the operator wake-all releases at most wakeBatch parked per call', released === 1 && pass.submitted === 1, JSON.stringify({ released, pass }))
     A('T74k the rest stay parked for the next call', eng._waiting.size === 7, String(eng._waiting.size))
+    eng.dispose()
+  }
+  // G23: an archived parked entry must not spend the one slot of this call —
+  // the archive check comes BEFORE the budget is spent.
+  {
+    const aMap = new Map()
+    for (let i = 0; i < 5; i += 1) mkParkedAgent(aMap, 'r-' + i)
+    const eng = installConversationMode(mkParkCtx(aMap, ['r-0']), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    for (let i = 0; i < 5; i += 1) eng._waiting.set('r-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+    const pass = await eng.wakeAllAbnormal()
+    const released = [...aMap.entries()].filter(([id, a]) => a.followed.length > 0).map(([id]) => id)
+    A('T74k an archived parked entry does not spend the call\'s slot',
+      released.length === 1 && released[0] !== 'r-0' && pass.submitted === 1,
+      JSON.stringify({ released, pass }))
     eng.dispose()
   }
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]

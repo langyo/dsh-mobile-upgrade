@@ -4201,7 +4201,6 @@ function mfxTr(hans, hant, en) {
 					return function () { live = false; };
 				}, []);
 
-				/** Persist the lane and reflect what the Host said. */
 				/** Write the JSON schedule list, keeping the lane on screen when refused. */
 				function commitProfiles(next) {
 					// The ONE place schedules reach the Host, so the one place to refuse a
