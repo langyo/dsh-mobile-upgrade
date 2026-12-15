@@ -3952,7 +3952,7 @@ function mfxTr(hans, hant, en) {
 				else next[index] = entry;
 				return next;
 			}
-			window.__mfxCmAppendSchedule = cmAppendSchedule;
+			(globalThis.__mfxCmAppendSchedule = cmAppendSchedule);
 
 			/** The schedules the page edits: an in-flight write wins, then a refused
 			 *  one on this device, then the Host value. */
@@ -4201,6 +4201,18 @@ function mfxTr(hans, hant, en) {
 				/** Persist the lane and reflect what the Host said. */
 				/** Write the JSON schedule list, keeping the lane on screen when refused. */
 				function commitProfiles(next) {
+					// The ONE place schedules reach the Host, so the one place to refuse a
+					// schedule with no route: the engine drops it silently and the chip would
+					// stay on screen for a policy that never applies. The dialog checks this
+					// too; the lane list's delete key reaches this without going through it.
+					var hollow = next.filter(function (profile) { return profile.lane.length === 0; });
+					if (hollow.length > 0) {
+						setNotice({ text: cmT(
+							"「" + hollow[0].name + "」还剩 0 条路线：至少留一条，或删掉这个方案。",
+							"「" + hollow[0].name + "」還剩 0 條路線：至少留一條，或刪掉這個方案。",
+							"" + hollow[0].name + " has no route left: keep one, or delete the schedule."), warn: true });
+						return;
+					}
 					setForm(function (prev) {
 						return { lane: prev.lane, enabled: prev.enabled, mode: prev.mode, profiles: next, active: prev.active };
 					});

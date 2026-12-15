@@ -647,6 +647,51 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+
+  A('a schedule with no route is refused at the single write point (the delete key path)',
+    // The dialog checks this; the lane list's delete key reaches commitProfiles
+    // without the dialog. The guard has to live at the write itself. The real
+    // function body is cut out of the client and run against recording fakes.
+    (() => {
+      const at = client.indexOf('function commitProfiles(next) {')
+      if (at < 0) return false
+      const open = client.indexOf('{', at)
+      let depth = 0, end = -1
+      for (let i = open; i < client.length; i += 1) {
+        if (client[i] === '{') depth += 1
+        else if (client[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+      }
+      const body = client.slice(open + 1, end)
+      const attempt = (list) => {
+        const state = { writes: 0, notices: [], form: { lane: [], enabled: true, mode: 'fallback', profiles: [], active: -1 } }
+        const run = new Function('next', 'setForm', 'setNotice', 'cmWrite', 'cmT', 'form', body)
+        run(list,
+          (fn) => { state.form = fn(state.form) },
+          (n) => { state.notices.push(n) },
+          () => { state.writes += 1; return Promise.resolve({ ok: true }) },
+          (a, b, c) => c, state.form)
+        return state
+      }
+      const hollow = attempt([{ name: 'peak', windows: ['09:00-18:00'], lane: [] }])
+      const solid = attempt([{ name: 'peak', windows: ['09:00-18:00'], lane: ['a/b'] }])
+      return hollow.writes === 0 && hollow.notices.length === 1 && hollow.notices[0].warn === true
+        && solid.writes === 1 && solid.form.profiles.length === 1
+    })(),
+    'hollow refused at commit; solid written')
+
+  A('a new schedule is appended LAST (the engine resolves later-first)',
+    (() => {
+      const append = globalThis.__mfxCmAppendSchedule
+      if (typeof append !== 'function') return false
+      const base = [{ name: 'a', windows: ['00:00-23:59'], lane: ['x/y'] }, { name: 'b', windows: ['00:00-23:59'], lane: ['x/y'] }]
+      const next = append(base, { name: 'c', windows: ['00:00-23:59'], lane: ['x/y'] }, -1)
+      const edited = append(base, { name: 'b2', windows: [], lane: [] }, 1)
+      return next.length === 3 && next[2].name === 'c' && next[1].name === 'b'
+        && edited[1].name === 'b2' && edited[0].name === 'a' && edited.length === 2
+        && base.length === 2 // the input list is never mutated
+    })(),
+    'append keeps later-first; edit keeps its place')
+
   A('a schedule chip switches the editor instead of opening its form',
     // Clicking a chip used to jump straight into the edit dialog, so there was
     // no way to simply point the lane list at another schedule.
