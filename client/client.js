@@ -3750,6 +3750,12 @@ function mfxTr(hans, hant, en) {
 			var cmProfilesPending = null;
 			/** The Host refused a schedule write: the device mirror is the truth. */
 			var cmProfilesLocalOnly = false;
+			// WHEN the Host last refused the schedule write. The device mirror is a
+			// fallback for THAT refusal, not a second source of truth: after
+			// CM_MIRROR_TTL_MS the mirror steps aside and the Host's value is read
+			// again, so a Host that comes back is not shadowed forever.
+			var cmProfilesLocalOnlyAt = 0;
+			var CM_MIRROR_TTL_MS = 10 * 60 * 1000;
 			/** While the page is mounted, how often the engine state is re-read. */
 			var CM_STATE_MS = 5000;
 			/**
@@ -3961,7 +3967,7 @@ function mfxTr(hans, hant, en) {
 					return cmProfilesPending.parsed;
 				}
 				if (cmProfilesPending !== null) cmProfilesPending = null;
-				if (cmProfilesLocalOnly) {
+				if (cmProfilesLocalOnly && Date.now() - cmProfilesLocalOnlyAt < CM_MIRROR_TTL_MS) {
 					var mirrored = null;
 					try { mirrored = window.localStorage.getItem(CM_PROFILES_KEY); } catch (e) { mirrored = null; }
 					if (typeof mirrored === "string" && mirrored.length > 0) return cmParseProfilesRaw(mirrored);
@@ -4229,6 +4235,7 @@ function mfxTr(hans, hant, en) {
 					void cmWrite("conversationModeProfiles", encoded).then(function (result) {
 						if (result.ok) { cmProfilesLocalOnly = false; return; }
 						cmProfilesLocalOnly = true;
+						cmProfilesLocalOnlyAt = Date.now();
 						setNotice({
 							text: cmT("宿主拒绝写入分时方案，改动只保存在本设备。",
 								"宿主拒絕寫入分時方案，改動只儲存在本裝置。",

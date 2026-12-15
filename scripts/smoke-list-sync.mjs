@@ -712,6 +712,14 @@ function sectionListenersDrained(client) {
     })(),
     'hollow refused at commit; solid written')
 
+  // r4 S3-3: the device mirror must not shadow the Host forever. The read is
+  // gated by an age, and the refusal stamps that age. (Client state that only
+  // a React closure can run, so this is a source pin, as the body declares.)
+  A('the device mirror of the schedules expires instead of shadowing the Host forever',
+    /cmProfilesLocalOnly && Date\.now\(\) - cmProfilesLocalOnlyAt < CM_MIRROR_TTL_MS/.test(client)
+      && /cmProfilesLocalOnly = true;\s*\n\s*cmProfilesLocalOnlyAt = Date\.now\(\);/.test(client)
+      && /CM_MIRROR_TTL_MS = 10 \* 60 \* 1000/.test(client),
+    'mirror read is age-gated and the refusal stamps it')
   A('a new schedule is appended LAST (the engine resolves later-first)',
     (() => {
       const append = globalThis.__mfxCmAppendSchedule
