@@ -2810,10 +2810,10 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     resumedGoals.length === 1 && resumedGoals[0].id === 'g-active' && resumedGoals[0].ref.id === 'goal-a' && resumedGoals[0].ref.revision === 3,
     JSON.stringify(resumedGoals))
 
-  // paused (what the host shows as waiting-to-resume): resumed too
+  // paused is the OPERATOR having stopped the loop (host: 已暂停的目标), never ours
   await revive('g-paused', { id: 'goal-p', revision: 1, phase: 'paused', activation: 'disarmed' })
-  A('T66b a paused goal is resumed on revive (it is the waiting-to-resume state)',
-    resumedGoals.length === 1 && resumedGoals[0].id === 'g-paused', JSON.stringify(resumedGoals))
+  A('T66b an operator-paused goal is never resumed',
+    resumedGoals.length === 0, JSON.stringify(resumedGoals))
 
   // complete belongs to the operator: never touched
   await revive('g-complete', { id: 'goal-c', revision: 9, phase: 'complete', activation: 'disarmed' })
@@ -2826,6 +2826,47 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   // no goal at all: nothing to do, and no crash
   await revive('g-none', null)
   A('T66b a conversation without a goal is left alone', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // S1-1: the main boot-recovery path is the WAKE PASS (wakeAllAbnormal), not
+// reviveByIds. A conversation it nudges must get its goal re-armed too.
+  {
+    const aMapW = new Map()
+    const resumedW = []
+    let goalW = null
+    const ctxW = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapW.get(id), list: () => [...aMapW.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+        if (n === 'goals') return { get: () => goalW, resume: (agent, ref) => { resumedW.push({ id: agent.session.id, ref }); goalW = { ...goalW, activation: 'armed' }; return true } }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxW, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxW.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const w = {
+      session: fakeSession('w-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(w.session, 'log', { get() { return w.session.__events } })
+    w.model = { current: () => ({ ...w.selection }), select(next) { w.selection = { ...next } } }
+    w.followup = (m) => { w.followed.push(m); Promise.resolve().then(() => w.session.append('turn/start', { turn: 1 })) }
+    aMapW.set('w-1', w)
+    // an OPEN turn with no agent running it = interrupted by the restart
+    w.session.__events.push(...turnLog('open'))
+    goalW = { id: 'goal-w', revision: 2, phase: 'active', activation: 'disarmed' }
+    const engineW = installConversationMode(ctxW, ctxW.logger(), () => CFG)
+    // the wake pass is the public face the boot recovery uses
+    const pass = await engineW.wakeAllAbnormal()
+    A('T66b the wake pass (the main boot-recovery path) re-arms the goal',
+      resumedW.length === 1 && resumedW[0].id === 'w-1' && resumedW[0].ref.revision === 2 && pass.submitted >= 1,
+      JSON.stringify({ resumed: resumedW, pass }))
+    engineW.dispose()
+  }
+
   engineB.dispose()
 }
 

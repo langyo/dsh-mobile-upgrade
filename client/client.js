@@ -3941,6 +3941,19 @@ function mfxTr(hans, hant, en) {
 				} catch (e) { return []; }
 			}
 
+			/**
+			 * Put one schedule into the list: a NEW one goes LAST because the engine
+			 * resolves matches from the back (later wins); an edit keeps its place.
+			 * Pure, so the smoke can prove the ordering without a DOM.
+			 */
+			function cmAppendSchedule(list, entry, index) {
+				var next = list.slice();
+				if (index < 0) next.push(entry);
+				else next[index] = entry;
+				return next;
+			}
+			window.__mfxCmAppendSchedule = cmAppendSchedule;
+
 			/** The schedules the page edits: an in-flight write wins, then a refused
 			 *  one on this device, then the Host value. */
 			function cmReadProfiles() {
@@ -4261,18 +4274,20 @@ function mfxTr(hans, hant, en) {
 					var previous = key === "conversationModeEnabled" ? form.enabled : form.mode;
 					setForm(function (prev) {
 						if (key === "conversationModeEnabled") {
-							return { lane: prev.lane, enabled: value, mode: prev.mode };
+							// Spread the whole form: it carries profiles/active too, and dropping
+							// them here made the schedule chips crash on the very next render.
+							return Object.assign({}, prev, { enabled: value });
 						}
-						return { lane: prev.lane, enabled: prev.enabled, mode: value };
+						return Object.assign({}, prev, { mode: value });
 					});
 					void cmWrite(key, value).then(function (result) {
 						if (result.ok) return;
 						// A switch the Host would not store must not LOOK accepted.
 						setForm(function (prev) {
 							if (key === "conversationModeEnabled") {
-								return { lane: prev.lane, enabled: previous, mode: prev.mode };
+								return Object.assign({}, prev, { enabled: previous });
 							}
-							return { lane: prev.lane, enabled: prev.enabled, mode: previous };
+							return Object.assign({}, prev, { mode: previous });
 						});
 						setNotice({
 							text: cmT("宿主拒绝写入，改动未保存。", "宿主拒絕寫入，改動未儲存。",
@@ -4872,10 +4887,7 @@ function mfxTr(hans, hant, en) {
 							"This schedule needs at least one route, or it can never apply."), warn: true });
 						return;
 					}
-					var next = form.profiles.slice();
-					var entry = { name: name, windows: windows, lane: lane };
-					if (draft.index < 0) next.push(entry);
-					else next[draft.index] = entry;
+					var next = cmAppendSchedule(form.profiles, { name: name, windows: windows, lane: lane }, draft.index);
 					commitProfiles(next);
 					setForm(function (prev) {
 						return Object.assign({}, prev, { active: draft.index < 0 ? next.length - 1 : draft.index });
