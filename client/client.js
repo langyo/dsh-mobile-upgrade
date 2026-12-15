@@ -4092,9 +4092,6 @@ function mfxTr(hans, hant, en) {
 							// The peak fields ride along in the same comparison: a page
 							// that repainted only on lane/enabled/mode would sit on a stale
 							// schedule after another tab edited it.
-							// The peak fields ride along: a page that repainted only on
-							// lane/enabled/mode would sit on a stale schedule after
-							// another tab edited it.
 							var sameLane = lane.length === prev.lane.length
 								&& lane.every(function (entry, i) { return entry === prev.lane[i]; })
 								&& JSON.stringify(profiles) === JSON.stringify(prev.profiles);
