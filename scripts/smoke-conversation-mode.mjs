@@ -3006,7 +3006,7 @@ A('T66 the manual batch caps itself at the configured batch size',
     setManualRun(options) { seen.push(['setManualRun', options]) },
     async restoreNow() { seen.push(['restoreNow']); return { ok: true, restored: 2, pending: 0 } },
   }
-  const makeReq = () => ({ method: 'POST', on(event, fn) { if (event === 'data') this.data = fn; else if (event === 'end') this.end = fn; return this } })
+  const makeReq = () => ({ method: 'POST', on(event, fn) { if (event === 'data') this.data = fn; else if (event === 'end') this.end = fn; else this['on_' + event] = fn; return this } })
   const makeRes = () => ({ code: 0, body: null, writeHead(c) { this.code = c; return this }, end(t) { this.body = t } })
   const req = makeReq(), res = makeRes()
   run(req, res, engineR, '/conversation-mode/restore-batch')
@@ -3025,6 +3025,24 @@ A('T66 the manual batch caps itself at the configured batch size',
   run(req2, res2, engineQ, '/conversation-mode/restore-batch')
   await req2.end()
   A('T67b a request without a body never arms an override', seen2.length === 1 && seen2[0][0] === 'restoreNow', JSON.stringify(seen2))
+  // an over-long body is the one body that reaches the engine: it must be
+  // refused outright, not silently run on the cadence
+  const seen3 = []
+  const engineL = { setManualRun(o) { seen3.push(['setManualRun', o]) }, async restoreNow() { seen3.push(['restoreNow']); return { ok: true, restored: 9 } } }
+  const reqL = makeReq(), resL = makeRes()
+  run(reqL, resL, engineL, '/conversation-mode/restore-batch')
+  reqL.data(JSON.stringify({ batchSize: 1 }).padEnd(5000, ' '))
+  await reqL.end()
+  const parsedL = resL.body === null ? null : JSON.parse(resL.body)
+  A('T67b an over-long body is refused and never reaches the engine',
+    resL.code === 200 && parsedL?.ok === false && parsedL?.reason === 'body-too-long' && seen3.length === 0,
+    JSON.stringify({ code: resL.code, parsedL, seen3 }))
+  // a torn request still gets an answer instead of a hanging response
+  const reqT = makeReq(), resT = makeRes()
+  run(reqT, resT, engineL, '/conversation-mode/restore-batch')
+  reqT.on_error?.(new Error('socket hang up'))
+  const parsedT = resT.body === null ? null : JSON.parse(resT.body)
+  A('T67b a torn request is answered, not left hanging', resT.code === 200 && parsedT?.ok === false && parsedT?.reason === 'request-error', JSON.stringify(parsedT))
   // a route the request is NOT for must do nothing at all
   const req3 = makeReq(), res3 = makeRes()
   run(req3, res3, engineQ, '/conversation-mode/other')
