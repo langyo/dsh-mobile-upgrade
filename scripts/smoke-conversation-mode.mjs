@@ -3977,6 +3977,21 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   engineRG.dispose()
   CFG.conversationModeLane = savedLaneRG
 }
+
+// ---- T74i: the test-only faces are NOT on a production engine (r4 S2-1) ---
+// `engine._recovery.done = true` would switch restart recovery off, and
+// `_waiting.clear()` would empty the parked queue. The faces are for smokes.
+// A commit claimed to gate them and changed only the smoke — so this pins it.
+{
+  const prod = installConversationMode(ctx, ctx.logger(), () => CFG, { appendPluginRecord: () => {} })
+  const faces = ['_recovery', '_waiting', '_bootFastLane', '_recoverySweep']
+  const leaked = faces.filter(name => name in prod)
+  A('T74i a production engine carries none of the test-only faces', leaked.length === 0, JSON.stringify(leaked))
+  const test = installConversationMode(ctx, ctx.logger(), () => CFG, { test: true })
+  A('T74i a test install still gets them', faces.every(name => typeof test[name] === 'object' || typeof test[name] === 'function'), JSON.stringify(faces.map(n => typeof test[n])))
+  prod.dispose()
+  test.dispose()
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
