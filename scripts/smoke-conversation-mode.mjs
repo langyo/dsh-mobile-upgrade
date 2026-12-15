@@ -2633,7 +2633,101 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
         .replace(/function restoreBatch\(\{[^}]*\}\)/, '')
         .match(/restoreBatch\(\{ batchSize[, :]/g) ?? []).length === 2,
     'one helper, two callers')
-  A('T66b a revived or restored conversation gets its goal re-armed',
+  // ---- T66c: the manual count is BEHAVIOUR, not a pin (r1-mut M9/M10/M19) ---
+// The three source-regex pins above all stayed green while the count did
+// nothing, because a route that never reads its body still calls restoreNow(),
+// and restoreNow() with no argument still restores wakeBatch. These drive the
+// engine the way the route does and count what actually moved.
+{
+  const ctxC = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapC.get(id), list: () => [...aMapC.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxC, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxC.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const aMapC = new Map()
+  const makeAgent = (id) => {
+    const agent = {
+      session: fakeSession(id),
+      selection: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      selected: [], followed: [],
+      model: { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) } },
+      followup(message) { agent.followed.push(message) },
+    }
+    agent.status = 'idle'
+    agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapC.set(id, agent)
+    return agent
+  }
+  // five conversations, each already on the ORIGINAL route, demoted by a quota
+  // failure so each has an open episode to restore
+  for (let i = 1; i <= 5; i += 1) makeAgent('cnt-' + i)
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeLane = 'celestia/backup'
+  const engineC = installConversationMode(ctxC, ctxC.logger(), () => CFG)
+  for (let i = 1; i <= 5; i += 1) await engineC.handleFailure('cnt-' + i, { code: 'QUOTA', message: 'plan exhausted' })
+  const demotedCount = () => [...aMapC.values()].filter(a => a.selection.provider === 'celestia').length
+  const restoredCount = () => 5 - demotedCount()
+  A('T66c fixture: five conversations are waiting to be restored',
+    demotedCount() === 5 && engineC.inspect().restore.pending === 5,
+    JSON.stringify({ demoted: demotedCount(), pending: engineC.inspect().restore.pending }))
+
+  // 1. the count the ROUTE read from the body (setManualRun is what the route feeds)
+  engineC.setManualRun({ batchSize: 2 })
+  const two = await engineC.restoreNow()
+  A('T66c a count of two restores exactly two',
+    two.restored === 2 && restoredCount() === 2 && two.effectiveBatchSize === 2,
+    JSON.stringify({ restored: two.restored, batchSize: two.effectiveBatchSize, now: restoredCount() }))
+
+  // 2. `all` restores everything that is left, past the 1..20 cap and past wakeBatch
+  engineC.setManualRun({ all: true })
+  const all = await engineC.restoreNow()
+  A('T66c all restores every remaining conversation',
+    all.restored === 3 && restoredCount() === 5,
+    JSON.stringify({ restored: all.restored, now: restoredCount() }))
+
+  // 3. a plain call keeps the cadence — re-demote two, then one call moves ONE
+  for (let i = 1; i <= 2; i += 1) await engineC.handleFailure('cnt-' + i, { code: 'QUOTA', message: 'plan exhausted' })
+  const plain = await engineC.restoreNow()
+  A('T66c without an override the cadence still decides',
+    plain.restored === 1 && plain.batchSize === 1 && engineC.inspect().restore.pending === 1,
+    JSON.stringify({ restored: plain.restored, batchSize: plain.batchSize, pending: engineC.inspect().restore.pending }))
+
+  // 4. the override is consumed once: a second plain call is back on the cadence
+  engineC.setManualRun({ batchSize: 5 })
+  // Three fresh demotions first (cnt-3/4/5 are back on the original route
+  // after the `all` step), so there is more pending than the override asks for.
+  for (const id of ['cnt-3', 'cnt-4', 'cnt-5']) {
+    await engineC.handleFailure(id, { code: 'QUOTA', message: 'plan exhausted' })
+  }
+  // Pending BEFORE the override, read rather than assumed: which of the five
+  // are parked at this point depends on the wake loop's own timing, and a
+  // parked conversation belongs to the wake loop, not to the restore batch.
+  const pendingNow = engineC.inspect().restore.pending
+  A('T66c at least two are pending before the override', pendingNow >= 2, JSON.stringify(engineC.inspect().restore))
+  // Ask for FEWER than are pending: the override must be the ceiling.
+  engineC.setManualRun({ batchSize: 2 })
+  const consumed = await engineC.restoreNow()
+  A('T66c the override is the ceiling even when more are pending',
+    consumed.restored === 2 && consumed.effectiveBatchSize === 2
+      && engineC.inspect().restore.pending === pendingNow - 2,
+    JSON.stringify({ consumed: consumed.restored, effective: consumed.effectiveBatchSize, pending: engineC.inspect().restore.pending, before: pendingNow }))
+  // The override is spent by that run: a plain call is back on the cadence (1).
+  const after = await engineC.restoreNow()
+  A('T66c the override is spent by the run that consumed it',
+    after.restored === 1 && after.effectiveBatchSize === 1,
+    JSON.stringify({ after: after.restored, effective: after.effectiveBatchSize }))
+  engineC.dispose()
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeBatch = 1
+}
+
+A('T66b a revived or restored conversation gets its goal re-armed',
   // Both "carry on" paths resume the goal: a restart wipes the process-local
   // armed memory and a demote episode disarms it, so either way the goal would
   // sit at active-but-disarmed ("waiting to resume") while the conversation
@@ -2658,6 +2752,43 @@ A('T66 the manual batch caps itself at the configured batch size',
   A('T66 a parked conversation is never restored by the batch',
     /if \(waiting\.has\(sessionId\)\) continue/.test(engineSrc),
     'parked carve-out kept')
+
+  // `all` must NOT be capped at the 1..20 the count is clamped to: a queue of
+  // twenty-five is moved in one go. (r1-mut M19 survived because no fixture
+  // ever had more than twenty pending.)
+  const aMapD = new Map()
+  const ctxD = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapD.get(id), list: () => [...aMapD.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (let i = 1; i <= 25; i += 1) {
+    const id = 'many-' + i
+    const agent = {
+      session: fakeSession(id),
+      selection: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      selected: [], followed: [],
+      model: { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) } },
+      followup(message) { agent.followed.push(message) },
+    }
+    agent.status = 'idle'
+    agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapD.set(id, agent)
+  }
+  const engineD = installConversationMode(ctxD, ctxD.logger(), () => CFG)
+  for (let i = 1; i <= 25; i += 1) await engineD.handleFailure('many-' + i, { code: 'QUOTA', message: 'plan exhausted' })
+  A('T66c twenty-five are pending before the all run', engineD.inspect().restore.pending === 25, JSON.stringify(engineD.inspect().restore))
+  engineD.setManualRun({ all: true })
+  const every = await engineD.restoreNow()
+  A('T66c all moves a queue larger than twenty in one run', every.restored === 25 && engineD.inspect().restore.pending === 0,
+    JSON.stringify({ restored: every.restored, pending: engineD.inspect().restore.pending }))
+  engineD.dispose()
 }
 
 // The state route and the batch route are separate from the wake pass: a click
@@ -2671,7 +2802,55 @@ A('T66 the manual batch caps itself at the configured batch size',
       // pass instead would pass it.
       && /reply\(await engine\.restoreNow\(\)\)/.test(hostSrc),
     'route present and calling restoreNow')
-  A('T67 the restore route answers engine-unavailable instead of throwing',
+  // ---- T67b: the restore-batch route READS ITS BODY (r1-mut M10) ------------
+// Every source pin stayed green while the route ignored the body: it still
+// called restoreNow(), and restoreNow() with no argument still moves wakeBatch.
+// `lib/index.js` cannot be imported here (it needs the host's schemastery), so
+// the route's if-block is cut out of the source and run for real against a
+// fake engine — the same technique the engine tests use for pinHeaderCrumbs.
+{
+  const hostSrcR = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const marker = "if (req.method === 'POST' && route === '/conversation-mode/restore-batch') {"
+  const at = hostSrcR.indexOf(marker)
+  // brace-match from the `{` that ends the marker line
+  let depth = 0, end = -1
+  for (let i = at + marker.length - 1; i < hostSrcR.length; i += 1) {
+    if (hostSrcR[i] === '{') depth += 1
+    else if (hostSrcR[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+  }
+  const block = hostSrcR.slice(at, end + 1)
+  A('T67b the restore-batch route block was located in the host source', at > 0 && end > at && block.includes('setManualRun'), `${at}..${end}`)
+  const run = new Function('req', 'res', 'engine', 'route', block)
+  const seen = []
+  const engineR = {
+    setManualRun(options) { seen.push(['setManualRun', options]) },
+    async restoreNow() { seen.push(['restoreNow']); return { ok: true, restored: 2, pending: 0 } },
+  }
+  const makeReq = () => ({ method: 'POST', on(event, fn) { if (event === 'data') this.data = fn; else if (event === 'end') this.end = fn; return this } })
+  const makeRes = () => ({ code: 0, body: null, writeHead(c) { this.code = c; return this }, end(t) { this.body = t } })
+  const req = makeReq(), res = makeRes()
+  run(req, res, engineR, '/conversation-mode/restore-batch')
+  A('T67b the route waits for the request body before answering', typeof req.end === 'function' && res.code === 0, `${typeof req.end}/${res.code}`)
+  req.data(JSON.stringify({ batchSize: 7 }))
+  await req.end()
+  const parsed = res.body === null ? null : JSON.parse(res.body)
+  A('T67b the body reached the engine before restoreNow ran',
+    seen.length === 2 && seen[0][0] === 'setManualRun' && seen[0][1].batchSize === 7 && seen[1][0] === 'restoreNow',
+    JSON.stringify(seen))
+  A('T67b the route replied with the engine answer', res.code === 200 && parsed?.ok === true && parsed?.restored === 2, JSON.stringify(parsed))
+  // the same route with NO body: the engine must keep its own cadence
+  const seen2 = []
+  const engineQ = { setManualRun(o) { seen2.push(['setManualRun', o]) }, async restoreNow() { seen2.push(['restoreNow']); return { ok: true, restored: 1 } } }
+  const req2 = makeReq(), res2 = makeRes()
+  run(req2, res2, engineQ, '/conversation-mode/restore-batch')
+  await req2.end()
+  A('T67b a request without a body never arms an override', seen2.length === 1 && seen2[0][0] === 'restoreNow', JSON.stringify(seen2))
+  // a route the request is NOT for must do nothing at all
+  const req3 = makeReq(), res3 = makeRes()
+  run(req3, res3, engineQ, '/conversation-mode/other')
+  A('T67b the block is inert for another route', req3.end === undefined && seen2.length === 1, String(req3.end))
+}
+A('T67 the restore route answers engine-unavailable instead of throwing',
     /typeof engine\.restoreNow !== 'function'[\s\S]{0,240}?engine-unavailable/.test(hostSrc),
     'degrades without the engine')
   A('T67 the sessions route answers engine-unavailable instead of throwing',
