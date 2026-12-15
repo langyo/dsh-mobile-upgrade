@@ -4199,6 +4199,58 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// ---- T74l: a lane-handled conversation is not banned for life (r5 C-3) ---
+// `bootRevived` used to be a lifetime skip: after the lane nudged a
+// conversation, the operator's explicit wake-all could never reach it again,
+// even once its turn had landed and it had gone stuck afresh. The claim is
+// cleared on turn/end, so the manual path reaches it again.
+{
+  const aMapL = new Map()
+  const ctxL = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapL.get(id), list: () => [...aMapL.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'l-1', createdAt: 9000, title: 'l-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'l-1' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapL.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxL, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxL.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const l = {
+    session: fakeSession('l-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(l.session, 'log', { get() { return l.session.__events } })
+  l.session.__events.push(...turnLog('open'))
+  l.model = { current: () => ({ ...l.selection }), select(next) { l.selection = { ...next } } }
+  l.followup = (m) => { l.followed.push(m) }
+  aMapL.set('l-1', l)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineL = installConversationMode(ctxL, ctxL.logger(), () => CFG, { test: true })
+  await engineL._bootFastLane()
+  A('T74l fixture: the lane nudged it and claimed it', l.followed.length === 1 && engineL._recovery.bootRevived.has('l-1'), JSON.stringify({ followed: l.followed.length, claimed: [...engineL._recovery.bootRevived] }))
+  // while the nudge is in flight, the operator's wake-all leaves it alone
+  await engineL.wakeAllAbnormal()
+  A('T74l while the nudge is in flight the wake-all leaves it alone', l.followed.length === 1, String(l.followed.length))
+  // the turn lands (the host writes turn/end through session/event)
+  emitEvent('session/event', l.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'end' } } })
+  A('T74l the claim is cleared when the turn lands', !engineL._recovery.bootRevived.has('l-1'), JSON.stringify([...engineL._recovery.bootRevived]))
+  // it goes stuck again: a new open turn, idle agent
+  l.session.__events.push({ type: 'turn/start', data: { turn: 2 } })
+  await engineL.wakeAllAbnormal()
+  A('T74l the operator wake-all reaches it again once it is stuck afresh', l.followed.length === 2, String(l.followed.length))
+  engineL.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
