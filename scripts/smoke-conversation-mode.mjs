@@ -3933,6 +3933,50 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   if (prevWindow === undefined) delete CFG.conversationModeReviveWindowMin
   else CFG.conversationModeReviveWindowMin = prevWindow
 }
+
+// ---- T66c-goal: a RESTORE re-arms the goal too (r3 GE-4) -----------------
+// restoreBatch is the other carry-on path (the manual "switch back" and the
+// restore sweep). The arm there had no behavioural pin: deleting it stayed green.
+{
+  const aMapRG = new Map()
+  const resumedRG = []
+  let goalRG = null
+  const ctxRG = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapRG.get(id), list: () => [...aMapRG.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'goals') return { get: () => goalRG, resume: (agent, ref) => { resumedRG.push({ id: agent.session.id, ref }); goalRG = { ...goalRG, activation: 'armed' }; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxRG, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxRG.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const rg = {
+    session: fakeSession('rg-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(rg.session, 'log', { get() { return rg.session.__events } })
+  rg.model = { current: () => ({ ...rg.selection }), select(next) { rg.selection = { ...next } } }
+  rg.followup = (m) => { rg.followed.push(m); Promise.resolve().then(() => rg.session.append('turn/start', { turn: 1 })) }
+  aMapRG.set('rg-1', rg)
+  const savedLaneRG = CFG.conversationModeLane
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/backup'
+  const engineRG = installConversationMode(ctxRG, ctxRG.logger(), () => CFG)
+  // demote it (quota failure steps down the lane), then the restore batch switches it back
+  await engineRG.handleFailure('rg-1', { code: 'QUOTA', message: 'plan exhausted' })
+  A('T66c-goal fixture: the conversation was demoted', rg.selection.model === 'backup', JSON.stringify(rg.selection))
+  goalRG = { id: 'goal-rg', revision: 4, phase: 'active', activation: 'disarmed' }
+  const batch = await engineRG.restoreNow({ batchSize: 1 })
+  A('T66c-goal a restore batch re-arms the goal it switched back',
+    batch.restored === 1 && resumedRG.length === 1 && resumedRG[0].id === 'rg-1' && resumedRG[0].ref.revision === 4,
+    JSON.stringify({ batch, resumed: resumedRG }))
+  engineRG.dispose()
+  CFG.conversationModeLane = savedLaneRG
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
