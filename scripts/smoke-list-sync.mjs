@@ -244,19 +244,33 @@ const ctx = {
   // title row, lineage capsule and session panel, and re-registering the
   // pill would put a second (empty) entry into that row.
   slots: {
-    // the real outlet runs the entry factory at once; so does this one, or
-    // a `register` inside it would never be reached and never recorded
     // `register` is recorded TOGETHER with the slot it was offered to: the
     // retirement is about a slot (nothing of this plugin in the session
     // header), not about one id — a pill re-registered under a new id must
     // be caught just the same.
+    //
+    // Two things the real outlet does that a naive fake does not:
+    //   * the Host's authoritative slot name is `register`'s own `name`
+    //     (dsh-client-ui-slots reads `records.get(options.name)`), so an
+    //     entry can name a header slot without any `inject` wrapper;
+    //   * the entry factory may be a generator (the Host and its own plugins
+    //     write `function* () { yield ctx.slots.register(...) }`), in which
+    //     case calling it without iterating runs nothing at all.
     inject: (name, factory) => {
       // the outlet is synchronous: a `register` inside the factory happens
       // before the call returns, so the slot name is known at that moment
       currentSlot = name
-      try { factory() } catch (e) { /* a face this smoke does not fake */ } finally { currentSlot = null }
+      try {
+        const result = factory()
+        if (result !== null && typeof result === 'object' && typeof result[Symbol.iterator] === 'function') {
+          for (const _ of result) { /* a generator factory: drain it so its registers run */ }
+        }
+      } catch (e) { /* a face this smoke does not fake */ } finally { currentSlot = null }
     },
-    register: (options) => { registeredSlots.push({ slot: currentSlot, id: options.id }); return {} },
+    register: (options) => {
+      registeredSlots.push({ slot: currentSlot, name: options.name, id: options.id })
+      return {}
+    },
   },
   remote: { settings: { describe: async () => [] } },
   get: (name) => (name === 'connection' ? connectionFace : undefined),
@@ -271,10 +285,12 @@ const mod = windowStub.__mfxModule
 if (mod.name !== 'dsh-mobile-upgrade') throw new Error('bad module name: ' + mod.name)
 await mod.apply(ctx, {})
 const HEADER_SLOTS = ['conversation.session.header.actions', 'conversation.session.header.utilities', 'conversation.session.header.lineage']
-const inHeaderSlots = registeredSlots.filter((entry) => HEADER_SLOTS.includes(entry.slot))
+// Either spelling can name a header slot: the outlet it was injected into, or
+// the `name` handed to `register` (the one the Host actually resolves).
+const inHeaderSlots = registeredSlots.filter((entry) => HEADER_SLOTS.includes(entry.slot) || HEADER_SLOTS.includes(entry.name))
 A('nothing of this plugin is registered in the session header slots (the collector is retired, whatever id it goes by)',
   inHeaderSlots.length === 0,
-  'registered in header slots: ' + JSON.stringify(inHeaderSlots) + ' / all: ' + JSON.stringify(registeredSlots.map((entry) => entry.slot + '#' + entry.id)))
+  'registered in header slots: ' + JSON.stringify(inHeaderSlots) + ' / all: ' + JSON.stringify(registeredSlots.map((entry) => (entry.slot || entry.name) + '#' + entry.id)))
 const dbg = () => windowStub.__mfxListSyncDebug()
 // The 7b connection card renders on a 500ms tick against the same fake clock
 // and writes the stuck-list story into this row's data-on attribute.

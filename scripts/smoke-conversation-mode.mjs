@@ -6740,7 +6740,7 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
 [class*=_tabs]::-webkit-scrollbar { display: none !important }
 @container (max-width: 160px) { [data-mfx-collector] [data-mfx-counts] .mfx-count-label { display: none } } }`
   const canonical = canonBody(0, css.length)
-  A('T151 the stylesheet is exactly the pinned rules (4 wide-screen, 5 narrow-screen, 1 dead container query)',
+  A('T151 the stylesheet is exactly the pinned rules (4 wide-screen, 6 narrow-screen, plus one dead container query)',
     canonical === PINNED_STYLESHEET,
     canonical === PINNED_STYLESHEET ? '' : 'first difference near: ' + firstDifference(canonical, PINNED_STYLESHEET))
   // A rule nested inside an @media block is emitted ON THE SAME LINE as the
