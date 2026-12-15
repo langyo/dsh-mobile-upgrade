@@ -647,6 +647,13 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+  A('no state declaration is swallowed by a line comment',
+    // A `//` comment and a `var ... = React.useState(` merged onto one line
+    // compiles fine and then throws `X is not defined` at render, which is a
+    // blank settings page rather than a failed gate. Cheap, exact invariant.
+    !/\/\/[^\n]*\bvar [A-Za-z_$][A-Za-z0-9_$]* = React\.useState/.test(client),
+    'comment swallowed a declaration')
+
   A('the lane handle is a drawn 2x3 dot matrix, not a font glyph',
     // The lane list is plugin-owned UI: there is no Host icon for it, and a
     // braille character renders differently per font stack. The handle must

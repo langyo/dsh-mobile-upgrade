@@ -4008,7 +4008,13 @@ function mfxTr(hans, hant, en) {
 				var runCountPair = React.useState(function () { return 1; });
 				var runCount = runCountPair[0];
 				var setRunCount = runCountPair[1];
-				// The schedule editor's draft: null when the second-level window is closed. Kept outside the form because an abandoned edit must not touch what the page (or the engine) currently sees.				var draftPair = React.useState(function () { return null; });				var draft = draftPair[0];				var setDraft = draftPair[1];				var noticePair = React.useState(function () { return { text: "", warn: false }; });
+				// The schedule editor draft: null while the second-level window is
+				// closed. Kept outside the form so an abandoned edit cannot touch what
+				// the page (or the engine) currently sees.
+				var draftPair = React.useState(function () { return null; });
+				var draft = draftPair[0];
+				var setDraft = draftPair[1];
+				var noticePair = React.useState(function () { return { text: "", warn: false }; });
 				var notice = noticePair[0];
 				var setNotice = noticePair[1];
 
