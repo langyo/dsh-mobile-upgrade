@@ -2867,6 +2867,54 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     engineW.dispose()
   }
 
+  // W1: the PARKED branch of the wake pass (plan came back) arms the goal too.
+  {
+    const aMapP = new Map()
+    const resumedP = []
+    let goalP = null
+    const ctxP = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapP.get(id), list: () => [...aMapP.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+        if (n === 'goals') return { get: () => goalP, resume: (agent, ref) => { resumedP.push({ id: agent.session.id, ref }); goalP = { ...goalP, activation: 'armed' }; return true } }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxP, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxP.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const p = {
+      session: fakeSession('p-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(p.session, 'log', { get() { return p.session.__events } })
+    p.model = { current: () => ({ ...p.selection }), select(next) { p.selection = { ...next } } }
+    p.followup = (m) => { p.followed.push(m); Promise.resolve().then(() => p.session.append('turn/start', { turn: 1 })) }
+    aMapP.set('p-1', p)
+    const engineP = installConversationMode(ctxP, ctxP.logger(), () => CFG)
+    // park it (plan exhausted), then the plan is healthy again so the wake pass releases it
+    planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+    // an empty lane means a quota failure has nowhere to step down to: it parks
+    const savedLane = CFG.conversationModeLane
+    CFG.conversationModeLane = ''
+    await engineP.handleFailure('p-1', { code: 'QUOTA', message: 'plan exhausted' })
+    CFG.conversationModeLane = savedLane
+    A('T66b fixture: the conversation is parked', engineP.inspect().waiting.some(w => w.sessionId === 'p-1'), JSON.stringify(engineP.inspect().waiting))
+    // expire the park NOW so this pass releases it (a real park waits for the plan reset)
+    for (const slot of engineP._waiting.values()) { slot.until = Date.now() - 1 }
+    planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+    goalP = { id: 'goal-p2', revision: 5, phase: 'active', activation: 'disarmed' }
+    await engineP.wakeAllAbnormal()
+    A('T66b a parked conversation released by the wake pass gets its goal re-armed',
+      resumedP.length === 1 && resumedP[0].id === 'p-1' && resumedP[0].ref.revision === 5,
+      JSON.stringify(resumedP))
+    engineP.dispose()
+  }
+
+
   engineB.dispose()
 }
 
