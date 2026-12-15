@@ -2757,16 +2757,77 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   CFG.conversationModeWakeBatch = 1
 }
 
-A('T66b a revived or restored conversation gets its goal re-armed',
-  // Both "carry on" paths resume the goal: a restart wipes the process-local
-  // armed memory and a demote episode disarms it, so either way the goal would
-  // sit at active-but-disarmed ("waiting to resume") while the conversation
-  // runs again.
-  /function armGoalAfterRestart\(sessionId\)/.test(engineSrc)
-    && (engineSrc.match(/armGoalAfterRestart\(sessionId\)/g) || []).length >= 3
-    && /goals\.resume\(agent, \{ id: now\.id, revision: now\.revision \}\)/.test(engineSrc)
-    && /now\.phase !== 'active'\) return false/.test(engineSrc),
-  'goal re-armed on revive and restore')
+// ---- T66b: goal re-arm is BEHAVIOUR (r2-mut S1) --------------------------
+// The old pin was three source regexes, and two of them matched OTHER functions
+// (the pre-nudge restore and the model-switch re-arm). Flipping the whole helper
+// to `return false`, dropping the `paused` branch, or letting a `complete` goal
+// through all stayed green — on the one acceptance the user named first.
+// This drives reviveByIds with a fake goals face and asserts what it was asked.
+{
+  const aMapB = new Map()
+  const resumedGoals = []
+  let goalState = null
+  const ctxB = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapB.get(id), list: () => [...aMapB.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapB.get(id) }) }
+      if (n === 'goals') return {
+        get: () => goalState,
+        resume: (agent, ref) => { resumedGoals.push({ id: agent.session.id, ref }); goalState = { ...goalState, activation: 'armed' }; return true },
+      }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const mkAgent = (id) => {
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapB.set(id, a)
+    return a
+  }
+  mkAgent('g-active'); mkAgent('g-paused'); mkAgent('g-complete'); mkAgent('g-armed'); mkAgent('g-none')
+  const engineB = installConversationMode(ctxB, ctxB.logger(), () => CFG)
+  const revive = async (id, goal) => {
+    goalState = goal
+    resumedGoals.length = 0
+    return engineB.reviveByIds([id], {})
+  }
+
+  // active but disarmed (what a restart leaves): resumed, with the exact id+revision
+  await revive('g-active', { id: 'goal-a', revision: 3, phase: 'active', activation: 'disarmed' })
+  A('T66b an active disarmed goal is resumed on revive',
+    resumedGoals.length === 1 && resumedGoals[0].id === 'g-active' && resumedGoals[0].ref.id === 'goal-a' && resumedGoals[0].ref.revision === 3,
+    JSON.stringify(resumedGoals))
+
+  // paused (what the host shows as waiting-to-resume): resumed too
+  await revive('g-paused', { id: 'goal-p', revision: 1, phase: 'paused', activation: 'disarmed' })
+  A('T66b a paused goal is resumed on revive (it is the waiting-to-resume state)',
+    resumedGoals.length === 1 && resumedGoals[0].id === 'g-paused', JSON.stringify(resumedGoals))
+
+  // complete belongs to the operator: never touched
+  await revive('g-complete', { id: 'goal-c', revision: 9, phase: 'complete', activation: 'disarmed' })
+  A('T66b a complete goal is never resumed', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // already armed: nothing to do
+  await revive('g-armed', { id: 'goal-x', revision: 2, phase: 'active', activation: 'armed' })
+  A('T66b an already-armed goal is not resumed again', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // no goal at all: nothing to do, and no crash
+  await revive('g-none', null)
+  A('T66b a conversation without a goal is left alone', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+  engineB.dispose()
+}
 
 A('T66 the manual batch caps itself at the configured batch size',
     // The cap is read fresh AFTER the health await and travels to the pass as
