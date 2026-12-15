@@ -874,6 +874,21 @@ A('T11b a malformed schedule list is dropped, not fatal',
       && half.activeProfile === 'good'
   })())
 
+// ---- M8: a bad window line must never void its siblings (behaviour) -------
+// The source pin above asks whether `continue` appears; flipping it to
+// `return out` kept the suite green. This asks the engine what it would use.
+{
+  const probe = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'plain/lane',
+    conversationModeProfiles: JSON.stringify([
+      { name: 'mixed', windows: ['oops', '10:60-11:30', '00:00-23:59'], lane: 'good/lane' },
+    ]),
+  }))
+  const at = probe.inspect().laneAt(12 * 60).join(',')
+  probe.dispose()
+  A('T11b a bad line does not void its good siblings (the lane is still chosen)', at === 'good/lane', at)
+}
 A('T11b a minute past 59 is rejected, not rolled over',
   (() => {
     // 10:60 used to parse as 11:00 and then MATCH at 11:10; the user never
@@ -998,7 +1013,21 @@ A('T12a the engine wrote the demotion record for the first demoted session',
 //     which turns a demotion into data loss.
 {
   const written = appended.filter(a => a.type.startsWith('plugin:') || a.type.includes('conversation-mode'))
-  A('T13 the engine wrote at least one durable record', written.length > 0,
+  // ---- M12: one inspect() is ONE config() read, not a fan-out -------------
+// Flipping a field back to `config().x` in inspect() kept every pin green,
+// and that is the regression that put the state route at 0.7-1.7 s. This
+// counts the reads through the only door config() has.
+{
+  let reads = 0
+  const counting = () => { reads += 1; return CFG }
+  const probe = installConversationMode(ctx, ctx.logger(), counting)
+  reads = 0
+  probe.inspect()
+  const used = reads
+  probe.dispose()
+  A('T12b a single inspect() reads the settings at most twice (policy + restore snapshot)', used <= 2, 'config reads per inspect: ' + used)
+}
+A('T13 the engine wrote at least one durable record', written.length > 0,
     'types=' + JSON.stringify([...new Set(written.map(w => w.type))]))
   A('T13 every durable record is namespaced under plugin:',
     written.every(w => w.type.startsWith('plugin:')),
