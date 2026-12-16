@@ -4118,7 +4118,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
 // A commit claimed to gate them and changed only the smoke — so this pins it.
 {
   const prod = installConversationMode(ctx, ctx.logger(), () => CFG, { appendPluginRecord: () => {} })
-  const faces = ['_recovery', '_waiting', '_bootFastLane', '_recoverySweep', '_restoreSweep']
+  const faces = ['_recovery', '_waiting', '_bootFastLane', '_recoverySweep', '_restoreSweep', '_wakeTick']
   const leaked = faces.filter(name => name in prod)
   A('T74i a production engine carries none of the test-only faces', leaked.length === 0, JSON.stringify(leaked))
   const test = installConversationMode(ctx, ctx.logger(), () => CFG, { test: true })
@@ -4616,6 +4616,100 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   releaseListRb()
   await laneRun
   A('T74r-b a lane disposed mid-list does not resolve or touch any conversation', traceRb.length === 0 && rb.followed.length === 0 && engineRb._recovery.bootRevived.size === 0, JSON.stringify({ trace: traceRb, followed: rb.followed.length, claimed: [...engineRb._recovery.bootRevived] }))
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74s: the automatic way back re-arms the goal after a restart (r12 S1-1)
+// demote()'s re-arm rides the process-local armedMemory, which is EMPTY in a
+// fresh engine — the restart case. So a conversation whose plan was drained at
+// boot got parked, then released when the plan came back, with a nudge but a
+// goal still marked waiting-to-resume (the host shows that literally).
+{
+  const aMapS = new Map()
+  const resumedS = []
+  let goalS = null
+  let drainedS = false
+  const ctxS = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapS.get(id), list: () => [...aMapS.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: drainedS ? 100 : 0 } } } } }) }
+      if (n === 'goals') return { get: () => goalS, resume: (agent, ref) => { resumedS.push({ id: agent.session.id, ref }); goalS = { ...goalS, activation: 'armed' }; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxS, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxS.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const s1 = {
+    session: fakeSession('s-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(s1.session, 'log', { get() { return s1.session.__events } })
+  s1.session.__events.push(...turnLog('open'))
+  s1.model = { current: () => ({ ...s1.selection }), select(next) { s1.selection = { ...next } } }
+  s1.followup = (m) => { s1.followed.push(m); Promise.resolve().then(() => s1.session.append('turn/start', { turn: 1 })) }
+  aMapS.set('s-1', s1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineS = installConversationMode(ctxS, ctxS.logger(), () => CFG, { test: true })
+  // the shape a restart leaves: parked after a drained plan, goal disarmed
+  engineS._waiting.set('s-1', { until: Date.now() - 1, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+  A('T74s fixture: it is parked for the release', engineS._waiting.has('s-1'), JSON.stringify([...engineS._waiting.keys()]))
+  // the plan comes back: the automatic tick releases it
+  drainedS = false
+  goalS = { id: 'goal-s', revision: 6, phase: 'active', activation: 'disarmed' }
+  // the automatic way back is wakeTick -> release, NOT the operator button
+  await engineS._wakeTick()
+  A('T74s the automatic release re-arms the goal after a restart',
+    resumedS.length === 1 && resumedS[0].id === 's-1' && resumedS[0].ref.revision === 6,
+    JSON.stringify({ resumed: resumedS, followed: s1.followed.length, waiting: [...engineS._waiting.keys()] }))
+  engineS.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// T74s-b: a release that could not be delivered must not keep the lane claim.
+// release()/operator-release used to drop the park, fail the nudge, and leave
+// the claim behind — no turn opens, so nothing clears it and the operator's
+// wake-all skips the conversation forever (r12 S1-2).
+{
+  const aMapSb = new Map()
+  const ctxSb = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapSb.get(id), list: () => [...aMapSb.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxSb, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxSb.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const sb = {
+    session: fakeSession('sb-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(sb.session, 'log', { get() { return sb.session.__events } })
+  sb.session.__events.push(...turnLog('open'))
+  sb.model = { current: () => ({ ...sb.selection }), select(next) { sb.selection = { ...next } } }
+  // a throwing agent: the nudge is accepted by followup() but the promise rejects
+  sb.followup = () => { throw new Error('writer-held') }
+  aMapSb.set('sb-1', sb)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineSb = installConversationMode(ctxSb, ctxSb.logger(), () => CFG, { test: true })
+  engineSb._waiting.set('sb-1', { until: Date.now() - 1, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+  engineSb._recovery.bootRevived.add('sb-1')
+  await engineSb._wakeTick()
+  A('T74s-b a release the agent refused does not keep the lane claim',
+    !engineSb._recovery.bootRevived.has('sb-1'), JSON.stringify([...engineSb._recovery.bootRevived]))
+  engineSb.dispose()
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
