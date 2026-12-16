@@ -4919,6 +4919,50 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in savedV2)) delete CFG[key]
   Object.assign(CFG, savedV2)
 }
+
+// ---- T74t: a boot-pass DEMOTE also re-arms the goal after a restart (r14 S1)
+// demote()'s own re-arm rides armedMemory, empty in a fresh engine. T74s
+// covered park -> release; this is the demote path the boot pass takes when
+// the plan is drained and a backup exists.
+{
+  const aMapT2 = new Map()
+  const resumedT2 = []
+  let goalT2 = null
+  const ctxT2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapT2.get(id), list: () => [...aMapT2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'goals') return { get: () => goalT2, resume: (agent, ref) => { resumedT2.push({ id: agent.session.id, ref }); goalT2 = { ...goalT2, activation: 'armed' }; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const t2 = {
+    session: fakeSession('t2-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(t2.session, 'log', { get() { return t2.session.__events } })
+  t2.session.__events.push(...turnLog('open'))
+  t2.model = { current: () => ({ ...t2.selection }), select(next) { t2.selection = { ...next } } }
+  t2.followup = (m) => { t2.followed.push(m); Promise.resolve().then(() => t2.session.append('turn/start', { turn: 1 })) }
+  aMapT2.set('t2-1', t2)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  goalT2 = { id: 'goal-t2', revision: 7, phase: 'active', activation: 'disarmed' }
+  const engineT2 = installConversationMode(ctxT2, ctxT2.logger(), () => CFG, { test: true })
+  await engineT2.wakeAllAbnormal({ operator: true })
+  A('T74t a boot-pass demote re-arms the goal after a restart',
+    t2.selection.model === 'backup' && resumedT2.length === 1 && resumedT2[0].id === 't2-1' && resumedT2[0].ref.revision === 7,
+    JSON.stringify({ model: t2.selection.model, resumed: resumedT2, followed: t2.followed.length }))
+  engineT2.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
 // sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
 // fall into the operator-only release block (it keyed on `only === null`), so
