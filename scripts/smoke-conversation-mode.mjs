@@ -4350,6 +4350,114 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// ---- T74n: a demote that did NOT carry on releases the claim (r8 C1) -----
+// The demote branch claimed unconditionally. When a foreign plugin's queued
+// continue (or a throwing agent) blocked our nudge, the conversation sat on
+// the backup with zero turns and a claim no turn/end would ever clear — the
+// operator's wake-all skipped it forever.
+{
+  const aMapN = new Map()
+  const ctxN = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapN.get(id), list: () => [...aMapN.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'n-1', createdAt: 9000, title: 'n-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'n-1' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapN.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxN, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxN.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const n1 = {
+    session: fakeSession('n-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(n1.session, 'log', { get() { return n1.session.__events } })
+  n1.session.__events.push(...turnLog('open'))
+  n1.model = { current: () => ({ ...n1.selection }), select(next) { n1.selection = { ...next } } }
+  n1.followup = (m) => { n1.followed.push(m); Promise.resolve().then(() => n1.session.append('turn/start', { turn: 1 })) }
+  // auto-continue already queued its own continue: our nudge will be refused
+  n1.inbox.nextTurn.push({ id: 'x', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'auto-continue' } })
+  aMapN.set('n-1', n1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineN = installConversationMode(ctxN, ctxN.logger(), () => CFG, { test: true })
+  await engineN._bootFastLane()
+  A('T74n fixture: demoted onto the backup, but our nudge was refused',
+    n1.selection.model === 'backup' && n1.followed.length === 0, JSON.stringify({ model: n1.selection.model, followed: n1.followed.length }))
+  A('T74n a demote that did not carry on does not keep the claim', !engineN._recovery.bootRevived.has('n-1'), JSON.stringify([...engineN._recovery.bootRevived]))
+  // the operator clears the foreign continue and wakes everything: the
+  // conversation is already on the backup with a drained plan, so 'reaching
+  // it' means the pass considers it (here: parks it) instead of skipping.
+  n1.inbox.nextTurn.length = 0
+  const pass = await engineN.wakeAllAbnormal()
+  A('T74n the operator wake-all reaches it afterwards', pass.considered === 1 && pass.skipped === 0, JSON.stringify(pass))
+  engineN.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74o: a tick that arrives mid-lane waits instead of listing again (r8 C2)
+// fastLaneDone used to be set at lane ENTRY, so the next tick's sweep ran
+// while the lane was still awaiting the cold list and listed the corpus a
+// second time — the cost the shared snapshot exists to avoid.
+{
+  const aMapO = new Map()
+  let lists = 0
+  let releaseList = null
+  const ctxO = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapO.get(id), list: () => [...aMapO.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => { lists += 1; await new Promise(r => { releaseList = r }); return [{ header: { id: 'o-1', createdAt: 9000, title: 'o-1' }, live: false, persisted: true }] },
+        readSession: async () => ({ session: { id: 'o-1' }, inheritedEventCount: 0, events: [] }),
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapO.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxO, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxO.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const o1 = {
+    session: fakeSession('o-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(o1.session, 'log', { get() { return o1.session.__events } })
+  o1.session.__events.push(...turnLog('open'))
+  o1.model = { current: () => ({ ...o1.selection }), select(next) { o1.selection = { ...next } } }
+  o1.followup = (m) => { o1.followed.push(m); Promise.resolve().then(() => o1.session.append('turn/start', { turn: 1 })) }
+  aMapO.set('o-1', o1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineO = installConversationMode(ctxO, ctxO.logger(), () => CFG, { test: true })
+  // tick N: the lane starts and is now parked on the cold list
+  const laneRun = engineO._bootFastLane()
+  A('T74o the lane is in flight and not yet done', engineO._recovery.fastLaneDone === false && engineO._recovery.laneInFlight !== null, JSON.stringify({ done: engineO._recovery.fastLaneDone, inFlight: engineO._recovery.laneInFlight !== null }))
+  // tick N+1 arrives before the list resolves: the sweep must WAIT, not list
+  let sweepRan = false
+  const sweepRun = engineO._recoverySweep().then(() => { sweepRan = true })
+  await settle()
+  A('T74o a tick that arrives mid-lane does not start a second list', lists === 1 && !sweepRan, JSON.stringify({ lists, sweepRan }))
+  releaseList()
+  await laneRun
+  await sweepRun
+  A('T74o after the lane lands the sweep runs on the shared snapshot', lists === 1 && sweepRan && engineO._recovery.fastLaneDone === true, JSON.stringify({ lists, sweepRan, done: engineO._recovery.fastLaneDone }))
+  engineO.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
