@@ -3098,7 +3098,20 @@ A('T66 the manual batch caps itself at the configured batch size',
   const parsedC = resC.body === null ? null : JSON.parse(resC.body)
   A('T67b a CJK body over the byte cap is refused (the cap counts bytes, not characters)',
     parsedC?.ok === false && parsedC?.reason === 'body-too-long', JSON.stringify({ code: resC.code, parsedC }))
-  A('T67b an over-long body is refused and never reaches the engine',
+  // Multi-chunk body: two chunks below the cap but over it together (r15-mut
+  // M2-partial: a cap that checks only the last chunk would accept this).
+  {
+    const reqM = makeReq(), resM = makeRes()
+    run(reqM, resM, engineL, '/conversation-mode/restore-batch')
+    const big = Buffer.from(JSON.stringify({ batchSize: 1, note: 'x'.repeat(2400) }), 'utf8')
+    reqM.data(big)
+    reqM.data(big)
+    await reqM.end()
+    const parsedM = resM.body === null ? null : JSON.parse(resM.body)
+    A('T67b a body over the cap across two chunks is refused',
+      big.length < 4096 && parsedM?.ok === false && parsedM?.reason === 'body-too-long',
+      JSON.stringify({ chunk: big.length, parsedM }))
+  }  A('T67b an over-long body is refused and never reaches the engine',
     resL.code === 200 && parsedL?.ok === false && parsedL?.reason === 'body-too-long' && seen3.length === 0,
     JSON.stringify({ code: resL.code, parsedL, seen3 }))
   // a torn request still gets an answer instead of a hanging response
@@ -4092,6 +4105,16 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
     aMapH4.set('fail-error', a)
   }
+  // and a live agent for the THROW shape too: without one, dropping the
+  // `answer.error` guard is invisible (r15-mut M60).
+  {
+    const b = { session: fakeSession('fail-throw'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(b.session, 'log', { get() { return b.session.__events } })
+    b.session.__events.push(...turnLog('open'))
+    b.model = { current: () => ({ ...b.selection }), select(next) { b.selection = { ...next } } }
+    b.followup = (m) => { b.followed.push(m); Promise.resolve().then(() => b.session.append('turn/start', { turn: 1 })) }
+    aMapH4.set('fail-throw', b)
+  }
   const engineH4 = installConversationMode(ctxH4, ctxH4.logger(), () => CFG, { test: true })
   await engineH4._bootFastLane()
   A('T74h a conversation the lane could not resolve is NOT claimed', engineH4._recovery.bootRevived.size === 0, JSON.stringify([...engineH4._recovery.bootRevived]))
@@ -4960,6 +4983,51 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     t2.selection.model === 'backup' && resumedT2.length === 1 && resumedT2[0].id === 't2-1' && resumedT2[0].ref.revision === 7,
     JSON.stringify({ model: t2.selection.model, resumed: resumedT2, followed: t2.followed.length }))
   engineT2.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74r-e: dispose during the plan-reset await inside handleFailure (r16 S1)
+// handleFailure parked after `await nextResetAt(...)` even when a dispose had
+// landed during that await, and armWake then nudged live sessions on a retired
+// engine. Same class as T74r-c, another door.
+{
+  const aMapRe = new Map()
+  let releaseRe = null
+  const followedRe = []
+  const ctxRe = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapRe.get(id), list: () => [...aMapRe.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => { await new Promise(r => { releaseRe = r }); return { codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } } } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxRe, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxRe.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const re1 = {
+    session: fakeSession('re-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: followedRe, status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(re1.session, 'log', { get() { return re1.session.__events } })
+  re1.model = { current: () => ({ ...re1.selection }), select(next) { re1.selection = { ...next } } }
+  re1.followup = (m) => { followedRe.push(m) }
+  aMapRe.set('re-1', re1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeStrategy: 'pause', conversationModeBootFastLane: false, conversationModeReviveWindowMin: 720 })
+  const engineRe = installConversationMode(ctxRe, ctxRe.logger(), () => CFG, { test: true })
+  const failRun = engineRe.handleFailure('re-1', { code: 'QUOTA', message: 'plan exhausted' })
+  await settle()
+  engineRe.dispose()
+  releaseRe?.()
+  await failRun
+  await settle()
+  A('T74r-e a dispose during the reset-time await leaves nothing parked',
+    engineRe._waiting.size === 0 && followedRe.length === 0,
+    JSON.stringify({ waiting: [...engineRe._waiting.keys()], followed: followedRe.length }))
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
