@@ -647,6 +647,155 @@ function sectionListenersDrained(client) {
     /sectionListeners\.forEach\(function \(fn\) \{[\s\S]{0,120}?fn\(\)/.test(client)
       && !sectionListenersDrained(client),
     'persistent subscribers invoked')
+
+  A('commitField keeps the whole form (profiles/active must survive a toggle)',
+    // r2 S1: commitField returned only {lane,enabled,mode}; the schedule chips
+    // read form.profiles on the next render and the section crashed. The fix is
+    // Object.assign({}, prev, ...); this runs the real reducer so a regression
+    // back to three fields turns red instead of taking the page down.
+    (() => {
+      const at = client.indexOf('function commitField(key, value) {')
+      if (at < 0) return false
+      const open = client.indexOf('{', at)
+      let depth = 0, end = -1
+      for (let i = open; i < client.length; i += 1) {
+        if (client[i] === '{') depth += 1
+        else if (client[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+      }
+      const body = client.slice(open + 1, end)
+      const attempt = (key, value, form, refused) => {
+        const state = { out: form, notices: [] }
+        const run = new Function('key', 'value', 'form', 'setForm', 'setNotice', 'cmT', 'cmWrite', body)
+        run(key, value, form,
+          (fn) => { state.out = fn(state.out) },
+          (n) => { state.notices.push(n) },
+          (a, b, c) => c,
+          // a real cmWrite answers asynchronously; the refused branch rolls the
+          // form back INSIDE .then, which must run before we look at state.out
+          () => ({ then: (fn) => { fn({ ok: !refused }); return { catch() {} } } }))
+        return state
+      }
+      const base = { lane: ['a/b'], enabled: true, mode: 'fallback', profiles: [{ name: 'p', windows: ['00:00-23:59'], lane: ['a/b'] }], active: 0 }
+      const afterEnabled = attempt('conversationModeEnabled', false, base, false).out
+      const afterMode = attempt('conversationModeStrategy', 'pause', base, false).out
+      const kept = (f) => f !== undefined && f.profiles.length === 1 && f.active === 0 && Array.isArray(f.lane)
+      const okToggle = afterEnabled.enabled === false && afterEnabled.mode === 'fallback' && kept(afterEnabled)
+        && afterMode.mode === 'pause' && afterMode.enabled === true && kept(afterMode)
+      // r5 GE-3: when the Host REFUSES the write, the switch must roll back —
+      // otherwise the page shows a state that was never saved.
+      const refused = attempt('conversationModeEnabled', false, base, true)
+      const rolledBack = refused.out.enabled === true && kept(refused.out) && refused.notices.some(n => n.warn === true)
+      return okToggle && rolledBack
+    })(),
+    'commitField preserves profiles/active')
+
+  A('a schedule with no route is refused at the single write point (the delete key path)',
+    // The dialog checks this; the lane list's delete key reaches commitProfiles
+    // without the dialog. The guard has to live at the write itself. The real
+    // function body is cut out of the client and run against recording fakes.
+    (() => {
+      const at = client.indexOf('function commitProfiles(next) {')
+      if (at < 0) return false
+      const open = client.indexOf('{', at)
+      let depth = 0, end = -1
+      for (let i = open; i < client.length; i += 1) {
+        if (client[i] === '{') depth += 1
+        else if (client[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+      }
+      const body = client.slice(open + 1, end)
+      const attempt = (list) => {
+        const state = { writes: 0, notices: [], form: { lane: [], enabled: true, mode: 'fallback', profiles: [], active: -1 } }
+        const run = new Function('next', 'setForm', 'setNotice', 'cmWrite', 'cmT', 'form', body)
+        run(list,
+          (fn) => { state.form = fn(state.form) },
+          (n) => { state.notices.push(n) },
+          () => { state.writes += 1; return Promise.resolve({ ok: true }) },
+          (a, b, c) => c, state.form)
+        return state
+      }
+      const hollow = attempt([{ name: 'peak', windows: ['09:00-18:00'], lane: [] }])
+      const solid = attempt([{ name: 'peak', windows: ['09:00-18:00'], lane: ['a/b'] }])
+      return hollow.writes === 0 && hollow.notices.length === 1 && hollow.notices[0].warn === true
+        && solid.writes === 1 && solid.form.profiles.length === 1
+    })(),
+    'hollow refused at commit; solid written')
+
+  // r4 S3-3: the device mirror must not shadow the Host forever. The read is
+  // gated by an age, and the refusal stamps that age. (Client state that only
+  // a React closure can run, so this is a source pin, as the body declares.)
+  A('the device mirror of the schedules expires instead of shadowing the Host forever',
+    /cmProfilesLocalOnly && Date\.now\(\) - cmProfilesLocalOnlyAt < CM_MIRROR_TTL_MS/.test(client)
+      && /cmProfilesLocalOnly = true;\s*\n\s*cmProfilesLocalOnlyAt = Date\.now\(\);/.test(client)
+      && /CM_MIRROR_TTL_MS = 10 \* 60 \* 1000/.test(client),
+    'mirror read is age-gated and the refusal stamps it')
+  A('a new schedule is appended LAST (the engine resolves later-first)',
+    (() => {
+      const append = globalThis.__mfxCmAppendSchedule
+      if (typeof append !== 'function') return false
+      const base = [{ name: 'a', windows: ['00:00-23:59'], lane: ['x/y'] }, { name: 'b', windows: ['00:00-23:59'], lane: ['x/y'] }]
+      const next = append(base, { name: 'c', windows: ['00:00-23:59'], lane: ['x/y'] }, -1)
+      const edited = append(base, { name: 'b2', windows: [], lane: [] }, 1)
+      return next.length === 3 && next[2].name === 'c' && next[1].name === 'b'
+        && edited[1].name === 'b2' && edited[0].name === 'a' && edited.length === 2
+        && base.length === 2 // the input list is never mutated
+    })(),
+    'append keeps later-first; edit keeps its place')
+
+  A('a schedule chip switches the editor instead of opening its form',
+    // Clicking a chip used to jump straight into the edit dialog, so there was
+    // no way to simply point the lane list at another schedule.
+    /onClick: function \(\) \{ selectProfile\(index\); \}/.test(client)
+      && /function selectProfile\(index\)/.test(client)
+      && /id: \"mfx-cm-profile-edit\"/.test(client)
+      && /onClick: function \(\) \{ openDraft\(form\.active\); \}/.test(client),
+    'chip selects, edit is separate')
+  A('an in-flight schedule write is not painted over by the namespace poll',
+    // The poll runs every few seconds; without the pending slot it reads the
+    // pre-write list and repaints it, which shows up as schedules flickering.
+    /var cmProfilesPending = null/.test(client)
+      && /if \(cmProfilesPending !== null && Date\.now\(\) - cmProfilesPending\.at < 15000\)/.test(client)
+      && /cmProfilesPending = \{ value: encoded, parsed: next, at: Date\.now\(\) \}/.test(client)
+      && /hostProfiles === cmProfilesPending\.value/.test(client),
+    'pending write wins over the poll')
+  A('a schedule that could never match is refused instead of saved',
+    /if \(windows\.length === 0\) \{/.test(client)
+      && /至少需要一个有效时段/.test(client),
+    'refuse a windowless schedule')
+
+  A('the schedule editor keeps its actions inside the dialog panel',
+    // The dialog is built panel-first, then handed to the portal. An earlier
+    // version lost a paren, the panel closed early and Save/Cancel painted on
+    // top of the page behind it. This pins the order that makes that impossible:
+    // every control is inside `panel` before the portal is even called.
+    (() => {
+      const panelAt = client.indexOf('var panel = h(\"div\", {')
+      const saveAt = client.indexOf('id: \"mfx-cm-profile-save\"')
+      const portalAt = client.indexOf('return createPortalFn(')
+      return panelAt > 0 && saveAt > panelAt && portalAt > saveAt
+    })(),
+    'dialog actions outside the panel')
+
+  A('no state declaration is swallowed by a line comment',
+    // A `//` comment and a `var ... = React.useState(` merged onto one line
+    // compiles fine and then throws `X is not defined` at render, which is a
+    // blank settings page rather than a failed gate. Cheap, exact invariant.
+    !/\/\/[^\n]*\bvar [A-Za-z_$][A-Za-z0-9_$]* = React\.useState/.test(client),
+    'comment swallowed a declaration')
+
+  A('the lane handle is a drawn 2x3 dot matrix, not a font glyph',
+    // The lane list is plugin-owned UI: there is no Host icon for it, and a
+    // braille character renders differently per font stack. The handle must
+    // stay a real 2-column x 3-row grid of dots.
+    /function MfxDotHandle\(/.test(client)
+      && /gridTemplateColumns: "repeat\(2, "/.test(client)
+      && /gridTemplateRows: "repeat\(3, "/.test(client)
+      && /h\(MfxDotHandle, \{ size: 12 \}\)/.test(client)
+      // Neither the host drag icon nor the braille glyph may come back as the
+      // handle. The icon name still appears in the kit's resolve table, which is
+      // why this checks the old CALL SITE rather than the bare identifier.
+      && !/Draggable === null/.test(client),
+    'drawn 2x3 dot handle')
+
   A('the sync hook compares instead of repainting unconditionally',
     /var sameLane = lane\.length === prev\.lane\.length/.test(client)
       && /if \(sameLane && enabled === prev\.enabled && mode === prev\.mode\) return prev;/.test(client),
@@ -723,10 +872,17 @@ function sectionListenersDrained(client) {
     /待恢复 " \+ recovery\.pending/.test(client)
       && /已唤醒 " \+ recovery\.materialized \+ "/.test(client),
     'counts rendered')
-  A('the state poll is torn down with the page',
-    /var timer = setInterval\(read, CM_STATE_MS\)/.test(client)
-      && /clearInterval\(timer\)/.test(client),
-    'poll cleanup')
+  A('the state poll is torn down with the page, and idles while hidden',
+    // The cadence is a self-scheduling timeout rather than a fixed interval,
+    // so a hidden tab can stop talking to the Host entirely and a visible one
+    // resumes at once. Both halves are pinned: the teardown must clear the
+    // timer, and a hidden document must not be polled.
+    /var timer = null/.test(client)
+      && /clearTimeout\(timer\)/.test(client)
+      && /if \(!document\.hidden\) read\(\)/.test(client)
+      && /CM_STATE_HIDDEN_MS/.test(client)
+      && /addEventListener\("visibilitychange", onVisible\)/.test(client),
+    'poll cleanup and idle cadence')
 }
 
 if (failures > 0) {

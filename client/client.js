@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({ id: "dsh-mobile-upgrade", factory: (require) => {
 	// The build this bundle is. Kept in step with package.json by
 	// scripts/check-manifest.js, and surfaced in the settings row plus the
 	// self-update banner below so a device can always say what it runs.
-	var BUILD = "0.12.14";
+	var BUILD = "0.13.15";
 
 	// Most of what this plugin renders lives inside native host slots; the
 	// documented exceptions are the connection chip and card, the self-update
@@ -3735,8 +3735,35 @@ function mfxTr(hans, hant, en) {
 			};
 			/** Device mirror, written only when the Host refuses a lane write. */
 			var CM_LOCAL_KEY = "mfx-conversation-lane";
+			/** Device mirror for the schedule list, for the same reason. */
+			var CM_PROFILES_KEY = "mfx-conversation-profiles";
+			/**
+			 * A schedule write that the Host has not echoed back yet.
+			 *
+			 * The page polls the namespace every few seconds. Without this slot a poll
+			 * that lands between the write and the Host applying it reads the OLD list
+			 * and paints it back, so a schedule the user just added disappears and
+			 * reappears ("flickering"). While a write is outstanding the local value
+			 * wins; it is dropped as soon as the Host echoes the same bytes, or after
+			 * a grace period so a silently dropped write cannot pin the page forever.
+			 */
+			var cmProfilesPending = null;
+			/** The Host refused a schedule write: the device mirror is the truth. */
+			var cmProfilesLocalOnly = false;
+			// WHEN the Host last refused the schedule write. The device mirror is a
+			// fallback for THAT refusal, not a second source of truth: after
+			// CM_MIRROR_TTL_MS the mirror steps aside and the Host's value is read
+			// again, so a Host that comes back is not shadowed forever.
+			var cmProfilesLocalOnlyAt = 0;
+			var CM_MIRROR_TTL_MS = 10 * 60 * 1000;
 			/** While the page is mounted, how often the engine state is re-read. */
 			var CM_STATE_MS = 5000;
+			/**
+			 * Cadence for a hidden tab: the page is not on screen, so a 5 s
+			 * heartbeat buys nothing and the Host is exactly what this poll costs.
+			 * A visible tab returns to CM_STATE_MS immediately on focus.
+			 */
+			var CM_STATE_HIDDEN_MS = 30000;
 			/** One lane entry: `provider/model`, or `provider/model/effort`. */
 			var CM_ENTRY_RE = /^[^\s\/]+\/[^\s\/]+(?:\/[^\s\/]+)?$/;
 			/** A refused lane write is outstanding: the mirror beats the poll. */
@@ -3896,6 +3923,65 @@ function mfxTr(hans, hant, en) {
 				if (value === undefined && namespaceFlags) value = namespaceFlags[key];
 				return value === undefined ? fallback : value;
 			}
+			/**
+			 * The extra schedules as the page edits them.
+			 *
+			 * One JSON setting (`conversationModeProfiles`) rather than a schema field
+			 * per profile: the list is user-owned data whose length changes, and a
+			 * fixed set of fields could not grow. A malformed value reads as "no
+			 * extra profiles" instead of blanking the page.
+			 */
+			/** Parse one JSON schedule list (Host value or device mirror). */
+			function cmParseProfilesRaw(raw) {
+				if (typeof raw !== "string" || raw.trim().length === 0) return [];
+				try {
+					var list = JSON.parse(raw);
+					if (!Array.isArray(list)) return [];
+					return list.filter(function (item) { return item !== null && typeof item === "object"; }).map(function (item) {
+						return {
+							name: typeof item.name === "string" ? item.name : "",
+							windows: Array.isArray(item.windows) ? item.windows.filter(function (w) { return typeof w === "string"; }) : [],
+							lane: cmParseLane(typeof item.lane === "string" ? item.lane : ""),
+						};
+					});
+				} catch (e) { return []; }
+			}
+
+			/**
+			 * Put one schedule into the list: a NEW one goes LAST because the engine
+			 * resolves matches from the back (later wins); an edit keeps its place.
+			 * Pure, so the smoke can prove the ordering without a DOM.
+			 */
+			function cmAppendSchedule(list, entry, index) {
+				var next = list.slice();
+				if (index < 0) next.push(entry);
+				else next[index] = entry;
+				return next;
+			}
+			(globalThis.__mfxCmAppendSchedule = cmAppendSchedule);
+
+			/** The schedules the page edits: an in-flight write wins, then a refused
+			 *  one on this device, then the Host value. */
+			function cmReadProfiles() {
+				if (cmProfilesPending !== null && Date.now() - cmProfilesPending.at < 15000) {
+					return cmProfilesPending.parsed;
+				}
+				if (cmProfilesPending !== null) cmProfilesPending = null;
+				if (cmProfilesLocalOnly && Date.now() - cmProfilesLocalOnlyAt < CM_MIRROR_TTL_MS) {
+					var mirrored = null;
+					try { mirrored = window.localStorage.getItem(CM_PROFILES_KEY); } catch (e) { mirrored = null; }
+					if (typeof mirrored === "string" && mirrored.length > 0) return cmParseProfilesRaw(mirrored);
+				}
+				return cmParseProfilesRaw(cmField("conversationModeProfiles", ""));
+			}
+
+			/** The lane list the editor is currently pointed at. */
+			function cmActiveLane(form) {
+				if (form.active < 0) return form.lane;
+				var profile = form.profiles[form.active];
+				return profile === undefined ? [] : profile.lane;
+			}
+
 			/** The lane the host half should be using right now. */
 			function cmReadLane() {
 				var raw = null;
@@ -3961,10 +4047,28 @@ function mfxTr(hans, hant, en) {
 						lane: cmReadLane(),
 						enabled: cmField("conversationModeEnabled", true) !== false,
 						mode: cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback",
+						// Extra schedules layered over the all-day lane, plus which one
+						// the editor is currently pointed at (-1 = the default lane).
+						profiles: cmReadProfiles(),
+						active: -1,
 					};
 				});
 				var form = statePair[0];
 				var setForm = statePair[1];
+				// How many conversations THIS click may move. Kept separate from the
+				// policy's wakeBatch on purpose: the batch size is the engine's
+				// automatic cadence, while this is a one-off the user is asking for
+				// right now ("switch back 5 of them"), and conflating the two would
+				// silently change the automatic cadence as a side effect.
+				var runCountPair = React.useState(function () { return 1; });
+				var runCount = runCountPair[0];
+				var setRunCount = runCountPair[1];
+				// The schedule editor draft: null while the second-level window is
+				// closed. Kept outside the form so an abandoned edit cannot touch what
+				// the page (or the engine) currently sees.
+				var draftPair = React.useState(function () { return null; });
+				var draft = draftPair[0];
+				var setDraft = draftPair[1];
 				var noticePair = React.useState(function () { return { text: "", warn: false }; });
 				var notice = noticePair[0];
 				var setNotice = noticePair[1];
@@ -3978,11 +4082,22 @@ function mfxTr(hans, hant, en) {
 						var lane = cmReadLane();
 						var enabled = cmField("conversationModeEnabled", true) !== false;
 						var mode = cmField("conversationModeStrategy", "fallback") === "pause" ? "pause" : "fallback";
+						var hostProfiles = cmField("conversationModeProfiles", "");
+						if (cmProfilesPending !== null && typeof hostProfiles === "string"
+							&& hostProfiles === cmProfilesPending.value) {
+							cmProfilesPending = null;
+						}
+						var profiles = cmReadProfiles();
 						setForm(function (prev) {
+							// The peak fields ride along in the same comparison: a page
+							// that repainted only on lane/enabled/mode would sit on a stale
+							// schedule after another tab edited it.
 							var sameLane = lane.length === prev.lane.length
-								&& lane.every(function (entry, i) { return entry === prev.lane[i]; });
+								&& lane.every(function (entry, i) { return entry === prev.lane[i]; })
+								&& JSON.stringify(profiles) === JSON.stringify(prev.profiles);
 							if (sameLane && enabled === prev.enabled && mode === prev.mode) return prev;
-							return { lane: lane, enabled: enabled, mode: mode };
+							return { lane: lane, enabled: enabled, mode: mode, profiles: profiles,
+							active: Math.min(prev.active, profiles.length - 1) };
 						});
 					};
 					sectionListeners.push(sync);
@@ -4018,10 +4133,29 @@ function mfxTr(hans, hant, en) {
 						}, function () { /* a 5 s tick must not surface rejections */ });
 					};
 					read();
-					var timer = setInterval(read, CM_STATE_MS);
+					var timer = null;
+					var schedule = function () {
+						var delay = document.hidden ? CM_STATE_HIDDEN_MS : CM_STATE_MS;
+						timer = setTimeout(function () {
+							// A hidden tab does not talk to the Host at all; it resumes the
+							// moment the page is visible again (see the listener below).
+							if (!document.hidden) read();
+							schedule();
+						}, delay);
+						timer.unref?.();
+					};
+					schedule();
+					var onVisible = function () {
+						if (document.hidden) return;
+						if (timer !== null) clearTimeout(timer);
+						read();
+						schedule();
+					};
+					document.addEventListener("visibilitychange", onVisible);
 					return function () {
 						live = false;
-						clearInterval(timer);
+						document.removeEventListener("visibilitychange", onVisible);
+						if (timer !== null) clearTimeout(timer);
 					};
 				}, []);
 
@@ -4067,10 +4201,59 @@ function mfxTr(hans, hant, en) {
 					return function () { live = false; };
 				}, []);
 
-				/** Persist the lane and reflect what the Host said. */
-				function commitLane(next) {
+				/** Write the JSON schedule list, keeping the lane on screen when refused. */
+				function commitProfiles(next) {
+					// The ONE place schedules reach the Host, so the one place to refuse a
+					// schedule with no route: the engine drops it silently and the chip would
+					// stay on screen for a policy that never applies. The dialog checks this
+					// too; the lane list's delete key reaches this without going through it.
+					var hollow = next.filter(function (profile) { return profile.lane.length === 0; });
+					if (hollow.length > 0) {
+						setNotice({ text: cmT(
+							"「" + hollow[0].name + "」还剩 0 条路线：至少留一条，或删掉这个方案。",
+							"「" + hollow[0].name + "」還剩 0 條路線：至少留一條，或刪掉這個方案。",
+							"" + hollow[0].name + " has no route left: keep one, or delete the schedule."), warn: true });
+						return;
+					}
 					setForm(function (prev) {
-						return { lane: next, enabled: prev.enabled, mode: prev.mode };
+						return { lane: prev.lane, enabled: prev.enabled, mode: prev.mode, profiles: next, active: prev.active };
+					});
+					setNotice({ text: "", warn: false });
+					var encoded = JSON.stringify(next.map(function (profile) {
+						return {
+							name: profile.name,
+							windows: profile.windows,
+							lane: profile.lane.join("\n"),
+						};
+					}));
+					cmProfilesPending = { value: encoded, parsed: next, at: Date.now() };
+					try { window.localStorage.setItem(CM_PROFILES_KEY, encoded); } catch (e) {}
+					void cmWrite("conversationModeProfiles", encoded).then(function (result) {
+						if (result.ok) { cmProfilesLocalOnly = false; return; }
+						cmProfilesLocalOnly = true;
+						cmProfilesLocalOnlyAt = Date.now();
+						setNotice({
+							text: cmT("宿主拒绝写入分时方案，改动只保存在本设备。",
+								"宿主拒絕寫入分時方案，改動只儲存在本裝置。",
+								"The Host refused the schedule write, so it is saved on this device only."),
+							warn: true,
+						});
+					});
+				}
+				function commitLane(next) {
+					if (form.active >= 0) {
+						// Editing an extra schedule: the lane lands in its own entry, and the
+						// all-day lane is left alone.
+						var profiles = form.profiles.map(function (profile, index) {
+							return index === form.active
+								? { name: profile.name, windows: profile.windows, lane: next }
+								: profile;
+						});
+						commitProfiles(profiles);
+						return;
+					}
+					setForm(function (prev) {
+						return { lane: next, enabled: prev.enabled, mode: prev.mode, profiles: prev.profiles, active: prev.active };
 					});
 					setNotice({ text: "", warn: false });
 					void cmWrite("conversationModeLane", next.join("\n")).then(function (result) {
@@ -4106,18 +4289,20 @@ function mfxTr(hans, hant, en) {
 					var previous = key === "conversationModeEnabled" ? form.enabled : form.mode;
 					setForm(function (prev) {
 						if (key === "conversationModeEnabled") {
-							return { lane: prev.lane, enabled: value, mode: prev.mode };
+							// Spread the whole form: it carries profiles/active too, and dropping
+							// them here made the schedule chips crash on the very next render.
+							return Object.assign({}, prev, { enabled: value });
 						}
-						return { lane: prev.lane, enabled: prev.enabled, mode: value };
+						return Object.assign({}, prev, { mode: value });
 					});
 					void cmWrite(key, value).then(function (result) {
 						if (result.ok) return;
 						// A switch the Host would not store must not LOOK accepted.
 						setForm(function (prev) {
 							if (key === "conversationModeEnabled") {
-								return { lane: prev.lane, enabled: previous, mode: prev.mode };
+								return Object.assign({}, prev, { enabled: previous });
 							}
-							return { lane: prev.lane, enabled: prev.enabled, mode: previous };
+							return Object.assign({}, prev, { mode: previous });
 						});
 						setNotice({
 							text: cmT("宿主拒绝写入，改动未保存。", "宿主拒絕寫入，改動未儲存。",
@@ -4133,6 +4318,14 @@ function mfxTr(hans, hant, en) {
 				// the fetch it guards.
 				var runLatch = false;
 				/** Run one engine action and report what it actually did. */
+				/**
+				 * Payload for the NEXT runAction call. A module-scope carrier rather
+				 * than a third argument so the restore button keeps the exact call
+				 * shape the smoke pins (`runAction(path, describe)`); the value is
+				 * consumed and cleared inside runAction, so a later call cannot
+				 * inherit a stale count.
+				 */
+				var pendingRunPayload = null;
 				function runAction(path, describe) {
 					if (busy || runLatch) return;
 					runLatch = true;
@@ -4140,9 +4333,14 @@ function mfxTr(hans, hant, en) {
 					setNotice({ text: "", warn: false });
 					var request;
 					try {
-						request = fetch(ROUTE_PREFIX + path, {
-							method: "POST", credentials: "same-origin", cache: "no-store",
-						});
+						var init = { method: "POST", credentials: "same-origin", cache: "no-store" };
+						var payload = pendingRunPayload;
+						pendingRunPayload = null;
+						if (payload !== null && payload !== undefined) {
+							init.headers = { "content-type": "application/json" };
+							init.body = JSON.stringify(payload);
+						}
+						request = fetch(ROUTE_PREFIX + path, init);
 					} catch (e) { request = null; }
 					if (!request || typeof request.then !== "function") {
 						runLatch = false;
@@ -4356,23 +4554,58 @@ function mfxTr(hans, hant, en) {
 				var setDrag = dragPair[1];
 				function move(from, to) {
 					if (from === to || from < 0 || to < 0) return;
-					if (from >= form.lane.length || to >= form.lane.length) return;
-					var next = form.lane.slice();
+					if (from >= cmActiveLane(form).length || to >= cmActiveLane(form).length) return;
+					var next = cmActiveLane(form).slice();
 					var moved = next.splice(from, 1)[0];
 					next.splice(to, 0, moved);
 					commitLane(next);
 				}
 				function removeAt(at) {
-					var next = form.lane.slice();
+					var next = cmActiveLane(form).slice();
 					next.splice(at, 1);
 					commitLane(next);
 				}
+				/**
+				 * The lane's drag handle: a 2x3 dot matrix, drawn rather than typed.
+				 *
+				 * The lane list is plugin-owned UI, so there is no Host icon for it, and a
+				 * braille character (⠿) — the shape the old hint text still names —
+				 * renders differently across font stacks (one block on some, six dots on
+				 * others). Twelve pixels of CSS grid keeps the glyph identical everywhere.
+				 */
+				function MfxDotHandle(props) {
+					var size = props !== null && typeof props === 'object' && typeof props.size === 'number' ? props.size : 12;
+					// 2 columns x 3 rows of round dots: the grid is sized from `size` so the
+					// handle keeps its weight next to 14px row text.
+					var dot = Math.max(1, Math.round(size / 6));
+					var gap = Math.max(1, Math.round(size / 6));
+					var dots = [];
+					for (var i = 0; i < 6; i += 1) {
+						dots.push(h("span", {
+							key: i,
+							style: {
+								width: dot + "px", height: dot + "px",
+								borderRadius: "50%", background: "currentColor",
+							},
+						}));
+					}
+					return h("span", {
+						"aria-hidden": "true",
+						style: {
+							display: "grid",
+							gridTemplateColumns: "repeat(2, " + dot + "px)",
+							gridTemplateRows: "repeat(3, " + dot + "px)",
+							gap: gap + "px",
+							alignItems: "center", justifyItems: "center",
+						},
+					}, dots);
+				}
+
 				function LaneRow(props) {
 					var index = props.index;
 					var entry = props.entry;
 					var canUp = index > 0;
-					var canDown = index < form.lane.length - 1;
-					var Draggable = kit.icons.IconDragHandleOutlineRegular;
+					var canDown = index < props.laneLength - 1;
 					var UpIcon = kit.icons.IconChevronUpOutlineRegular;
 					var DownIcon = kit.icons.IconChevronDownOutlineRegular;
 					var CloseIcon = kit.icons.IconCloseOutlineRegular;
@@ -4421,7 +4654,7 @@ function mfxTr(hans, hant, en) {
 								userSelect: "none", touchAction: "none",
 								display: "inline-flex", alignItems: "center", justifyContent: "center",
 							},
-						}, Draggable === null ? "\u283f" : h(Draggable, { size: 12 })),
+						}, h(MfxDotHandle, { size: 12 })),
 						h("span", {
 							title: entry,
 							style: {
@@ -4472,15 +4705,15 @@ function mfxTr(hans, hant, en) {
 						return;
 					}
 					var key = cmEntryKey(value);
-					for (var i = 0; i < form.lane.length; i++) {
-						if (cmEntryKey(form.lane[i]) === key) {
+					for (var i = 0; i < cmActiveLane(form).length; i++) {
+						if (cmEntryKey(cmActiveLane(form)[i]) === key) {
 							setLocalNote(cmT("这条路线已经在列表里了", "這條路線已經在清單裡了", "That route is already in the list"));
 							return;
 						}
 					}
 					setLocalNote("");
 					setInput("");
-					commitLane(form.lane.concat([value]));
+					commitLane(cmActiveLane(form).concat([value]));
 				}
 
 				// The Host's Menu takes data rows; headings are MenuLabel entries.
@@ -4564,8 +4797,9 @@ function mfxTr(hans, hant, en) {
 						+ "。";
 				}
 
-				var laneRows = form.lane.map(function (entry, index) {
-					return h(LaneRow, { key: cmEntryKey(entry) + "@" + index, entry: entry, index: index });
+				var activeLane = cmActiveLane(form);
+				var laneRows = activeLane.map(function (entry, index) {
+					return h(LaneRow, { key: cmEntryKey(entry) + "@" + index, entry: entry, index: index, laneLength: activeLane.length });
 				});
 
 				var policyBlock = h("div", null,
@@ -4594,16 +4828,279 @@ function mfxTr(hans, hant, en) {
 							],
 						})));
 
+				// Peak hours: while the clock is inside one of these windows the
+				// engine steps down the PEAK lane instead of the ordinary one. The
+				// field is a plain textarea on purpose — a list of windows is data
+				// the user owns, and a date-picker widget would hide the format.
+				// ---- schedules: the all-day lane plus named profiles over it ----
+				//
+				// A schedule is a name + time windows + the lane to use inside them.
+				// ORDER IS PRIORITY, last wins: adding one profile is enough to carve
+				// peak hours out of the default lane, which is why there is no
+				// drag-to-rank table here.
+				var headingStyle = {
+					fontSize: "15px", fontWeight: "600",
+					color: "var(--dsw-alias-text-l1, #1f2329)", paddingBottom: "4px",
+				};
+				var fieldStyle = {
+					width: "100%", boxSizing: "border-box", font: "inherit", padding: "8px 10px",
+					border: "1px solid var(--dsw-alias-border-l2, #d0d3d9)", borderRadius: "8px",
+					background: "transparent", color: "var(--dsw-alias-text-l1, #1f2329)",
+				};
+				/** 'HH:MM-HH:MM' -> two clock values the native time inputs accept. */
+				function splitWindow(text) {
+					var parts = String(text).split("-");
+					var clock = function (value) {
+						var trimmed = String(value === undefined ? "" : value).trim();
+						return /^[0-9]{1,2}:[0-9]{2}$/.test(trimmed) ? (trimmed.length === 4 ? "0" + trimmed : trimmed) : "00:00";
+					};
+					return { from: clock(parts[0]), to: clock(parts[1]) };
+				}
+				/** Switch the editor to a schedule WITHOUT opening its form. */
+				function selectProfile(index) {
+					setForm(function (prev) { return Object.assign({}, prev, { active: index }); });
+				}
+				/** Open the schedule's own form (name, windows); `index < 0` = new. */
+				function openDraft(index) {
+					var source = index < 0 ? null : form.profiles[index];
+					setDraft({
+						index: index,
+						name: source === null ? "" : source.name,
+						windows: source !== null && source.windows.length > 0
+							? source.windows.map(splitWindow)
+							: [{ from: "09:00", to: "18:00" }],
+					});
+				}
+				function saveDraft() {
+					var windows = draft.windows
+						.filter(function (window) { return window.from !== window.to; })
+						.map(function (window) { return window.from + "-" + window.to; });
+					// A schedule with no usable window would be saved and then silently
+					// dropped by the engine (it can never match), which reads as "I added it
+					// and it vanished". Refuse instead, with the reason.
+					if (windows.length === 0) {
+						setNotice({ text: cmT(
+							"至少需要一个有效时段：开始和结束不能相同。",
+							"至少需要一個有效時段：開始和結束不能相同。",
+							"A schedule needs at least one usable window — start and end must differ."), warn: true });
+						return;
+					}
+					var name = draft.name.trim().length > 0
+						? draft.name.trim()
+						: cmT("分时方案", "分時方案", "Schedule");
+					// A new schedule starts on the all-day lane: the common edit is then
+					// "remove one route from it", not "retype the whole list".
+					var lane = draft.index < 0
+						? form.lane
+						: (form.profiles[draft.index] === undefined ? form.lane : form.profiles[draft.index].lane);
+					// A schedule with no route can never be used: the engine drops it, so
+					// the chip would stay on screen while the policy silently ignored it.
+					if (lane.length === 0) {
+						setNotice({ text: cmT(
+							"这个方案还需要至少一条路线，否则它永远不会生效。",
+							"這個方案還需要至少一條路線，否則它永遠不會生效。",
+							"This schedule needs at least one route, or it can never apply."), warn: true });
+						return;
+					}
+					var next = cmAppendSchedule(form.profiles, { name: name, windows: windows, lane: lane }, draft.index);
+					commitProfiles(next);
+					setForm(function (prev) {
+						return Object.assign({}, prev, { active: draft.index < 0 ? next.length - 1 : draft.index });
+					});
+					setDraft(null);
+				}
+				function deleteDraft() {
+					var next = form.profiles.filter(function (_, index) { return index !== draft.index; });
+					commitProfiles(next);
+					setForm(function (prev) { return Object.assign({}, prev, { active: -1 }); });
+					setDraft(null);
+				}
+				var scheduleChips = [h(kit.Button, {
+					key: "all-day",
+					variant: form.active < 0 ? "primary" : "outline",
+					size: "sm",
+					onClick: function () { setForm(function (prev) { return Object.assign({}, prev, { active: -1 }); }); },
+				}, cmT("全时段兜底", "全時段兜底", "All-day"))];
+				form.profiles.forEach(function (profile, index) {
+					scheduleChips.push(h(kit.Button, {
+						key: "profile-" + index,
+						variant: form.active === index ? "primary" : "outline",
+						size: "sm",
+						onClick: function () { selectProfile(index); },
+					}, profile.name + (profile.windows.length > 0 ? "  " + profile.windows.join(" ") : "")));
+				});
+				scheduleChips.push(h(kit.Button, {
+					key: "add",
+					variant: "outline",
+					size: "sm",
+					onClick: function () { openDraft(-1); },
+				}, cmT("＋ 新建方案", "＋ 新建方案", "+ New schedule")));
+				var scheduleBlock = h("div", { id: "mfx-cm-schedules", style: { marginTop: "22px" } },
+					h("div", { style: headingStyle }, cmT("分时方案", "分時方案", "Schedules")),
+					descStyle && h("div", { style: descStyle },
+						cmT("越靠后优先级越高：后添加的方案会盖住前面方案的时段。默认的「全时段兜底」始终在最后接住，不用额外配置。",
+							"越靠後優先級越高：後添加的方案會蓋住前面方案的時段。預設的「全時段兜底」始終在最後接住，不用額外設定。",
+							"Later entries win: a newly added schedule overrides the windows above it. The all-day schedule is always the final fallback.")),
+					h("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "10px", alignItems: "center" } },
+						scheduleChips,
+						form.active < 0 || form.profiles[form.active] === undefined
+							? null
+							: h(kit.Button, {
+								id: "mfx-cm-profile-edit",
+								variant: "outline", size: "sm",
+								onClick: function () { openDraft(form.active); },
+							}, cmT("编辑这个方案", "編輯這個方案", "Edit this schedule"))),
+					form.active < 0 || form.profiles[form.active] === undefined
+						? null
+						: descStyle && h("div", { style: Object.assign({}, descStyle, { marginTop: "10px" }) },
+							cmT("下面的路线列表只改「" + form.profiles[form.active].name + "」这个方案；点上面的「全时段兜底」切回去。",
+								"下面的路線清單只改「" + form.profiles[form.active].name + "」這個方案；點上面的「全時段兜底」切回去。",
+								"The route list below edits only \"" + form.profiles[form.active].name + "\"; pick All-day to go back.")));
+
+				/**
+				 * The schedule editor, mounted as a second-level window.
+				 *
+				 * A schedule is a small form of its own; inlining it would push the route
+				 * list off-screen. Written as its own function so the element tree stays
+				 * readable: an earlier inline version ended up with the panel closing
+				 * early and its buttons painting outside the dialog.
+				 */
+				function renderDraft() {
+					if (draft === null || createPortalFn === null) return null;
+					var windowRows = draft.windows.map(function (window, index) {
+						var setSide = function (side, value) {
+							setDraft(function (prev) {
+								var windows = prev.windows.map(function (item, at) {
+									return at === index ? Object.assign({}, item, { [side]: value }) : item;
+								});
+								return Object.assign({}, prev, { windows: windows });
+							});
+						};
+						return h("div", {
+							key: "window-" + index,
+							style: { display: "flex", alignItems: "center", gap: "8px", paddingTop: "6px", flexWrap: "wrap" },
+						},
+							h("input", {
+								type: "time",
+								value: window.from,
+								"aria-label": cmT("开始", "開始", "From"),
+								style: Object.assign({}, fieldStyle, { width: "128px" }),
+								onChange: function (event) { setSide("from", event.target.value); },
+							}),
+							h("span", { style: { opacity: "0.6" } }, "\u2013"),
+							h("input", {
+								type: "time",
+								value: window.to,
+								"aria-label": cmT("结束", "結束", "To"),
+								style: Object.assign({}, fieldStyle, { width: "128px" }),
+								onChange: function (event) { setSide("to", event.target.value); },
+							}),
+							draft.windows.length > 1
+								? h(kit.Button, {
+									variant: "ghost", size: "sm",
+									onClick: function () {
+										setDraft(function (prev) {
+											return Object.assign({}, prev, {
+												windows: prev.windows.filter(function (_, at) { return at !== index; }),
+											});
+										});
+									},
+								}, cmT("删除", "刪除", "Remove"))
+								: null);
+					});
+					var panel = h("div", {
+						style: {
+							width: "min(520px, 100%)", maxHeight: "82vh", overflow: "auto",
+							background: "var(--dsw-alias-bg-l1, #fff)", borderRadius: "12px",
+							padding: "18px", boxShadow: "0 18px 48px rgba(0,0,0,0.28)",
+						},
+					},
+						h("div", { style: headingStyle },
+							draft.index < 0
+								? cmT("新建分时方案", "新建分時方案", "New schedule")
+								: cmT("编辑分时方案", "編輯分時方案", "Edit schedule")),
+						descStyle && h("div", { style: descStyle },
+							cmT("时段用时钟选择；同一方案内可以有多段，跨午夜直接写 22:00 - 06:00。",
+								"時段用時鐘選擇；同一方案內可以有多段，跨午夜直接寫 22:00 - 06:00。",
+								"Pick the windows with the clock fields; a schedule may hold several, and a window may wrap past midnight.")),
+						h("div", { style: { paddingTop: "14px" } },
+							h("div", { style: Object.assign({}, descStyle, { paddingBottom: "4px" }) },
+								cmT("名称", "名稱", "Name")),
+							h("input", {
+								id: "mfx-cm-profile-name",
+								type: "text",
+								value: draft.name,
+								placeholder: cmT("峰时", "峰時", "Peak"),
+								style: fieldStyle,
+								onChange: function (event) {
+									var value = event.target.value;
+									setDraft(function (prev) { return Object.assign({}, prev, { name: value }); });
+								},
+							})),
+						h("div", { style: { paddingTop: "14px" } },
+							h("div", { style: Object.assign({}, descStyle, { paddingBottom: "4px" }) },
+								cmT("生效时段", "生效時段", "Windows")),
+							windowRows,
+							h("div", { style: { paddingTop: "10px" } },
+								h(kit.Button, {
+									variant: "outline", size: "sm",
+									onClick: function () {
+										setDraft(function (prev) {
+											return Object.assign({}, prev, {
+												windows: prev.windows.concat([{ from: "09:00", to: "18:00" }]),
+											});
+										});
+									},
+								}, cmT("＋ 添加时段", "＋ 新增時段", "+ Add window")))),
+						h("div", {
+							style: {
+								display: "flex", justifyContent: "flex-end", gap: "8px",
+								paddingTop: "18px", flexWrap: "wrap",
+							},
+						},
+							draft.index < 0
+								? null
+								: h(kit.Button, {
+									id: "mfx-cm-profile-delete",
+									variant: "ghost", size: "md",
+									onClick: deleteDraft,
+								}, cmT("删除这个方案", "刪除這個方案", "Delete this schedule")),
+							h(kit.Button, {
+								id: "mfx-cm-profile-cancel",
+								variant: "outline", size: "md",
+								onClick: function () { setDraft(null); },
+							}, cmT("取消", "取消", "Cancel")),
+							h(kit.Button, {
+								id: "mfx-cm-profile-save",
+								variant: "primary", size: "md",
+								onClick: saveDraft,
+							}, cmT("保存", "儲存", "Save"))));
+					return createPortalFn(
+						h("div", {
+							role: "dialog",
+							"aria-modal": "true",
+							"aria-label": cmT("分时方案", "分時方案", "Schedule"),
+							style: {
+								position: "fixed", inset: "0", zIndex: 2147483000,
+								background: "rgba(15, 18, 24, 0.42)",
+								display: "flex", alignItems: "center", justifyContent: "center",
+								padding: "16px",
+							},
+						}, panel),
+						document.body);
+				}
+				var draftBlock = renderDraft();
+				
 				var laneBlock = h("div", null,
 					text({ marginTop: "16px" },
-						cmT("自上而下即优先级：越靠上越先使用。拖动 \u283f 或使用 \u2191 \u2193 调整顺序。",
-							"由上而下即優先級：越靠上越先使用。拖動 \u283f 或使用 \u2191 \u2193 調整順序。",
-							"Top to bottom is priority \u2014 the highest entry is used first. Drag \u283f or use \u2191 \u2193 to reorder.")),
+						cmT("自上而下即优先级：越靠上越先使用。拖动左侧点阵手柄，或使用 \u2191 \u2193 调整顺序。",
+							"由上而下即優先級：越靠上越先使用。拖動左側點陣手柄，或使用 \u2191 \u2193 調整順序。",
+							"Top to bottom is priority \u2014 the highest entry is used first. Drag the dot handle or use \u2191 \u2193 to reorder.")),
 					h("div", {
 						id: "mfx-cm-list",
 						style: { opacity: form.enabled ? "1" : "0.45" },
 					},
-						form.lane.length === 0
+						activeLane.length === 0
 							? h("div", {
 								style: Object.assign({}, descStyle, {
 									padding: "14px 0",
@@ -4749,8 +5246,35 @@ function mfxTr(hans, hant, en) {
 							icon: kit.icons.IconRefreshOutlineRegular === null
 								? undefined
 								: h(kit.icons.IconRefreshOutlineRegular),
-							onClick: function () { runAction("/conversation-mode/restore-batch", describeRestore); },
-						}, cmT("手动切回一批", "手動切回一批", "Switch back one batch")),
+							onClick: function () { pendingRunPayload = { batchSize: runCount }; runAction("/conversation-mode/restore-batch", describeRestore); },
+						}, cmT("手动切回", "手動切回", "Switch back")),
+						h("input", {
+							id: "mfx-cm-restore-count",
+							type: "number",
+							min: 1,
+							max: Math.max(1, Math.min(20, pending)),
+							value: String(runCount),
+							disabled: busy || !form.enabled || pending === 0,
+							"aria-label": cmT("本次切回数量", "本次切回數量", "How many to switch back"),
+							style: {
+								width: "72px", font: "inherit", padding: "6px 8px",
+								border: "1px solid var(--dsw-alias-border-l2, #d0d3d9)",
+								borderRadius: "8px", background: "transparent",
+								color: "var(--dsw-alias-text-l1, #1f2329)",
+								opacity: form.enabled ? "1" : "0.45",
+							},
+							onChange: function (event) {
+								var next = Number.parseInt(event.target.value, 10);
+								if (!Number.isFinite(next)) return;
+								setRunCount(Math.max(1, Math.min(20, Math.min(Math.max(1, pending), next))));
+							},
+						}),
+						h(kit.Button, {
+							id: "mfx-cm-restore-all",
+							variant: "outline", size: "md",
+							disabled: busy || !form.enabled || pending === 0,
+							onClick: function () { pendingRunPayload = { all: true }; runAction("/conversation-mode/restore-batch", describeRestore); },
+						}, cmT("全部切回", "全部切回", "Switch all back")),
 						h(kit.Button, {
 							id: "mfx-cm-wake",
 							variant: "outline", size: "md",
@@ -4908,13 +5432,15 @@ function mfxTr(hans, hant, en) {
 							+ (reviveResult.failed > 0 ? "; " + reviveResult.failed + " did not start" : "") + "."))
 						: null);
 
-				return h("div", {
+				// A Fragment so the portal-mounted schedule editor can ride along:
+				// it renders into document.body, not inside this card.
+				return h(React.Fragment, null, h("div", {
 					id: "mfx-cm-card",
 					style: {
 						display: "flex", flexDirection: "column",
 						width: "100%", color: "var(--dsw-alias-label-primary)",
 					},
-				}, policyBlock, laneBlock, stateBlock);
+				}, policyBlock, scheduleBlock, laneBlock, stateBlock), draftBlock);
 			}
 
 			// The editor is a settings SECTION, not a row that opens a self-drawn

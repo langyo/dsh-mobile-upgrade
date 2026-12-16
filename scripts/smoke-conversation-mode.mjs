@@ -242,6 +242,7 @@ const CFG = {
   conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017',
   conversationModeBuckets: 'zai:fiveHour',
   conversationModeWakeBatch: 1,
+  conversationModeBootFastLane: false,
   conversationModeWakeIntervalMs: 4000,
   conversationModeResumeText: '',
 }
@@ -809,6 +810,168 @@ A('T11 an unwrapped lane string survives parseLane',
   }
 }
 
+// 11b. SCHEDULES: named profiles layered over the all-day lane. ORDER IS
+// PRIORITY (last wins), which is why the page only has to offer "add one more".
+// The probes go through `inspect()` — the surface the settings page reads — so
+// these cannot pass on a private symbol the page never sees.
+const schedProbe = (fields) => {
+  const probe = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'aaa/one',
+    ...fields,
+  }))
+  const seen = probe.inspect()
+  probe.dispose()
+  return seen
+}
+const profileJson = (list) => JSON.stringify(list)
+
+A('T11b no schedules means the all-day lane and no active profile',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: '' })
+    return seen.profiles.length === 0 && seen.activeProfile === null
+      && seen.lane.length === 1 && seen.lane[0].provider === 'aaa'
+  })())
+
+A('T11b an all-day schedule takes over from the default lane',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'peak', windows: ['00:00-23:59'], lane: 'bbb/two' },
+    ]) })
+    return seen.profiles.length === 1 && seen.activeProfile === 'peak'
+      && seen.lane[0].provider === 'bbb'
+  })())
+
+A('T11b the LAST matching schedule wins',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'first', windows: ['00:00-23:59'], lane: 'first/one' },
+      { name: 'second', windows: ['00:00-23:59'], lane: 'second/two' },
+    ]) })
+    return seen.activeProfile === 'second' && seen.lane[0].provider === 'second'
+  })())
+
+A('T11b a schedule whose window does not match is skipped',
+  (() => {
+    // 00:00-00:00 is "never" by design (a collapsed window is a typo). The
+    // schedule stays listed, but it must not become the active one and the
+    // default lane must stay in force.
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'dead', windows: ['00:00-00:00'], lane: 'bbb/two' },
+    ]) })
+    return seen.profiles.length === 1 && seen.activeProfile === null
+      && seen.lane.length === 1 && seen.lane[0].provider === 'aaa'
+  })())
+
+A('T11b a malformed schedule list is dropped, not fatal',
+  (() => {
+    const broken = schedProbe({ conversationModeProfiles: '{not json' })
+    const half = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'empty-lane', windows: ['00:00-23:59'], lane: '' },
+      { name: 'no-windows', windows: [], lane: 'bbb/two' },
+      { name: 'good', windows: ['00:00-23:59'], lane: 'ccc/three' },
+    ]) })
+    return broken.profiles.length === 0 && half.profiles.length === 1
+      && half.activeProfile === 'good'
+  })())
+
+// ---- M8: a bad window line must never void its siblings (behaviour) -------
+// The source pin above asks whether `continue` appears; flipping it to
+// `return out` kept the suite green. This asks the engine what it would use.
+{
+  const probe = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'plain/lane',
+    conversationModeProfiles: JSON.stringify([
+      { name: 'mixed', windows: ['oops', '10:60-11:30', '00:00-23:59'], lane: 'good/lane' },
+    ]),
+  }))
+  const at = probe.inspect().laneAt(12 * 60).join(',')
+  probe.dispose()
+  A('T11b a bad line does not void its good siblings (the lane is still chosen)', at === 'good/lane,plain/lane', at)
+}
+A('T11b a minute past 59 is rejected, not rolled over',
+  (() => {
+    // 10:60 used to parse as 11:00 and then MATCH at 11:10; the user never
+    // wrote a time that means 11:00 by typing 10:60.
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'bad', windows: ['10:60-11:30'], lane: 'bad/lane' },
+    ]) })
+    return seen.profiles.length === 0 && seen.activeProfile === null
+  })())
+
+A('T11b a bad window line only drops itself, never its siblings',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      // both shapes of bad line: one the regex rejects, one the range check rejects
+      { name: 'mixed', windows: ['oops', '10:60-11:30', '09:00-18:00'], lane: 'good/lane' },
+    ]) })
+    return seen.profiles.length === 1 && seen.profiles[0].windows.length === 1
+      && seen.profiles[0].windows[0] === '09:00-18:00'
+  })())
+
+// ---- T11c: a short schedule still falls through to the all-day tail (r13 S1)
+// The all-day lane is three members; the peak schedule names one. laneFor used
+// to return the schedule's list AS the whole chain, so demote() walked off the
+// end and parked with "backup models exhausted" while two all-day backups were
+// still available — exactly when the peak needed them.
+{
+  const probeC = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017\ndeepseek-official/deepseek-flash',
+    conversationModeBuckets: 'zai:fiveHour',
+    conversationModeProfiles: JSON.stringify([
+      { name: 'peak', windows: ['00:00-23:59'], lane: 'bytedance/doubao-pro\ncelectia/backup' },
+    ]),
+  }))
+  const chain = probeC.inspect().laneAt(12 * 60)
+  probeC.dispose()
+  A('T11c a short schedule inherits the all-day tail instead of truncating the chain',
+    chain.length === 5
+      && chain[0] === 'bytedance/doubao-pro' && chain[1] === 'celectia/backup'
+      && chain[2] === 'zai-coding-cn/glm-5.3-flash' && chain[3] === 'celestia/deepseek-v4.1-flash-1017' && chain[4] === 'deepseek-official/deepseek-flash',
+    JSON.stringify(chain))
+  // a schedule that repeats an all-day member does not duplicate it
+  const probeD = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'a/one\nb/two',
+    conversationModeProfiles: JSON.stringify([{ name: 'peak', windows: ['00:00-23:59'], lane: 'b/two\nc/three' }]),
+  }))
+  const chainD = probeD.inspect().laneAt(12 * 60)
+  probeD.dispose()
+  A('T11c a schedule member is not duplicated from the all-day tail',
+    chainD.join(',') === 'b/two,c/three,a/one', JSON.stringify(chainD))
+}
+A('T11b a wrapping window really matches on both sides of midnight',
+  (() => {
+    // The old probe only checked that the window PARSED. Flipping the wrap
+    // branch from || to && kept the whole suite green while the window stopped
+    // matching anything, so this asks the engine which lane it would use at
+    // four specific minutes — no clock read, no flakiness.
+    const probe = installConversationMode(ctx, ctx.logger(), () => ({
+      conversationModeEnabled: true,
+      conversationModeLane: 'plain/lane',
+      conversationModeProfiles: JSON.stringify([
+        { name: 'night', windows: ['22:00-06:00'], lane: 'night/lane' },
+      ]),
+    }))
+    const at = (h, m) => probe.inspect().laneAt(h * 60 + m).join(',')
+    // A schedule's lanes are the HEAD of the chain: the all-day lane follows as
+    // the fallback a shorter schedule never mentioned (r13 S1).
+    const inside = at(23, 30) === 'night/lane,plain/lane' && at(3, 0) === 'night/lane,plain/lane'
+    const outside = at(21, 59) === 'plain/lane' && at(6, 0) === 'plain/lane'
+    probe.dispose()
+    return inside && outside
+  })())
+
+A('T11b a wrapping window is honoured (22:00-06:00 spans midnight)',
+  (() => {
+    const seen = schedProbe({ conversationModeProfiles: profileJson([
+      { name: 'night', windows: ['22:00-06:00'], lane: 'night/lane' },
+    ]) })
+    return seen.profiles.length === 1 && seen.profiles[0].windows.length === 1
+  })())
+
 // 12. RESTART DURABILITY: after a host restart the in-memory map is empty,
 //     but the session log still records the demotion. A cold engine must
 //     replay that record and put the conversation back — otherwise the
@@ -886,7 +1049,21 @@ A('T12a the engine wrote the demotion record for the first demoted session',
 //     which turns a demotion into data loss.
 {
   const written = appended.filter(a => a.type.startsWith('plugin:') || a.type.includes('conversation-mode'))
-  A('T13 the engine wrote at least one durable record', written.length > 0,
+  // ---- M12: one inspect() is ONE config() read, not a fan-out -------------
+// Flipping a field back to `config().x` in inspect() kept every pin green,
+// and that is the regression that put the state route at 0.7-1.7 s. This
+// counts the reads through the only door config() has.
+{
+  let reads = 0
+  const counting = () => { reads += 1; return CFG }
+  const probe = installConversationMode(ctx, ctx.logger(), counting)
+  reads = 0
+  probe.inspect()
+  const used = reads
+  probe.dispose()
+  A('T12b a single inspect() reads the settings at most twice (policy + restore snapshot)', used <= 2, 'config reads per inspect: ' + used)
+}
+A('T13 the engine wrote at least one durable record', written.length > 0,
     'types=' + JSON.stringify([...new Set(written.map(w => w.type))]))
   A('T13 every durable record is namespaced under plugin:',
     written.every(w => w.type.startsWith('plugin:')),
@@ -2521,7 +2698,276 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
         .replace(/function restoreBatch\(\{[^}]*\}\)/, '')
         .match(/restoreBatch\(\{ batchSize[, :]/g) ?? []).length === 2,
     'one helper, two callers')
-  A('T66 the manual batch caps itself at the configured batch size',
+  // ---- T66c: the manual count is BEHAVIOUR, not a pin (r1-mut M9/M10/M19) ---
+// The three source-regex pins above all stayed green while the count did
+// nothing, because a route that never reads its body still calls restoreNow(),
+// and restoreNow() with no argument still restores wakeBatch. These drive the
+// engine the way the route does and count what actually moved.
+{
+  const ctxC = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapC.get(id), list: () => [...aMapC.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxC, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxC.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const aMapC = new Map()
+  const makeAgent = (id) => {
+    const agent = {
+      session: fakeSession(id),
+      selection: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      selected: [], followed: [],
+      model: { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) } },
+      followup(message) { agent.followed.push(message) },
+    }
+    agent.status = 'idle'
+    agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapC.set(id, agent)
+    return agent
+  }
+  // five conversations, each already on the ORIGINAL route, demoted by a quota
+  // failure so each has an open episode to restore
+  for (let i = 1; i <= 5; i += 1) makeAgent('cnt-' + i)
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeLane = 'celestia/backup'
+  const engineC = installConversationMode(ctxC, ctxC.logger(), () => CFG, { test: true })
+  for (let i = 1; i <= 5; i += 1) await engineC.handleFailure('cnt-' + i, { code: 'QUOTA', message: 'plan exhausted' })
+  const demotedCount = () => [...aMapC.values()].filter(a => a.selection.provider === 'celestia').length
+  const restoredCount = () => 5 - demotedCount()
+  A('T66c fixture: five conversations are waiting to be restored',
+    demotedCount() === 5 && engineC.inspect().restore.pending === 5,
+    JSON.stringify({ demoted: demotedCount(), pending: engineC.inspect().restore.pending }))
+
+  // 1. the count the ROUTE read from the body (setManualRun is what the route feeds)
+  engineC.setManualRun({ batchSize: 2 })
+  const two = await engineC.restoreNow()
+  A('T66c a count of two restores exactly two',
+    two.restored === 2 && restoredCount() === 2 && two.effectiveBatchSize === 2,
+    JSON.stringify({ restored: two.restored, batchSize: two.effectiveBatchSize, now: restoredCount() }))
+
+  // 2. `all` restores everything that is left, past the 1..20 cap and past wakeBatch
+  engineC.setManualRun({ all: true })
+  const all = await engineC.restoreNow()
+  A('T66c all restores every remaining conversation',
+    all.restored === 3 && restoredCount() === 5,
+    JSON.stringify({ restored: all.restored, now: restoredCount() }))
+
+  // 3. a plain call keeps the cadence — re-demote two, then one call moves ONE
+  for (let i = 1; i <= 2; i += 1) await engineC.handleFailure('cnt-' + i, { code: 'QUOTA', message: 'plan exhausted' })
+  const plain = await engineC.restoreNow()
+  A('T66c without an override the cadence still decides',
+    plain.restored === 1 && plain.batchSize === 1 && engineC.inspect().restore.pending === 1,
+    JSON.stringify({ restored: plain.restored, batchSize: plain.batchSize, pending: engineC.inspect().restore.pending }))
+
+  // 4. the override is consumed once: a second plain call is back on the cadence
+  engineC.setManualRun({ batchSize: 5 })
+  // Three fresh demotions first (cnt-3/4/5 are back on the original route
+  // after the `all` step), so there is more pending than the override asks for.
+  for (const id of ['cnt-3', 'cnt-4', 'cnt-5']) {
+    await engineC.handleFailure(id, { code: 'QUOTA', message: 'plan exhausted' })
+  }
+  // Pending BEFORE the override, read rather than assumed: which of the five
+  // are parked at this point depends on the wake loop's own timing, and a
+  // parked conversation belongs to the wake loop, not to the restore batch.
+  const pendingNow = engineC.inspect().restore.pending
+  A('T66c at least two are pending before the override', pendingNow >= 2, JSON.stringify(engineC.inspect().restore))
+  // Ask for FEWER than are pending: the override must be the ceiling.
+  engineC.setManualRun({ batchSize: 2 })
+  const consumed = await engineC.restoreNow()
+  A('T66c the override is the ceiling even when more are pending',
+    consumed.restored === 2 && consumed.effectiveBatchSize === 2
+      && engineC.inspect().restore.pending === pendingNow - 2,
+    JSON.stringify({ consumed: consumed.restored, effective: consumed.effectiveBatchSize, pending: engineC.inspect().restore.pending, before: pendingNow }))
+  // The override is spent by that run: a plain call is back on the cadence (1).
+  const after = await engineC.restoreNow()
+  A('T66c the override is spent by the run that consumed it',
+    after.restored === 1 && after.effectiveBatchSize === 1,
+    JSON.stringify({ after: after.restored, effective: after.effectiveBatchSize }))
+  // ...and the AUTOMATIC sweep does not inherit it either. restoreNow()
+  // overwrites the field on every call, so the manual path cannot show a
+  // stuck value — only restoreSweep (the 15 s tick) can. Top the queue up,
+  // arm `all`, consume it through a plain run, then run the sweep: it must
+  // move wakeBatch (1), not the whole queue.
+  engineC.setManualRun({ all: true })
+  const spentAll = await engineC.restoreNow()
+  for (const id of ['cnt-1', 'cnt-2', 'cnt-3']) await engineC.handleFailure(id, { code: 'QUOTA', message: 'plan exhausted' })
+  const pendingForSweep = engineC.inspect().restore.pending
+  await engineC._restoreSweep()
+  const pendingAfterSweep = engineC.inspect().restore.pending
+  A('T66c an `all` override never leaks into the automatic sweep',
+    pendingForSweep >= 3 && pendingAfterSweep === pendingForSweep - 1,
+    JSON.stringify({ spentAll: spentAll.restored, pendingForSweep, pendingAfterSweep }))
+  engineC.dispose()
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017'
+  CFG.conversationModeWakeBatch = 1
+}
+
+// ---- T66b: goal re-arm is BEHAVIOUR (r2-mut S1) --------------------------
+// The old pin was three source regexes, and two of them matched OTHER functions
+// (the pre-nudge restore and the model-switch re-arm). Flipping the whole helper
+// to `return false`, dropping the `paused` branch, or letting a `complete` goal
+// through all stayed green — on the one acceptance the user named first.
+// This drives reviveByIds with a fake goals face and asserts what it was asked.
+{
+  const aMapB = new Map()
+  const resumedGoals = []
+  let goalState = null
+  const ctxB = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapB.get(id), list: () => [...aMapB.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapB.get(id) }) }
+      if (n === 'goals') return {
+        get: () => goalState,
+        resume: (agent, ref) => { resumedGoals.push({ id: agent.session.id, ref }); goalState = { ...goalState, activation: 'armed' }; return true },
+      }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxB, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxB.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const mkAgent = (id) => {
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapB.set(id, a)
+    return a
+  }
+  mkAgent('g-active'); mkAgent('g-paused'); mkAgent('g-complete'); mkAgent('g-armed'); mkAgent('g-none')
+  const engineB = installConversationMode(ctxB, ctxB.logger(), () => CFG)
+  const revive = async (id, goal) => {
+    goalState = goal
+    resumedGoals.length = 0
+    return engineB.reviveByIds([id], {})
+  }
+
+  // active but disarmed (what a restart leaves): resumed, with the exact id+revision
+  await revive('g-active', { id: 'goal-a', revision: 3, phase: 'active', activation: 'disarmed' })
+  A('T66b an active disarmed goal is resumed on revive',
+    resumedGoals.length === 1 && resumedGoals[0].id === 'g-active' && resumedGoals[0].ref.id === 'goal-a' && resumedGoals[0].ref.revision === 3,
+    JSON.stringify(resumedGoals))
+
+  // paused is the OPERATOR having stopped the loop (host: 已暂停的目标), never ours
+  await revive('g-paused', { id: 'goal-p', revision: 1, phase: 'paused', activation: 'disarmed' })
+  A('T66b an operator-paused goal is never resumed',
+    resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // complete belongs to the operator: never touched
+  await revive('g-complete', { id: 'goal-c', revision: 9, phase: 'complete', activation: 'disarmed' })
+  A('T66b a complete goal is never resumed', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // already armed: nothing to do
+  await revive('g-armed', { id: 'goal-x', revision: 2, phase: 'active', activation: 'armed' })
+  A('T66b an already-armed goal is not resumed again', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // no goal at all: nothing to do, and no crash
+  await revive('g-none', null)
+  A('T66b a conversation without a goal is left alone', resumedGoals.length === 0, JSON.stringify(resumedGoals))
+
+  // S1-1: the main boot-recovery path is the WAKE PASS (wakeAllAbnormal), not
+// reviveByIds. A conversation it nudges must get its goal re-armed too.
+  {
+    const aMapW = new Map()
+    const resumedW = []
+    let goalW = null
+    const ctxW = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapW.get(id), list: () => [...aMapW.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+        if (n === 'goals') return { get: () => goalW, resume: (agent, ref) => { resumedW.push({ id: agent.session.id, ref }); goalW = { ...goalW, activation: 'armed' }; return true } }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxW, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxW.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const w = {
+      session: fakeSession('w-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(w.session, 'log', { get() { return w.session.__events } })
+    w.model = { current: () => ({ ...w.selection }), select(next) { w.selection = { ...next } } }
+    w.followup = (m) => { w.followed.push(m); Promise.resolve().then(() => w.session.append('turn/start', { turn: 1 })) }
+    aMapW.set('w-1', w)
+    // an OPEN turn with no agent running it = interrupted by the restart
+    w.session.__events.push(...turnLog('open'))
+    goalW = { id: 'goal-w', revision: 2, phase: 'active', activation: 'disarmed' }
+    const engineW = installConversationMode(ctxW, ctxW.logger(), () => CFG)
+    // the wake pass is the public face the boot recovery uses
+    const pass = await engineW.wakeAllAbnormal()
+    A('T66b the wake pass (the main boot-recovery path) re-arms the goal',
+      resumedW.length === 1 && resumedW[0].id === 'w-1' && resumedW[0].ref.revision === 2 && pass.submitted >= 1,
+      JSON.stringify({ resumed: resumedW, pass }))
+    engineW.dispose()
+  }
+
+  // W1: the PARKED branch of the wake pass (plan came back) arms the goal too.
+  {
+    const aMapP = new Map()
+    const resumedP = []
+    let goalP = null
+    const ctxP = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapP.get(id), list: () => [...aMapP.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+        if (n === 'goals') return { get: () => goalP, resume: (agent, ref) => { resumedP.push({ id: agent.session.id, ref }); goalP = { ...goalP, activation: 'armed' }; return true } }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxP, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxP.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const p = {
+      session: fakeSession('p-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(p.session, 'log', { get() { return p.session.__events } })
+    p.model = { current: () => ({ ...p.selection }), select(next) { p.selection = { ...next } } }
+    p.followup = (m) => { p.followed.push(m); Promise.resolve().then(() => p.session.append('turn/start', { turn: 1 })) }
+    aMapP.set('p-1', p)
+    const engineP = installConversationMode(ctxP, ctxP.logger(), () => CFG, { test: true })
+    // park it (plan exhausted), then the plan is healthy again so the wake pass releases it
+    planWindows = { zai: { windows: { fiveHour: { percent: 100 } } } }
+    // an empty lane means a quota failure has nowhere to step down to: it parks
+    const savedLane = CFG.conversationModeLane
+    CFG.conversationModeLane = ''
+    await engineP.handleFailure('p-1', { code: 'QUOTA', message: 'plan exhausted' })
+    CFG.conversationModeLane = savedLane
+    A('T66b fixture: the conversation is parked', engineP.inspect().waiting.some(w => w.sessionId === 'p-1'), JSON.stringify(engineP.inspect().waiting))
+    // expire the park NOW so this pass releases it (a real park waits for the plan reset)
+    for (const slot of engineP._waiting.values()) { slot.until = Date.now() - 1 }
+    planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
+    goalP = { id: 'goal-p2', revision: 5, phase: 'active', activation: 'disarmed' }
+    await engineP.wakeAllAbnormal({ operator: true })
+    A('T66b a parked conversation released by the wake pass gets its goal re-armed',
+      resumedP.length === 1 && resumedP[0].id === 'p-1' && resumedP[0].ref.revision === 5,
+      JSON.stringify(resumedP))
+    engineP.dispose()
+  }
+
+
+  engineB.dispose()
+}
+
+A('T66 the manual batch caps itself at the configured batch size',
     // The cap is read fresh AFTER the health await and travels to the pass as
     // `batchSize` — the same number the answer reports.
     /const batchSize = config\(\)\.wakeBatch/.test(engineSrc)
@@ -2535,6 +2981,43 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   A('T66 a parked conversation is never restored by the batch',
     /if \(waiting\.has\(sessionId\)\) continue/.test(engineSrc),
     'parked carve-out kept')
+
+  // `all` must NOT be capped at the 1..20 the count is clamped to: a queue of
+  // twenty-five is moved in one go. (r1-mut M19 survived because no fixture
+  // ever had more than twenty pending.)
+  const aMapD = new Map()
+  const ctxD = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapD.get(id), list: () => [...aMapD.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxD, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxD.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (let i = 1; i <= 25; i += 1) {
+    const id = 'many-' + i
+    const agent = {
+      session: fakeSession(id),
+      selection: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      selected: [], followed: [],
+      model: { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) } },
+      followup(message) { agent.followed.push(message) },
+    }
+    agent.status = 'idle'
+    agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+    aMapD.set(id, agent)
+  }
+  const engineD = installConversationMode(ctxD, ctxD.logger(), () => CFG)
+  for (let i = 1; i <= 25; i += 1) await engineD.handleFailure('many-' + i, { code: 'QUOTA', message: 'plan exhausted' })
+  A('T66c twenty-five are pending before the all run', engineD.inspect().restore.pending === 25, JSON.stringify(engineD.inspect().restore))
+  engineD.setManualRun({ all: true })
+  const every = await engineD.restoreNow()
+  A('T66c all moves a queue larger than twenty in one run', every.restored === 25 && engineD.inspect().restore.pending === 0,
+    JSON.stringify({ restored: every.restored, pending: engineD.inspect().restore.pending }))
+  engineD.dispose()
 }
 
 // The state route and the batch route are separate from the wake pass: a click
@@ -2548,7 +3031,147 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
       // pass instead would pass it.
       && /reply\(await engine\.restoreNow\(\)\)/.test(hostSrc),
     'route present and calling restoreNow')
-  A('T67 the restore route answers engine-unavailable instead of throwing',
+  // ---- T67b: the restore-batch route READS ITS BODY (r1-mut M10) ------------
+// Every source pin stayed green while the route ignored the body: it still
+// called restoreNow(), and restoreNow() with no argument still moves wakeBatch.
+// `lib/index.js` cannot be imported here (it needs the host's schemastery), so
+// the route's if-block is cut out of the source and run for real against a
+// fake engine — the same technique the engine tests use for pinHeaderCrumbs.
+{
+  const hostSrcR = readFileSync(join(root, 'lib', 'index.js'), 'utf8')
+  const marker = "if (req.method === 'POST' && route === '/conversation-mode/restore-batch') {"
+  const at = hostSrcR.indexOf(marker)
+  // brace-match from the `{` that ends the marker line
+  let depth = 0, end = -1
+  for (let i = at + marker.length - 1; i < hostSrcR.length; i += 1) {
+    if (hostSrcR[i] === '{') depth += 1
+    else if (hostSrcR[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+  }
+  const block = hostSrcR.slice(at, end + 1)
+  A('T67b the restore-batch route block was located in the host source', at > 0 && end > at && block.includes('setManualRun'), `${at}..${end}`)
+  const run = new Function('req', 'res', 'engine', 'route', block)
+  const seen = []
+  const engineR = {
+    setManualRun(options) { seen.push(['setManualRun', options]) },
+    async restoreNow() { seen.push(['restoreNow']); return { ok: true, restored: 2, pending: 0 } },
+  }
+  const makeReq = () => ({ method: 'POST', on(event, fn) { if (event === 'data') this.data = fn; else if (event === 'end') this.end = fn; else this['on_' + event] = fn; return this } })
+  // like a real ServerResponse: a second writeHead after headers went out throws
+  const makeRes = () => ({
+    code: 0, body: null, headersSent: false, writableEnded: false,
+    writeHead(c) { if (this.headersSent) throw new Error('ERR_HTTP_HEADERS_SENT'); this.headersSent = true; this.code = c; return this },
+    end(t) { this.body = t; this.writableEnded = true },
+  })
+  const req = makeReq(), res = makeRes()
+  run(req, res, engineR, '/conversation-mode/restore-batch')
+  A('T67b the route waits for the request body before answering', typeof req.end === 'function' && res.code === 0, `${typeof req.end}/${res.code}`)
+  req.data(JSON.stringify({ batchSize: 7 }))
+  await req.end()
+  const parsed = res.body === null ? null : JSON.parse(res.body)
+  A('T67b the body reached the engine before restoreNow ran',
+    seen.length === 2 && seen[0][0] === 'setManualRun' && seen[0][1].batchSize === 7 && seen[1][0] === 'restoreNow',
+    JSON.stringify(seen))
+  A('T67b the route replied with the engine answer', res.code === 200 && parsed?.ok === true && parsed?.restored === 2, JSON.stringify(parsed))
+  // the same route with NO body: the engine must keep its own cadence
+  const seen2 = []
+  const engineQ = { setManualRun(o) { seen2.push(['setManualRun', o]) }, async restoreNow() { seen2.push(['restoreNow']); return { ok: true, restored: 1 } } }
+  const req2 = makeReq(), res2 = makeRes()
+  run(req2, res2, engineQ, '/conversation-mode/restore-batch')
+  await req2.end()
+  A('T67b a request without a body never arms an override', seen2.length === 1 && seen2[0][0] === 'restoreNow', JSON.stringify(seen2))
+  // an over-long body is the one body that reaches the engine: it must be
+  // refused outright, not silently run on the cadence
+  const seen3 = []
+  const engineL = { setManualRun(o) { seen3.push(['setManualRun', o]) }, async restoreNow() { seen3.push(['restoreNow']); return { ok: true, restored: 9 } } }
+  const reqL = makeReq(), resL = makeRes()
+  run(reqL, resL, engineL, '/conversation-mode/restore-batch')
+  // the host hands Buffers; a CJK body is 3 bytes per character, so 2000 of
+  // them are 6000 bytes but only 2000 code units (r10 S3-2)
+  reqL.data(Buffer.from(JSON.stringify({ batchSize: 1, note: '中'.repeat(2000) }), 'utf8'))
+  await reqL.end()
+  const parsedL = resL.body === null ? null : JSON.parse(resL.body)
+  // and the cap is in bytes, not code units: a shorter-but-CJK body is refused too
+  const reqC = makeReq(), resC = makeRes()
+  run(reqC, resC, engineL, '/conversation-mode/restore-batch')
+  reqC.data(Buffer.from(JSON.stringify({ batchSize: 1, note: '中'.repeat(1500) }), 'utf8'))
+  await reqC.end()
+  const parsedC = resC.body === null ? null : JSON.parse(resC.body)
+  A('T67b a CJK body over the byte cap is refused (the cap counts bytes, not characters)',
+    parsedC?.ok === false && parsedC?.reason === 'body-too-long', JSON.stringify({ code: resC.code, parsedC }))
+  // Multi-chunk body: two chunks below the cap but over it together (r15-mut
+  // M2-partial: a cap that checks only the last chunk would accept this).
+  {
+    const reqM = makeReq(), resM = makeRes()
+    run(reqM, resM, engineL, '/conversation-mode/restore-batch')
+    const big = Buffer.from(JSON.stringify({ batchSize: 1, note: 'x'.repeat(2400) }), 'utf8')
+    reqM.data(big)
+    reqM.data(big)
+    await reqM.end()
+    const parsedM = resM.body === null ? null : JSON.parse(resM.body)
+    A('T67b a body over the cap across two chunks is refused',
+      big.length < 4096 && parsedM?.ok === false && parsedM?.reason === 'body-too-long',
+      JSON.stringify({ chunk: big.length, parsedM }))
+  }  A('T67b an over-long body is refused and never reaches the engine',
+    resL.code === 200 && parsedL?.ok === false && parsedL?.reason === 'body-too-long' && seen3.length === 0,
+    JSON.stringify({ code: resL.code, parsedL, seen3 }))
+  // a torn request still gets an answer instead of a hanging response
+  const reqT = makeReq(), resT = makeRes()
+  run(reqT, resT, engineL, '/conversation-mode/restore-batch')
+  reqT.on_error?.(new Error('socket hang up'))
+  const parsedT = resT.body === null ? null : JSON.parse(resT.body)
+  A('T67b a torn request is answered, not left hanging', resT.code === 200 && parsedT?.ok === false && parsedT?.reason === 'request-error', JSON.stringify(parsedT))
+  // The other two routes never read a body, so they cannot be torn mid-body
+  // and cannot double-reply; their idempotent guards are defence in depth.
+  // What CAN be pinned is that all three replies carry the guard — a route
+  // added later without it would be the next torn-request crash.
+  {
+    const guards = hostSrcR.match(/if \(res\.headersSent \|\| res\.writableEnded\) return/g) ?? []
+    // a reply whose body opens with the guard (the idempotent shape); other
+    // `const reply` helpers in the host belong to other plugins' blocks
+    const guarded = hostSrcR.match(/const reply = \(payload\) => \{\s*if \(res\.headersSent \|\| res\.writableEnded\) return/g) ?? []
+    A('T67b every route reply is idempotent', guarded.length === 3 && guards.length === 3, JSON.stringify({ guarded: guarded.length, guards: guards.length }))
+  }
+  // ...and the ONE caller that may release parked conversations passes the
+  // flag: a route that drops it makes the operator's button silently stop
+  // releasing (a reviewer reverted it and the whole suite stayed green).
+  {
+    const marker = "if (req.method === 'POST' && route === '/conversation-mode/wake-all') {"
+    const at = hostSrcR.indexOf(marker)
+    A('T67b the wake-all block is located', at > 0, String(at))
+    const open = hostSrcR.indexOf('{', at)
+    let depth = 0, end = -1
+    for (let i = open; i < hostSrcR.length; i += 1) {
+      if (hostSrcR[i] === '{') depth += 1
+      else if (hostSrcR[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+    }
+    const blockW = hostSrcR.slice(at, end + 1)
+    const seenW = []
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+    const runW = new AsyncFunction('req', 'res', 'engine', 'route', blockW)
+    const reqW = makeReq(), resW = makeRes()
+    await runW(reqW, resW, { async wakeAllAbnormal(options) { seenW.push(options); return { submitted: 0 } } }, '/conversation-mode/wake-all')
+    A('T67b the wake-all route passes operator:true so it can release parked conversations',
+      seenW.length === 1 && seenW[0]?.operator === true, JSON.stringify(seenW))
+  }
+
+  // The real sequence on a torn request is aborted THEN error (Node's order).
+  // Both fire reply(); the second must be a no-op, or writeHead throws inside
+  // the EventEmitter callback — outside the route's try — and the host's
+  // fail-loud boot exits the whole process (r7 S1).
+  const reqS = makeReq(), resS = makeRes()
+  run(reqS, resS, engineL, '/conversation-mode/restore-batch')
+  let threw = null
+  try { reqS.on_aborted?.(); reqS.on_error?.(new Error('socket hang up')) } catch (error) { threw = String(error) }
+  const parsedS = resS.body === null ? null : JSON.parse(resS.body)
+  A('T67b aborted-then-error answers once and never throws',
+    threw === null && resS.code === 200 && parsedS?.reason === 'request-aborted',
+    JSON.stringify({ threw, code: resS.code, parsedS }))
+  // a route the request is NOT for must do nothing at all
+  const req3 = makeReq(), res3 = makeRes()
+  run(req3, res3, engineQ, '/conversation-mode/other')
+  A('T67b the block is inert for another route', req3.end === undefined && seen2.length === 1, String(req3.end))
+}
+A('T67 the restore route answers engine-unavailable instead of throwing',
     /typeof engine\.restoreNow !== 'function'[\s\S]{0,240}?engine-unavailable/.test(hostSrc),
     'degrades without the engine')
   A('T67 the sessions route answers engine-unavailable instead of throwing',
@@ -3068,6 +3691,1507 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
 }
 
 
+// ---- T74f: the boot FAST LANE (newest-first, no log reads) ----------------
+// The walk above proves which conversations were interrupted, one log per
+// record; on a thousand-session host that is hours before the first revival.
+// The fast lane starts the newest main, unarchived, idle conversations right
+// away. These pin its three exclusions, its ordering, and that the walk never
+// starts a session the lane already started.
+{
+  const aMapF = new Map()
+  const ctxF = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapF.get(id), list: () => [...aMapF.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return sessionQueryFace
+      if (n === 'sessionController') return sessionControllerFace
+      if (n === 'workspaceRegistry') return { archivedSessionIds: ['arch-1'] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxF, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxF.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const started = []
+  const mk = (id, createdAt, extra = {}) => ({ header: { id, createdAt, title: id, ...extra }, live: false, persisted: true })
+  sessionQueryFace = {
+    // Deliberately NOT in createdAt order: the lane must do the sorting itself
+    // (a fixture already sorted newest-first made deleting the .sort invisible).
+    listSessions: async () => [
+      mk('old-1', 1000),
+      mk('new-2', 4000),
+      mk('new-1', 5000),
+      // the three exclusions, each newer than the ones that should start
+      mk('arch-1', 9000),
+      mk('sub-1', 8000, { origin: 'subagent' }),
+      { ...mk('live-1', 7000), live: true },
+      mk('busy-1', 6500), // idle in the snapshot, but its agent is mid-turn
+      // older than the batch would reach only if ordering were wrong
+    ],
+    // the lane must not read a single log
+    readSession: async (id) => { started.push('READ:' + id); return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+  }
+  sessionControllerFace = {
+    resolveAgent: async (sessionId) => {
+      started.push(sessionId)
+      // `watchWake` reads `session.log`; the fake exposes the events array
+      // under that name too so the turn the nudge opens is observable.
+      const sess = fakeSession(sessionId)
+      Object.defineProperty(sess, 'log', { get() { return sess.__events } })
+      const agent = {
+        session: sess,
+        selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+        selected: [], followed: [],
+        model: { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next }; agent.selected.push({ ...next }) } },
+        followup(message) {
+          agent.followed.push(message)
+          // land the turn on the NEXT microtask: watchWake takes its log offset
+          // before the nudge, so an immediate append would land before it
+          Promise.resolve().then(() => agent.session.append('turn/start', { turn: 1 }))
+        },
+      }
+      agent.status = 'idle'
+      agent.inbox = { nextTurn: [], nextStep: [], remove() { return true } }
+      aMapF.set(sessionId, agent)
+      return { agent }
+    },
+  }
+  CFG.conversationModeBootFastLane = true
+  CFG.conversationModeWakeBatch = 12
+  // The smoke's event bus is global and dispose() does not unhook from it
+  // (the engine unhooks its OWN subscriptions, not the bus copy). Snapshot
+  // it so this fixture's handlers cannot leak into T74 and make ITS walk
+  // classify rec-b through a retired engine.
+  // busy-1 has a live agent mid-turn: the lane must leave it alone even though
+  // the corpus snapshot still lists it as idle.
+  {
+    const busy = {
+      session: fakeSession('busy-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'running',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    busy.model = { current: () => ({ ...busy.selection }), select(next) { busy.selection = { ...next } } }
+    aMapF.set('busy-1', busy)
+  }
+  const busBefore = new Map([...listeners].map(([k, v]) => [k, [...v]]))
+  const engineF = installConversationMode(ctxF, ctxF.logger(), () => CFG)
+  // one tick: the fast lane runs before the walk
+  await advance(16000)
+  await settle()
+  const snap = engineF.inspect().recovery
+  const got = started.filter(id => !id.startsWith('READ:'))
+  A('T74f the fast lane started the newest two conversations',
+    got.includes('new-1') && got.includes('new-2'), JSON.stringify(got))
+  // `considered` is the lane's OWN candidate list, before wakeConversation's
+  // own archive refusal can mask a missing exclusion.
+  A('T74f an archived conversation is not even a candidate', snap.fastLane.considered === 3, JSON.stringify(snap.fastLane))
+  A('T74f the fast lane never started an archived conversation', !got.includes('arch-1'), JSON.stringify(got))
+  A('T74f the fast lane never started a subagent run', !got.includes('sub-1'), JSON.stringify(got))
+  A('T74f the fast lane left live conversations alone', !got.includes('live-1'), JSON.stringify(got))
+  // and live ones are not candidates either: the fake has no running agent, so
+  // this is asserted through the candidate count. Five records minus archived,
+  // subagent and live leave exactly three (new-1, new-2, old-1).
+  A('T74f live conversations are not candidates', snap.fastLane.considered === 3, JSON.stringify(snap.fastLane))
+  // The lane itself must not start it; a later wake pass judging the fake's
+  // never-landing turn is a different actor and not under test here.
+  const laneStarts = started.filter(id => !id.startsWith('READ:')).slice(0, snap.fastLane.started)
+  A('T74f a conversation whose agent is mid-turn is not started by the lane', !laneStarts.includes('busy-1'), JSON.stringify(laneStarts))
+  A('T74f newest-first: the older one only starts after the newer ones',
+    got.indexOf('new-1') < got.indexOf('new-2') && (got.indexOf('old-1') === -1 || got.indexOf('old-1') > got.indexOf('new-2')),
+    JSON.stringify(got))
+  // The walk reads logs in the same tick (its job); the lane's own proof is
+  // that it started sessions BEFORE any read could have classified them:
+  // its starts come first in the trace.
+  const firstRead = started.findIndex(id => id.startsWith('READ:'))
+  const firstStart = started.findIndex(id => !id.startsWith('READ:'))
+  A('T74f the fast lane started conversations before any log was read',
+    firstStart !== -1 && (firstRead === -1 || firstStart < firstRead), JSON.stringify(started.slice(0, 4)))
+  A('T74f the lane reports what it did', snap.fastLane !== null && snap.fastLane.started === laneStarts.length && laneStarts.length > 0, JSON.stringify({ fastLane: snap.fastLane, laneStarts }))
+  A('T74f nothing the lane started is started a second time by the walk',
+    got.every(id => started.filter(x => x === id).length === 1), JSON.stringify(started))
+  engineF.dispose()
+  listeners.clear()
+  for (const [k, v] of busBefore) listeners.set(k, v)
+  CFG.conversationModeBootFastLane = false
+  CFG.conversationModeWakeBatch = 1
+  sessionQueryFace = undefined
+  sessionControllerFace = undefined
+}
+// ---- T41f: a continue queued by ANOTHER plugin is respected (auto-continue)
+// auto-continue sends its own "continue" 3 s after an interrupted turn. Our
+// nudge only recognised ITS OWN source in the inbox, so the two stacked and one
+// recovery produced two turns. Any queued user message now blocks ours.
+{
+  const aMapG = new Map()
+  const ctxG = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapG.get(id), list: () => [...aMapG.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapG.get(id) }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxG, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxG.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const agent = {
+    session: fakeSession('foreign-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(agent.session, 'log', { get() { return agent.session.__events } })
+  agent.model = { current: () => ({ ...agent.selection }), select(next) { agent.selection = { ...next } } }
+  agent.followup = (message) => { agent.followed.push(message); Promise.resolve().then(() => agent.session.append('turn/start', { turn: 1 })) }
+  aMapG.set('foreign-1', agent)
+  const probe = installConversationMode(ctxG, ctxG.logger(), () => CFG)
+  // another plugin's queued continue, exactly as the host would hold it
+  agent.inbox.nextTurn.push({ id: 'x', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'auto-continue' } })
+  const first = await probe.reviveByIds(['foreign-1'], {})
+  A('T41f a continue queued by another plugin blocks ours',
+    first.results[0].started === false && agent.followed.length === 0,
+    JSON.stringify({ result: first.results[0], followed: agent.followed.length }))
+  // once the foreign message is gone, ours goes through again
+  agent.inbox.nextTurn.length = 0
+  const second = await probe.reviveByIds(['foreign-1'], {})
+  A('T41f our nudge resumes once the foreign one is gone',
+    second.results[0].started === true && agent.followed.length === 1,
+    JSON.stringify({ result: second.results[0], followed: agent.followed.length }))
+  probe.dispose()
+}
+// ---- T74r: the `superseded` gates hold WITHOUT `recovery.done` (r2-mut S2-1)
+// dispose() sets both `superseded` and `recovery.done`; the four gates this
+// PR added were called redundant because deleting any one stayed green. That
+// is only true while `done` does the blocking. Reset `done` after dispose and
+// the gates must still refuse: a retired engine must never run a sweep again.
+{
+  const aMapR = new Map()
+  let readsAfterDispose = 0
+  const ctxR = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapR.get(id), list: () => [...aMapR.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => [{ header: { id: 'ret-1', createdAt: 1, title: 'ret-1' }, live: false, persisted: true }],
+        readSession: async (id) => { readsAfterDispose += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapR.get(id) }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxR, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxR.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const engineR = installConversationMode(ctxR, ctxR.logger(), () => CFG, { test: true })
+  engineR.dispose()
+  // the ONLY thing dispose leaves in the way is now `done`; take it out
+  engineR._recovery.done = false
+  engineR._recovery.fastLaneDone = false
+  readsAfterDispose = 0
+  // dispose() clears the tick, so a timer would never reach the passes; offer
+  // them the corpus directly, as a late `.then(sweep)` would.
+  await engineR._bootFastLane()
+  await engineR._recoverySweep()
+  await settle()
+  A('T74r a retired engine reads no log even with recovery.done cleared', readsAfterDispose === 0, 'reads=' + readsAfterDispose)
+  A('T74r a retired engine claims nothing', engineR._recovery.bootRevived.size === 0 && engineR._recovery.conversations === 0, JSON.stringify({ claimed: [...engineR._recovery.bootRevived], conversations: engineR._recovery.conversations }))
+}
+// ---- T74g: the fast lane's config gates are BEHAVIOUR (r2-mut S2-2/3) ------
+// Deleting the enabled gate, the revive-window gate, the REVIVE_BATCH cap or
+// the 120-log ceiling each stayed green. These drive the engine through the
+// exposed passes and count what reaches the wire.
+{
+  const aMapH = new Map()
+  let listCalls = 0
+  let reads = 0
+  let ctxH = null
+  let resolvesH = 0
+  const mkCtx = () => {
+    ctxH = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapH.get(id), list: () => [...aMapH.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => { listCalls += 1; return Array.from({ length: 30 }, (_, i) => ({ header: { id: 'h-' + i, createdAt: 1000 + i, title: 'h-' + i }, live: false, persisted: true })) },
+        readSession: async (id) => { reads += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+      }
+      // A REAL agent, or wakeAllAbnormal skips it (`session?.id` undefined) and
+      // every 'starts nothing' assertion below is true for the wrong reason.
+      if (n === 'sessionController') return { resolveAgent: async (id) => {
+        resolvesH += 1
+        let a = aMapH.get(id)
+        if (a === undefined) {
+          a = { session: fakeSession(id), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+          Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+          a.session.__events.push(...turnLog('open'))
+          a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+          a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+          aMapH.set(id, a)
+        }
+        return { agent: a }
+      } }
+      return undefined
+    },
+    on: (k, fn) => { return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: (n) => ctxH.get(n) }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    return ctxH
+  }
+  const laneWith = async (over) => {
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: true }, over)
+    aMapH.clear()
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    resolvesH = 0
+    const claimed = await eng._bootFastLane()
+    const out = { claimed, size: eng._recovery.bootRevived.size, considered: eng._recovery.fastLane?.considered ?? 0, resolves: resolvesH }
+    eng.dispose()
+    // restore EXACTLY: keys laneWith added must go, not linger as 0/true
+    for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+    Object.assign(CFG, saved)
+    return out
+  }
+  A('T74g the lane caps at REVIVE_BATCH (12) of thirty candidates',
+    (await laneWith({})).considered === 12, JSON.stringify(await laneWith({})))
+  // A disabled policy must not even MATERIALIZE the batch: resolveAgent replays
+  // a whole log per conversation, which is the cost the lane exists to avoid.
+  A('T74g a disabled policy resolves nothing', (await laneWith({ conversationModeEnabled: false })).resolves === 0, JSON.stringify(await laneWith({ conversationModeEnabled: false })))
+  A('T74g a zero revive window starts nothing', (await laneWith({ conversationModeReviveWindowMin: 0 })).size === 0, '')
+  // the window is measured from bootAt; age it and the lane must stand down
+  {
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeReviveWindowMin: 60 })
+    aMapH.clear()
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    eng._recovery.bootAt = Date.now() - 2 * 60 * 60 * 1000
+    const aged = await eng._bootFastLane()
+    eng.dispose()
+    Object.assign(CFG, saved)
+    A('T74g an expired revive window starts nothing', aged === 0 && eng._recovery.bootRevived.size === 0, JSON.stringify({ aged, size: eng._recovery.bootRevived.size }))
+  }
+
+  A('T74g the flag itself turns the lane off', (await laneWith({ conversationModeBootFastLane: false })).resolves === 0, JSON.stringify(await laneWith({ conversationModeBootFastLane: false })))
+  // WALK_MAX_READS: the walk reads at most 120 logs and then says so
+  reads = 0
+  {
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: false })
+    const eng = installConversationMode(mkCtx(), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    eng._recovery.records = Array.from({ length: 400 }, (_, i) => ({ header: { id: 'w-' + i, createdAt: i, title: 'w-' + i }, live: false, persisted: true }))
+    for (let i = 0; i < 400; i += 1) { await eng._recoverySweep(); if (eng._recovery.done) break }
+    const snap = { reads: eng._recovery.reads, done: eng._recovery.done, note: eng._recovery.note }
+    eng.dispose()
+    Object.assign(CFG, saved)
+    A('T74g the walk stops at 120 logs and says why', snap.reads === 120 && snap.done === true && /120/.test(snap.note), JSON.stringify(snap))
+  }
+}
+
+// ---- T74h: the boot lane obeys the policy (r3 S1) ------------------------
+// The lane used to nudge the newest N directly, which put user-cancelled,
+// host-blocked and drained-plan conversations straight back on the metered
+// model — and claimed them so the policy pass could never fix them. It now
+// materializes the batch and hands it to the wake pass; these pin the three
+// outcomes.
+{
+  const aMapH2 = new Map()
+  const goalCallsH2 = []
+  let healthyH2 = false
+  let queryH2 = null
+  const ctxH2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapH2.get(id), list: () => [...aMapH2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: healthyH2 ? { percent: 0 } : { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return queryH2
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapH2.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxH2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxH2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const mkAgentH2 = (id, log) => {
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...log)
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapH2.set(id, a)
+    return a
+  }
+  const dAgent = mkAgentH2('d-1', turnLog('open'))
+  const cAgent = mkAgentH2('c-1', turnLog('aborted'))
+  const bAgent = mkAgentH2('b-1', turnLog('blocked'))
+  const okAgent = mkAgentH2('ok-1', turnLog('open'))
+  // LIVE but NOT in the lane's batch (the corpus list below omits it): the
+  // lane must leave it to the walk, or `only` is not really restricting.
+  const outAgent = mkAgentH2('out-1', turnLog('open'))
+  queryH2 = {
+    listSessions: async () => ['d-1', 'c-1', 'b-1', 'ok-1'].map((id, i) => ({ header: { id, createdAt: 4000 - i, title: id }, live: false, persisted: true })),
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+  }
+  const prevLane = CFG.conversationModeLane
+  const prevWindow = CFG.conversationModeReviveWindowMin
+  CFG.conversationModeReviveWindowMin = 720
+  CFG.conversationModeBootFastLane = true
+  CFG.conversationModeWakeBatch = 20
+  // drained plan, fallback mode: the drained one is DEMOTED, never nudged
+  healthyH2 = false
+  const engineH2 = installConversationMode(ctxH2, ctxH2.logger(), () => CFG, { test: true })
+  const run = await engineH2._bootFastLane()
+  const dText = dAgent.followed[0]?.content?.[0]?.text ?? ''
+  A('T74h a drained-plan conversation gets NO plain continue on the metered model',
+    dAgent.followed.length <= 1 && !dText.includes('Continuing.'), JSON.stringify({ run, followed: dAgent.followed.length, dText }))
+  A('T74h a drained-plan conversation is demoted and continued on the backup route',
+    dAgent.selection.model !== 'glm-5.3-flash' && dText.includes('backup'), JSON.stringify({ selection: dAgent.selection, dText }))
+  A('T74h a user-cancelled conversation is left alone', cAgent.followed.length === 0, String(cAgent.followed.length))
+  A('T74h a host-blocked conversation is left alone', bAgent.followed.length === 0, String(bAgent.followed.length))
+  A('T74h a live conversation outside the batch is left for the walk',
+    outAgent.followed.length === 0 && outAgent.selection.model === 'glm-5.3-flash' && !engineH2._recovery.bootRevived.has('out-1'),
+    JSON.stringify({ followed: outAgent.followed.length, model: outAgent.selection.model }))
+  engineH2.dispose()
+  // healthy plan: the interrupted one IS nudged
+  healthyH2 = true
+  aMapH2.clear()
+  const okAgent2 = mkAgentH2('ok-2', turnLog('open'))
+  queryH2 = {
+    listSessions: async () => [{ header: { id: 'ok-2', createdAt: 4000, title: 'ok-2' }, live: false, persisted: true }],
+    readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+  }
+  const engineH3 = installConversationMode(ctxH2, ctxH2.logger(), () => CFG, { test: true })
+  const run3 = await engineH3._bootFastLane()
+  A('T74h with a healthy plan the lane nudges the interrupted conversation', okAgent2.followed.length === 1 && run3 === 1, JSON.stringify({ run3, followed: okAgent2.followed.length }))
+  engineH3.dispose()
+  // S1-2: a conversation that cannot be resolved is NOT claimed, so the walk can still reach it
+  let resolveFails = true
+  const ctxH4 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapH4.get(id), list: () => [...aMapH4.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => ['fail-throw', 'fail-error'].map((id, i) => ({ header: { id, createdAt: 9000 - i, title: id }, live: false, persisted: true })), readSession: async () => ({ session: { id: 'fail-1' }, inheritedEventCount: 0, events: [] }) }
+      // Two refusal shapes the Host really produces: a throw (writer-held) and
+      // a resolved { error } (not-attached). Both must leave the id unclaimed.
+      if (n === 'sessionController') return { resolveAgent: async (id) => {
+        if (id === 'fail-throw') throw new Error('writer-held')
+        if (id === 'fail-error') return { error: 'not-attached' }
+        return { agent: null }
+      } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: () => undefined }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const aMapH4 = new Map()
+  {
+    const a = { session: fakeSession('fail-error'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapH4.set('fail-error', a)
+  }
+  // and a live agent for the THROW shape too: without one, dropping the
+  // `answer.error` guard is invisible (r15-mut M60).
+  {
+    const b = { session: fakeSession('fail-throw'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(b.session, 'log', { get() { return b.session.__events } })
+    b.session.__events.push(...turnLog('open'))
+    b.model = { current: () => ({ ...b.selection }), select(next) { b.selection = { ...next } } }
+    b.followup = (m) => { b.followed.push(m); Promise.resolve().then(() => b.session.append('turn/start', { turn: 1 })) }
+    aMapH4.set('fail-throw', b)
+  }
+  const engineH4 = installConversationMode(ctxH4, ctxH4.logger(), () => CFG, { test: true })
+  await engineH4._bootFastLane()
+  A('T74h a conversation the lane could not resolve is NOT claimed', engineH4._recovery.bootRevived.size === 0, JSON.stringify([...engineH4._recovery.bootRevived]))
+  engineH4.dispose()
+  CFG.conversationModeBootFastLane = false
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeLane = prevLane
+  if (prevWindow === undefined) delete CFG.conversationModeReviveWindowMin
+  else CFG.conversationModeReviveWindowMin = prevWindow
+}
+
+// ---- T66c-goal: a RESTORE re-arms the goal too (r3 GE-4) -----------------
+// restoreBatch is the other carry-on path (the manual "switch back" and the
+// restore sweep). The arm there had no behavioural pin: deleting it stayed green.
+{
+  const aMapRG = new Map()
+  const resumedRG = []
+  let goalRG = null
+  const ctxRG = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapRG.get(id), list: () => [...aMapRG.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'goals') return { get: () => goalRG, resume: (agent, ref) => { resumedRG.push({ id: agent.session.id, ref }); goalRG = { ...goalRG, activation: 'armed' }; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxRG, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxRG.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const rg = {
+    session: fakeSession('rg-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(rg.session, 'log', { get() { return rg.session.__events } })
+  rg.model = { current: () => ({ ...rg.selection }), select(next) { rg.selection = { ...next } } }
+  rg.followup = (m) => { rg.followed.push(m); Promise.resolve().then(() => rg.session.append('turn/start', { turn: 1 })) }
+  aMapRG.set('rg-1', rg)
+  const savedLaneRG = CFG.conversationModeLane
+  CFG.conversationModeLane = 'zai-coding-cn/glm-5.3-flash\ncelestia/backup'
+  const engineRG = installConversationMode(ctxRG, ctxRG.logger(), () => CFG)
+  // demote it (quota failure steps down the lane), then the restore batch switches it back
+  await engineRG.handleFailure('rg-1', { code: 'QUOTA', message: 'plan exhausted' })
+  A('T66c-goal fixture: the conversation was demoted', rg.selection.model === 'backup', JSON.stringify(rg.selection))
+  goalRG = { id: 'goal-rg', revision: 4, phase: 'active', activation: 'disarmed' }
+  const batch = await engineRG.restoreNow({ batchSize: 1 })
+  A('T66c-goal a restore batch re-arms the goal it switched back',
+    batch.restored === 1 && resumedRG.length === 1 && resumedRG[0].id === 'rg-1' && resumedRG[0].ref.revision === 4,
+    JSON.stringify({ batch, resumed: resumedRG }))
+  engineRG.dispose()
+  CFG.conversationModeLane = savedLaneRG
+}
+
+// ---- T74i: the test-only faces are NOT on a production engine (r4 S2-1) ---
+// `engine._recovery.done = true` would switch restart recovery off, and
+// `_waiting.clear()` would empty the parked queue. The faces are for smokes.
+// A commit claimed to gate them and changed only the smoke — so this pins it.
+{
+  const prod = installConversationMode(ctx, ctx.logger(), () => CFG, { appendPluginRecord: () => {} })
+  const faces = ['_recovery', '_waiting', '_bootFastLane', '_recoverySweep', '_restoreSweep', '_wakeTick']
+  const leaked = faces.filter(name => name in prod)
+  A('T74i a production engine carries none of the test-only faces', leaked.length === 0, JSON.stringify(leaked))
+  const test = installConversationMode(ctx, ctx.logger(), () => CFG, { test: true })
+  {
+    // dispose both: a live engine left on the shared listener bus leaks into
+    // later fixtures (T162 went red when these were left running)
+    const off = installConversationMode(ctx, ctx.logger(), () => ({ ...CFG, conversationModeBootFastLane: false }))
+    const on = installConversationMode(ctx, ctx.logger(), () => ({ ...CFG, conversationModeBootFastLane: true }))
+    A('T74i inspect reports whether the boot lane is on', off.inspect().bootFastLane === false && on.inspect().bootFastLane === true, 'bootFastLane surfaced')
+    off.dispose()
+    on.dispose()
+  }
+  A('T74i a test install still gets them', faces.every(name => typeof test[name] === 'object' || typeof test[name] === 'function'), JSON.stringify(faces.map(n => typeof test[n])))
+  prod.dispose()
+  test.dispose()
+}
+
+// ---- T74j: every policy action shares the pass budget (r4 S2-2) ----------
+// The demote/park branches ignored wakeBatch, so a lane batch of drained
+// conversations was re-billed all at once while the lane reported 0 started.
+{
+  const aMapJ = new Map()
+  const ctxJ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapJ.get(id), list: () => [...aMapJ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => Array.from({ length: 8 }, (_, i) => ({ header: { id: 'j-' + i, createdAt: 9000 - i, title: 'j-' + i }, live: false, persisted: true })), readSession: async () => ({ session: { id: 'x' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapJ.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxJ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxJ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (let i = 0; i < 8; i += 1) {
+    const id = 'j-' + i
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMapJ.set(id, a)
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineJ = installConversationMode(ctxJ, ctxJ.logger(), () => CFG, { test: true })
+  const started = await engineJ._bootFastLane()
+  const acted = [...aMapJ.values()].filter(a => a.followed.length > 0 || a.selection.model !== 'glm-5.3-flash').length
+  const fl = engineJ._recovery.fastLane
+  A('T74j at wakeBatch 1 the lane acts on exactly ONE drained conversation', acted === 1, JSON.stringify({ acted, started, fl }))
+  A('T74j the lane report counts every action it took, not only continues',
+    (fl.started + fl.demoted + fl.parked) === 1, JSON.stringify(fl))
+  A('T74j the rest stay unclaimed for the next tick', engineJ._recovery.bootRevived.size === 1, JSON.stringify([...engineJ._recovery.bootRevived]))
+  engineJ.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T97b: the boot-revival-only pass must NOT nudge a STUCK conversation
+// that was not active before the boot (r5 GE-2). The tick drives this pass
+// for the whole revive window; without the gate it re-nudges every stuck
+// conversation older than the window, once per tick, forever.
+{
+  const aMap97 = new Map()
+  const ctx97 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap97.get(id), list: () => [...aMap97.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctx97, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctx97.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const s97 = {
+    session: fakeSession('old-stuck'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(s97.session, 'log', { get() { return s97.session.__events } })
+  // stuck (open turn, idle agent) but the last activity is OLDER than the window:
+  // the log carries a turn/start stamped long before bootAt.
+  s97.session.__events.push({ type: 'turn/start', data: { turn: 1, at: Date.now() - 48 * 3600 * 1000 } })
+  s97.model = { current: () => ({ ...s97.selection }), select(next) { s97.selection = { ...next } } }
+  s97.followup = (m) => { s97.followed.push(m); Promise.resolve().then(() => s97.session.append('turn/start', { turn: 2 })) }
+  aMap97.set('old-stuck', s97)
+  CFG.conversationModeReviveWindowMin = 720
+  const engine97 = installConversationMode(ctx97, ctx97.logger(), () => CFG)
+  const pass = await engine97.wakeAllAbnormal({ bootRevivalOnly: true })
+  A('T97b the boot-only pass leaves a stuck-but-out-of-window conversation alone',
+    s97.followed.length === 0 && pass.submitted === 0, JSON.stringify({ followed: s97.followed.length, pass }))
+  engine97.dispose()
+}
+
+// ---- T74k: the parked-release block obeys `only` and the budget (r5 C-1/C-2)
+// It walks the WHOLE parked set, before the stuck loop. Through the lane's
+// `only` pass it un-parked conversations outside the batch; through the
+// operator's wake-all it released all 8 at wakeBatch 1.
+{
+  const mkParkCtx = (aMap, archivedIds = []) => ({
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMap.get(id), list: () => [...aMap.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'q-0', createdAt: 9000, title: 'q-0' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'q-0' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMap.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: archivedIds }
+      return undefined
+    },
+    on: (k, fn) => { return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: () => undefined }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  })
+  const mkParkedAgent = (aMap, id) => {
+    const a = {
+      session: fakeSession(id),
+      selection: { provider: 'celestia', model: 'backup' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m); Promise.resolve().then(() => a.session.append('turn/start', { turn: 1 })) }
+    aMap.set(id, a)
+    return a
+  }
+  const saved = { ...CFG }
+  CFG.conversationModeWakeBatch = 1
+  CFG.conversationModeReviveWindowMin = 720
+  // C-1: the LANE pass (only) must not release parked conversations at all
+  {
+    const aMap = new Map()
+    for (let i = 0; i < 5; i += 1) mkParkedAgent(aMap, 'q-' + i)
+    const eng = installConversationMode(mkParkCtx(aMap), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    for (let i = 0; i < 5; i += 1) eng._waiting.set('q-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: eng._recovery && {} })
+    const pass = await eng.wakeAllAbnormal({ only: new Set(['q-0']) })
+    const released = [...aMap.values()].filter(a => a.followed.length > 0).length
+    A('T74k the lane pass releases no parked conversation outside its batch', released === 0 && pass.submitted === 0, JSON.stringify({ released, pass }))
+    A('T74k the lane pass leaves the parked set intact', eng._waiting.size === 5, String(eng._waiting.size))
+    eng.dispose()
+  }
+  // C-2: the OPERATOR wake-all releases at most wakeBatch parked per call
+  {
+    const aMap = new Map()
+    for (let i = 0; i < 8; i += 1) mkParkedAgent(aMap, 'p-' + i)
+    const eng = installConversationMode(mkParkCtx(aMap), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    for (let i = 0; i < 8; i += 1) eng._waiting.set('p-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+    const pass = await eng.wakeAllAbnormal({ operator: true })
+    const released = [...aMap.values()].filter(a => a.followed.length > 0).length
+    A('T74k the operator wake-all releases at most wakeBatch parked per call', released === 1 && pass.submitted === 1, JSON.stringify({ released, pass }))
+    A('T74k the rest stay parked for the next call', eng._waiting.size === 7, String(eng._waiting.size))
+    eng.dispose()
+  }
+  // G23: an archived parked entry must not spend the one slot of this call —
+  // the archive check comes BEFORE the budget is spent.
+  {
+    const aMap = new Map()
+    for (let i = 0; i < 5; i += 1) mkParkedAgent(aMap, 'r-' + i)
+    const eng = installConversationMode(mkParkCtx(aMap, ['r-0']), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
+    for (let i = 0; i < 5; i += 1) eng._waiting.set('r-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+    const pass = await eng.wakeAllAbnormal({ operator: true })
+    const released = [...aMap.entries()].filter(([id, a]) => a.followed.length > 0).map(([id]) => id)
+    A('T74k an archived parked entry does not spend the call\'s slot',
+      released.length === 1 && released[0] !== 'r-0' && pass.submitted === 1,
+      JSON.stringify({ released, pass }))
+    eng.dispose()
+  }
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74l: a lane-handled conversation is not banned for life (r5 C-3) ---
+// `bootRevived` used to be a lifetime skip: after the lane nudged a
+// conversation, the operator's explicit wake-all could never reach it again,
+// even once its turn had landed and it had gone stuck afresh. The claim is
+// cleared on turn/end, so the manual path reaches it again.
+{
+  const aMapL = new Map()
+  const ctxL = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapL.get(id), list: () => [...aMapL.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'l-1', createdAt: 9000, title: 'l-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'l-1' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapL.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxL, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxL.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const l = {
+    session: fakeSession('l-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(l.session, 'log', { get() { return l.session.__events } })
+  l.session.__events.push(...turnLog('open'))
+  l.model = { current: () => ({ ...l.selection }), select(next) { l.selection = { ...next } } }
+  l.followup = (m) => { l.followed.push(m) }
+  aMapL.set('l-1', l)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineL = installConversationMode(ctxL, ctxL.logger(), () => CFG, { test: true })
+  await engineL._bootFastLane()
+  A('T74l fixture: the lane nudged it and claimed it', l.followed.length === 1 && engineL._recovery.bootRevived.has('l-1'), JSON.stringify({ followed: l.followed.length, claimed: [...engineL._recovery.bootRevived] }))
+  // while the nudge is in flight, the operator's wake-all leaves it alone
+  await engineL.wakeAllAbnormal()
+  A('T74l while the nudge is in flight the wake-all leaves it alone', l.followed.length === 1, String(l.followed.length))
+  // the turn lands (the host writes turn/end through session/event)
+  emitEvent('session/event', l.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'end' } } })
+  A('T74l the claim is cleared when the turn lands', !engineL._recovery.bootRevived.has('l-1'), JSON.stringify([...engineL._recovery.bootRevived]))
+  // it goes stuck again: a new open turn, idle agent
+  l.session.__events.push({ type: 'turn/start', data: { turn: 2 } })
+  await engineL.wakeAllAbnormal()
+  A('T74l the operator wake-all reaches it again once it is stuck afresh', l.followed.length === 2, String(l.followed.length))
+  engineL.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74m: the lane survives a slow cold corpus list (r6 S2) ---------------
+// On the real host (1062 records) the cold listSessions took longer than the
+// 20 s list budget; the lane gave up before writing its report and never ran.
+// It now shares the walk's once-per-process snapshot (no budget), so a slow
+// first list delays it instead of killing it.
+{
+  const aMapM = new Map()
+  let lists = 0
+  const ctxM = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapM.get(id), list: () => [...aMapM.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        // the smoke's clock is faked, so 'slow' is expressed as an extra await, not a timer
+        listSessions: async () => { lists += 1; await Promise.resolve(); return [{ header: { id: 'slow-1', createdAt: 9000, title: 'slow-1' }, live: false, persisted: true }] },
+        readSession: async () => ({ session: { id: 'x' }, inheritedEventCount: 0, events: [] }),
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapM.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxM, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxM.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const sm = {
+    session: fakeSession('slow-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(sm.session, 'log', { get() { return sm.session.__events } })
+  sm.session.__events.push(...turnLog('open'))
+  sm.model = { current: () => ({ ...sm.selection }), select(next) { sm.selection = { ...next } } }
+  sm.followup = (m) => { sm.followed.push(m); Promise.resolve().then(() => sm.session.append('turn/start', { turn: 1 })) }
+  aMapM.set('slow-1', sm)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineM = installConversationMode(ctxM, ctxM.logger(), () => CFG, { test: true })
+  const started = await engineM._bootFastLane()
+  A('T74m the lane runs after a slow cold corpus list', started === 1 && sm.followed.length === 1, JSON.stringify({ started, followed: sm.followed.length, fl: engineM._recovery.fastLane }))
+  A('T74m the lane leaves a report instead of null', engineM._recovery.fastLane !== null && engineM._recovery.fastLane.started === 1, JSON.stringify(engineM._recovery.fastLane))
+  // the walk must find the snapshot already there: a lane that listed on its own
+  // would leave the walk to list a second time (the real host pays 20 s each)
+  await engineM._recoverySweep()
+  A('T74m the corpus is listed once, shared with the walk', lists === 1, 'lists=' + lists)
+  engineM.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74n: a demote that did NOT carry on releases the claim (r8 C1) -----
+// The demote branch claimed unconditionally. When a foreign plugin's queued
+// continue (or a throwing agent) blocked our nudge, the conversation sat on
+// the backup with zero turns and a claim no turn/end would ever clear — the
+// operator's wake-all skipped it forever.
+{
+  const aMapN = new Map()
+  const ctxN = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapN.get(id), list: () => [...aMapN.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'n-1', createdAt: 9000, title: 'n-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'n-1' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapN.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxN, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxN.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const n1 = {
+    session: fakeSession('n-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(n1.session, 'log', { get() { return n1.session.__events } })
+  n1.session.__events.push(...turnLog('open'))
+  n1.model = { current: () => ({ ...n1.selection }), select(next) { n1.selection = { ...next } } }
+  n1.followup = (m) => { n1.followed.push(m); Promise.resolve().then(() => n1.session.append('turn/start', { turn: 1 })) }
+  // auto-continue already queued its own continue: our nudge will be refused
+  n1.inbox.nextTurn.push({ id: 'x', role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'auto-continue' } })
+  aMapN.set('n-1', n1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineN = installConversationMode(ctxN, ctxN.logger(), () => CFG, { test: true })
+  await engineN._bootFastLane()
+  A('T74n fixture: demoted onto the backup, but our nudge was refused',
+    n1.selection.model === 'backup' && n1.followed.length === 0, JSON.stringify({ model: n1.selection.model, followed: n1.followed.length }))
+  A('T74n a demote that did not carry on does not keep the claim', !engineN._recovery.bootRevived.has('n-1'), JSON.stringify([...engineN._recovery.bootRevived]))
+  // the operator clears the foreign continue and wakes everything: the
+  // conversation is already on the backup with a drained plan, so 'reaching
+  // it' means the pass considers it (here: parks it) instead of skipping.
+  n1.inbox.nextTurn.length = 0
+  const pass = await engineN.wakeAllAbnormal()
+  A('T74n the operator wake-all reaches it afterwards', pass.considered === 1 && pass.skipped === 0, JSON.stringify(pass))
+  engineN.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74o: a tick that arrives mid-lane waits instead of listing again (r8 C2)
+// fastLaneDone used to be set at lane ENTRY, so the next tick's sweep ran
+// while the lane was still awaiting the cold list and listed the corpus a
+// second time — the cost the shared snapshot exists to avoid.
+{
+  const aMapO = new Map()
+  let lists = 0
+  let releaseList = null
+  const ctxO = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapO.get(id), list: () => [...aMapO.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => { lists += 1; await new Promise(r => { releaseList = r }); return [{ header: { id: 'o-1', createdAt: 9000, title: 'o-1' }, live: false, persisted: true }] },
+        readSession: async () => ({ session: { id: 'o-1' }, inheritedEventCount: 0, events: [] }),
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapO.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxO, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxO.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const o1 = {
+    session: fakeSession('o-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(o1.session, 'log', { get() { return o1.session.__events } })
+  o1.session.__events.push(...turnLog('open'))
+  o1.model = { current: () => ({ ...o1.selection }), select(next) { o1.selection = { ...next } } }
+  o1.followup = (m) => { o1.followed.push(m); Promise.resolve().then(() => o1.session.append('turn/start', { turn: 1 })) }
+  aMapO.set('o-1', o1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineO = installConversationMode(ctxO, ctxO.logger(), () => CFG, { test: true })
+  // tick N: the lane starts and is now parked on the cold list
+  const laneRun = engineO._bootFastLane()
+  A('T74o the lane is in flight and not yet done', engineO._recovery.fastLaneDone === false && engineO._recovery.laneInFlight !== null, JSON.stringify({ done: engineO._recovery.fastLaneDone, inFlight: engineO._recovery.laneInFlight !== null }))
+  // tick N+1 arrives before the list resolves: the sweep must WAIT, not list
+  let sweepRan = false
+  const sweepRun = engineO._recoverySweep().then(() => { sweepRan = true })
+  await settle()
+  A('T74o a tick that arrives mid-lane does not start a second list', lists === 1 && !sweepRan, JSON.stringify({ lists, sweepRan }))
+  releaseList()
+  await laneRun
+  await sweepRun
+  A('T74o after the lane lands the sweep runs on the shared snapshot', lists === 1 && sweepRan && engineO._recovery.fastLaneDone === true, JSON.stringify({ lists, sweepRan, done: engineO._recovery.fastLaneDone }))
+  engineO.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+
+// T74o-b: the sweep waits for the lane to FINISH, not only for the list to
+// land. T74o parks the cold list, so the read memo alone keeps the sweep off
+// a second list — a reviewer deleted the sweep's wait and T74o stayed green.
+// Here the list returns at once and the LANE is the one parked (inside
+// resolveAgent): only the sweep's own wait can hold it back.
+{
+  const aMapOb = new Map()
+  let readsOb = 0
+  let releaseResolve = null
+  const ctxOb = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapOb.get(id), list: () => [...aMapOb.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => [{ header: { id: 'ob-1', createdAt: 9000, title: 'ob-1' }, live: false, persisted: true }],
+        readSession: async (id) => { readsOb += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { await new Promise(r => { releaseResolve = r }); return { agent: aMapOb.get(id) } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxOb, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxOb.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const ob = {
+    session: fakeSession('ob-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(ob.session, 'log', { get() { return ob.session.__events } })
+  ob.session.__events.push(...turnLog('open'))
+  ob.model = { current: () => ({ ...ob.selection }), select(next) { ob.selection = { ...next } } }
+  ob.followup = (m) => { ob.followed.push(m); Promise.resolve().then(() => ob.session.append('turn/start', { turn: 1 })) }
+  aMapOb.set('ob-1', ob)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineOb = installConversationMode(ctxOb, ctxOb.logger(), () => CFG, { test: true })
+  const laneRun = engineOb._bootFastLane()
+  await settle()
+  // the list has landed; the lane is now parked inside resolveAgent
+  let sweepRan = false
+  const sweepRun = engineOb._recoverySweep().then(() => { sweepRan = true })
+  await settle()
+  A('T74o-b the sweep waits while the lane is still materializing', readsOb === 0 && !sweepRan, JSON.stringify({ reads: readsOb, sweepRan }))
+  releaseResolve()
+  await laneRun
+  await sweepRun
+  A('T74o-b once the lane lands the sweep proceeds', sweepRan && engineOb._recovery.fastLaneDone === true, JSON.stringify({ sweepRan, done: engineOb._recovery.fastLaneDone }))
+  engineOb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74r-b: a lane disposed mid-list must not act when the list lands (r10 S1)
+// The lane checked `superseded` only at entry. A settings re-install disposes
+// the old engine while its cold list is pending; the retired lane then went on
+// to resolve, select and nudge live sessions — one lane member deeper than the
+// surviving engine would have gone (a reviewer probe).
+{
+  const aMapRb = new Map()
+  let releaseListRb = null
+  const traceRb = []
+  const ctxRb = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapRb.get(id), list: () => [...aMapRb.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => { await new Promise(r => { releaseListRb = r }); return [{ header: { id: 'rb-1', createdAt: 9000, title: 'rb-1' }, live: false, persisted: true }] },
+        readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { traceRb.push('resolve'); return { agent: aMapRb.get(id) } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxRb, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxRb.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const rb = {
+    session: fakeSession('rb-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(rb.session, 'log', { get() { return rb.session.__events } })
+  rb.session.__events.push(...turnLog('open'))
+  rb.model = { current: () => ({ ...rb.selection }), select(next) { traceRb.push('select'); rb.selection = { ...next } } }
+  rb.followup = (m) => { traceRb.push('followup'); rb.followed.push(m) }
+  aMapRb.set('rb-1', rb)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineRb = installConversationMode(ctxRb, ctxRb.logger(), () => CFG, { test: true })
+  const laneRun = engineRb._bootFastLane()
+  await settle()
+  // the settings re-install retires this engine while the cold list is pending
+  engineRb.dispose()
+  releaseListRb()
+  await laneRun
+  A('T74r-b a lane disposed mid-list does not resolve or touch any conversation', traceRb.length === 0 && rb.followed.length === 0 && engineRb._recovery.bootRevived.size === 0, JSON.stringify({ trace: traceRb, followed: rb.followed.length, claimed: [...engineRb._recovery.bootRevived] }))
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74s: the automatic way back re-arms the goal after a restart (r12 S1-1)
+// demote()'s re-arm rides the process-local armedMemory, which is EMPTY in a
+// fresh engine — the restart case. So a conversation whose plan was drained at
+// boot got parked, then released when the plan came back, with a nudge but a
+// goal still marked waiting-to-resume (the host shows that literally).
+{
+  const aMapS = new Map()
+  const resumedS = []
+  let goalS = null
+  let drainedS = false
+  const ctxS = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapS.get(id), list: () => [...aMapS.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: drainedS ? 100 : 0 } } } } }) }
+      if (n === 'goals') return { get: () => goalS, resume: (agent, ref) => { resumedS.push({ id: agent.session.id, ref }); goalS = { ...goalS, activation: 'armed' }; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxS, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxS.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const s1 = {
+    session: fakeSession('s-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(s1.session, 'log', { get() { return s1.session.__events } })
+  s1.session.__events.push(...turnLog('open'))
+  s1.model = { current: () => ({ ...s1.selection }), select(next) { s1.selection = { ...next } } }
+  s1.followup = (m) => { s1.followed.push(m); Promise.resolve().then(() => s1.session.append('turn/start', { turn: 1 })) }
+  aMapS.set('s-1', s1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineS = installConversationMode(ctxS, ctxS.logger(), () => CFG, { test: true })
+  // the shape a restart leaves: parked after a drained plan, goal disarmed
+  engineS._waiting.set('s-1', { until: Date.now() - 1, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+  A('T74s fixture: it is parked for the release', engineS._waiting.has('s-1'), JSON.stringify([...engineS._waiting.keys()]))
+  // the plan comes back: the automatic tick releases it
+  drainedS = false
+  goalS = { id: 'goal-s', revision: 6, phase: 'active', activation: 'disarmed' }
+  // the automatic way back is wakeTick -> release, NOT the operator button
+  await engineS._wakeTick()
+  A('T74s the automatic release re-arms the goal after a restart',
+    resumedS.length === 1 && resumedS[0].id === 's-1' && resumedS[0].ref.revision === 6,
+    JSON.stringify({ resumed: resumedS, followed: s1.followed.length, waiting: [...engineS._waiting.keys()] }))
+  engineS.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// T74s-b: a release that could not be delivered must not keep the lane claim.
+// release()/operator-release used to drop the park, fail the nudge, and leave
+// the claim behind — no turn opens, so nothing clears it and the operator's
+// wake-all skips the conversation forever (r12 S1-2).
+{
+  const aMapSb = new Map()
+  const ctxSb = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapSb.get(id), list: () => [...aMapSb.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxSb, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxSb.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const sb = {
+    session: fakeSession('sb-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(sb.session, 'log', { get() { return sb.session.__events } })
+  sb.session.__events.push(...turnLog('open'))
+  sb.model = { current: () => ({ ...sb.selection }), select(next) { sb.selection = { ...next } } }
+  // a throwing agent: the nudge is accepted by followup() but the promise rejects
+  sb.followup = () => { throw new Error('writer-held') }
+  aMapSb.set('sb-1', sb)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineSb = installConversationMode(ctxSb, ctxSb.logger(), () => CFG, { test: true })
+  engineSb._waiting.set('sb-1', { until: Date.now() - 1, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+  engineSb._recovery.bootRevived.add('sb-1')
+  await engineSb._wakeTick()
+  A('T74s-b a release the agent refused does not keep the lane claim',
+    !engineSb._recovery.bootRevived.has('sb-1'), JSON.stringify([...engineSb._recovery.bootRevived]))
+  // the OTHER two send-failure paths drop it too: restoreBatch and the
+  // operator's parked release (same shape, different door).
+  {
+    const aMapSc = new Map()
+    const ctxSc = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapSc.get(id), list: () => [...aMapSc.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxSc, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxSc.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const sc = {
+      session: fakeSession('sc-1'),
+      selection: { provider: 'celestia', model: 'backup' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(sc.session, 'log', { get() { return sc.session.__events } })
+    sc.model = { current: () => ({ ...sc.selection }), select(next) { sc.selection = { ...next } } }
+    sc.followup = () => { throw new Error('writer-held') }
+    aMapSc.set('sc-1', sc)
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+    const engineSc = installConversationMode(ctxSc, ctxSc.logger(), () => CFG, { test: true })
+    // operator release of an already-demoted parked conversation
+    engineSc._waiting.set('sc-1', { until: Date.now() - 1, deadline: Date.now() + 3600000, since: Date.now(), entry: { demoted: true } })
+    engineSc._recovery.bootRevived.add('sc-1')
+    await engineSc.wakeAllAbnormal({ operator: true })
+    A('T74s-b an operator release the agent refused does not keep the lane claim',
+      !engineSc._recovery.bootRevived.has('sc-1'), JSON.stringify([...engineSc._recovery.bootRevived]))
+    engineSc.dispose()
+    for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+    Object.assign(CFG, saved)
+  }  engineSb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// T74r-c: dispose landing in the RESOLVE or PLAN-STATE window must also stop
+// the engine (r13 S1: T74r-b only sealed the cold-list window).
+{
+  const mkTrap = (trapB) => {
+    const aMapT = new Map()
+    const traceT = []
+    let releaseT = null
+    const ctxT = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapT.get(id), list: () => [...aMapT.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => { if (trapB) await new Promise(r => { releaseT = r }); return { codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } } } }
+        if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 't-1', createdAt: 9000, title: 't-1' }, live: false, persisted: true }], readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }) }
+        if (n === 'sessionController') return { resolveAgent: async (id) => { if (!trapB) await new Promise(r => { releaseT = r }); traceT.push('resolve'); return { agent: aMapT.get(id) } } }
+        if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxT, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxT.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const t1 = {
+      session: fakeSession('t-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(t1.session, 'log', { get() { return t1.session.__events } })
+    t1.session.__events.push(...turnLog('open'))
+    t1.model = { current: () => ({ ...t1.selection }), select(next) { traceT.push('select'); t1.selection = { ...next } } }
+    t1.followup = (m) => { traceT.push('followup'); t1.followed.push(m) }
+    aMapT.set('t-1', t1)
+    return { ctxT, traceT, getRelease: () => releaseT, agent: t1 }
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  for (const [label, trapB] of [['resolve', false], ['plan-state', true]]) {
+    const { ctxT, traceT, getRelease, agent } = mkTrap(trapB)
+    const engineT = installConversationMode(ctxT, ctxT.logger(), () => CFG, { test: true })
+    const laneRun = trapB ? engineT.wakeAllAbnormal({ operator: true }) : engineT._bootFastLane()
+    await settle()
+    engineT.dispose()
+    getRelease()?.()
+    await laneRun.catch(() => {})
+    await settle()
+    A(`T74r-c a dispose inside the ${label} window stops the engine`,
+      !traceT.includes('select') && !traceT.includes('followup') && agent.followed.length === 0 && engineT._recovery.bootRevived.size === 0,
+      JSON.stringify({ trace: traceT, followed: agent.followed.length }))
+  }
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// T74s-c: restoreBatch's send-failure claim cleanup (r14 R32). The comment in
+// the source says all three doors drop the claim; only two were driven.
+// T74r-d: a dispose landing in the FIRST resolve stops the loop before the
+// second candidate (r14 N01: T74r-c has a single candidate).
+{
+  const aMapU = new Map()
+  const ctxU = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU.get(id), list: () => [...aMapU.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (const id of ['u-1']) {
+    const a = { session: fakeSession(id), selection: { provider: 'celestia', model: 'backup' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = () => { throw new Error('writer-held') }
+    aMapU.set(id, a)
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineU = installConversationMode(ctxU, ctxU.logger(), () => CFG, { test: true })
+  // a demoted episode, with the lane claim taken
+  await engineU.handleFailure('u-1', { code: 'QUOTA', message: 'plan exhausted' })
+  engineU._recovery.bootRevived.add('u-1')
+  await engineU.restoreNow({ batchSize: 1 })
+  A('T74s-c a restore whose nudge was refused does not keep the lane claim',
+    !engineU._recovery.bootRevived.has('u-1'), JSON.stringify([...engineU._recovery.bootRevived]))
+  engineU.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+{
+  const aMapV2 = new Map()
+  const traceV2 = []
+  let releaseV2 = null
+  const ctxV2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapV2.get(id), list: () => [...aMapV2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => ['v-1', 'v-2'].map((id, i) => ({ header: { id, createdAt: 9000 - i, title: id }, live: false, persisted: true })), readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { traceV2.push('resolve:' + id); if (id === 'v-1') await new Promise(r => { releaseV2 = r }); return { agent: aMapV2.get(id) } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (const id of ['v-1', 'v-2']) {
+    const a = { session: fakeSession(id), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m) }
+    aMapV2.set(id, a)
+  }
+  const savedV2 = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineV2 = installConversationMode(ctxV2, ctxV2.logger(), () => CFG, { test: true })
+  const laneRun = engineV2._bootFastLane()
+  await settle()
+  engineV2.dispose()
+  releaseV2?.()
+  await laneRun.catch(() => {})
+  await settle()
+  A('T74r-d a dispose inside the first resolve stops the second from being resolved',
+    traceV2.filter(t => t === 'resolve:v-2').length === 0,
+    JSON.stringify(traceV2))
+  for (const key of Object.keys(CFG)) if (!(key in savedV2)) delete CFG[key]
+  Object.assign(CFG, savedV2)
+}
+
+// ---- T74t: a boot-pass DEMOTE also re-arms the goal after a restart (r14 S1)
+// demote()'s own re-arm rides armedMemory, empty in a fresh engine. T74s
+// covered park -> release; this is the demote path the boot pass takes when
+// the plan is drained and a backup exists.
+{
+  const aMapT2 = new Map()
+  const resumedT2 = []
+  let goalT2 = null
+  const ctxT2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapT2.get(id), list: () => [...aMapT2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'goals') return { get: () => goalT2, resume: (agent, ref) => { resumedT2.push({ id: agent.session.id, ref }); goalT2 = { ...goalT2, activation: 'armed' }; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxT2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxT2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const t2 = {
+    session: fakeSession('t2-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(t2.session, 'log', { get() { return t2.session.__events } })
+  t2.session.__events.push(...turnLog('open'))
+  t2.model = { current: () => ({ ...t2.selection }), select(next) { t2.selection = { ...next } } }
+  t2.followup = (m) => { t2.followed.push(m); Promise.resolve().then(() => t2.session.append('turn/start', { turn: 1 })) }
+  aMapT2.set('t2-1', t2)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  goalT2 = { id: 'goal-t2', revision: 7, phase: 'active', activation: 'disarmed' }
+  const engineT2 = installConversationMode(ctxT2, ctxT2.logger(), () => CFG, { test: true })
+  await engineT2.wakeAllAbnormal({ operator: true })
+  A('T74t a boot-pass demote re-arms the goal after a restart',
+    t2.selection.model === 'backup' && resumedT2.length === 1 && resumedT2[0].id === 't2-1' && resumedT2[0].ref.revision === 7,
+    JSON.stringify({ model: t2.selection.model, resumed: resumedT2, followed: t2.followed.length }))
+  engineT2.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74r-e: dispose during the plan-reset await inside handleFailure (r16 S1)
+// handleFailure parked after `await nextResetAt(...)` even when a dispose had
+// landed during that await, and armWake then nudged live sessions on a retired
+// engine. Same class as T74r-c, another door.
+{
+  const aMapRe = new Map()
+  let releaseRe = null
+  const followedRe = []
+  const ctxRe = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapRe.get(id), list: () => [...aMapRe.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => { await new Promise(r => { releaseRe = r }); return { codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } } } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxRe, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxRe.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const re1 = {
+    session: fakeSession('re-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: followedRe, status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(re1.session, 'log', { get() { return re1.session.__events } })
+  re1.model = { current: () => ({ ...re1.selection }), select(next) { re1.selection = { ...next } } }
+  re1.followup = (m) => { followedRe.push(m) }
+  aMapRe.set('re-1', re1)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeStrategy: 'pause', conversationModeBootFastLane: false, conversationModeReviveWindowMin: 720 })
+  const engineRe = installConversationMode(ctxRe, ctxRe.logger(), () => CFG, { test: true })
+  const failRun = engineRe.handleFailure('re-1', { code: 'QUOTA', message: 'plan exhausted' })
+  await settle()
+  engineRe.dispose()
+  releaseRe?.()
+  await failRun
+  await settle()
+  A('T74r-e a dispose during the reset-time await leaves nothing parked',
+    engineRe._waiting.size === 0 && followedRe.length === 0,
+    JSON.stringify({ waiting: [...engineRe._waiting.keys()], followed: followedRe.length }))
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74m-b: the lane in-flight marker is cleared when it settles (r17 S2-1)
+// which bypassed the walk's 20 s list budget. The lane now clears the marker
+// in a `.then`, so a wedged list only delays one wait instead of wedging the
+// whole process.
+{
+  let releaseM = null
+  let settled = false
+  const aMapMb = new Map()
+  const ctxMb = {
+    get: (n) => {
+      if (n === 'sessionQuery') return { listSessions: async () => { lists = (lists || 0) + 1; return [] } }
+      return undefined
+    },
+    on: () => () => {},
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: () => undefined }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true })
+  const engineMb = installConversationMode(ctxMb, ctxMb.logger(), () => CFG, { test: true })
+  const run = engineMb._bootFastLane()
+  A('T74m-b fixture: the lane is in flight on a cold list', engineMb._recovery.laneInFlight !== null, 'inFlight set')
+  await run
+  await settle()
+  A('T74m-b the in-flight marker clears when the lane settles', engineMb._recovery.laneInFlight === null, 'inFlight=' + (engineMb._recovery.laneInFlight !== null))
+  engineMb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74r-f: wakeConversation itself must stop after its awaits (r18 S2-1)
+// `sendInto` gates nudges, but a retired engine still materialized the session
+// and re-armed a LIVE conversation's goal (`goals.resume`) when the dispose
+// landed inside the resolve await. T74r-b/d/c/e cover the lane and the pass,
+// not this function.
+{
+  const aMapWf = new Map()
+  const resumedWf = []
+  let goalWf = null
+  let releaseWf = null
+  const ctxWf = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapWf.get(id), list: () => [...aMapWf.values()] }
+      if (n === 'goals') return { get: () => goalWf, resume: (agent, ref) => { resumedWf.push(agent.session.id); goalWf = { ...goalWf, activation: 'armed' }; return true } }
+      if (n === 'sessionController') return { resolveAgent: async () => { await new Promise(r => { releaseWf = r }); return { agent: aMapWf.get('wf-1') } } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxWf, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxWf.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const wf = {
+    session: fakeSession('wf-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(wf.session, 'log', { get() { return wf.session.__events } })
+  wf.session.__events.push(...turnLog('open'))
+  // running: the already-running branch is the one that arms the goal
+  wf.status = 'running'
+  wf.model = { current: () => ({ ...wf.selection }), select(next) { wf.selection = { ...next } } }
+  wf.followup = (m) => { wf.followed.push(m) }
+  aMapWf.set('wf-1', wf)
+  goalWf = { id: 'goal-wf', revision: 3, phase: 'active', activation: 'disarmed' }
+  const engineWf = installConversationMode(ctxWf, ctxWf.logger(), () => CFG, { test: true })
+  const reviveRun = engineWf.reviveByIds(['wf-1'], {})
+  await settle()
+  engineWf.dispose()
+  releaseWf?.()
+  const reviveAnswer = await reviveRun.catch(() => null)
+  await settle()
+  A('T74r-f a dispose inside the resolve await stops wakeConversation arming the goal',
+    resumedWf.length === 0 && wf.followed.length === 0,
+    JSON.stringify({ resumed: resumedWf, followed: wf.followed.length, answer: reviveAnswer }))
+  engineWf.dispose()
+}
+// ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
+// sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
+// fall into the operator-only release block (it keyed on `only === null`), so
+// a parked conversation was nudged and re-parked in the same pass on every
+// automatic tick. The release now needs an explicit `operator: true`.
+{
+  const aMapP2 = new Map()
+  let reads2 = 0
+  const ctxP2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP2.get(id), list: () => [...aMapP2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'pk-1', createdAt: 9000, title: 'pk-1' }, live: false, persisted: true }], readSession: async (id) => { reads2 += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } } }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { const a = aMapP2.get(id); return { agent: a } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const pk = {
+    session: fakeSession('pk-1'),
+    selection: { provider: 'celestia', model: 'backup' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(pk.session, 'log', { get() { return pk.session.__events } })
+  pk.session.__events.push(...turnLog('open'))
+  pk.model = { current: () => ({ ...pk.selection }), select(next) { pk.selection = { ...next } } }
+  pk.followup = (m) => { pk.followed.push(m); Promise.resolve().then(() => pk.session.append('turn/start', { turn: 1 })) }
+  aMapP2.set('pk-1', pk)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineP2 = installConversationMode(ctxP2, ctxP2.logger(), () => CFG, { test: true })
+  // it is parked (plan drained) and the corpus lists it as interrupted
+  engineP2._waiting.set('pk-1', { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+  await engineP2._recoverySweep()
+  A('T74p the automatic sweep leaves a parked conversation parked', engineP2._waiting.has('pk-1') && pk.followed.length === 0, JSON.stringify({ parked: engineP2._waiting.has('pk-1'), followed: pk.followed.length }))
+  // the operator's explicit wake-all still releases it
+  await engineP2.wakeAllAbnormal({ operator: true })
+  A('T74p the operator wake-all releases it', !engineP2._waiting.has('pk-1') && pk.followed.length >= 1, JSON.stringify({ parked: engineP2._waiting.has('pk-1'), followed: pk.followed.length }))
+  engineP2.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// T74q: a manual revive of an ARCHIVED conversation is refused, not un-archived
+// (base guard, never pinned: a reviewer mutation made reviveByIds un-archive
+// and nudge an archived conversation when the Host exposes an unarchive face).
+{
+  const aMapQ = new Map()
+  let unarchived = 0
+  const followedQ = []
+  const ctxQ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapQ.get(id), list: () => [...aMapQ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapQ.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: ['arch-q'], unarchiveSession: async () => { unarchived += 1; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxQ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxQ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const q = { session: fakeSession('arch-q'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: followedQ, status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+  Object.defineProperty(q.session, 'log', { get() { return q.session.__events } })
+  q.session.__events.push(...turnLog('open'))
+  q.model = { current: () => ({ ...q.selection }), select(next) { q.selection = { ...next } } }
+  q.followup = (m) => { followedQ.push(m) }
+  aMapQ.set('arch-q', q)
+  const engineQ = installConversationMode(ctxQ, ctxQ.logger(), () => CFG)
+  const revived = await engineQ.reviveByIds(['arch-q'], {})
+  A('T74q a manual revive of an archived conversation is refused and does not un-archive it',
+    revived.results[0].ok === false && revived.results[0].archived === true && followedQ.length === 0,
+    JSON.stringify({ result: revived.results[0], followed: followedQ.length }))
+  engineQ.dispose()
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
@@ -4933,7 +7057,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   await engineV2.handleFailure('parked-112', { code: 'QUOTA', message: 'quota' })
   const parkedFirst = engineV2.inspect().waiting.some(w => w.sessionId === 'parked-112')
   const followedBefore = v2.followed.length
-  const summary = await engineV2.wakeAllAbnormal()
+  const summary = await engineV2.wakeAllAbnormal({ operator: true })
   A('T112 the parked-and-demoted state exists (precondition)',
     parkedFirst === true,
     JSON.stringify(engineV2.inspect().waiting.map(w => w.sessionId)))
@@ -6510,6 +8634,35 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
   sessionControllerFace = undefined
 }
 
+// T150g: a brief whose session the Host REFUSES to resolve must not be
+// reported as delivered (base guard, never pinned — a reviewer mutation
+// turned a refused brief into ok:true plus a real message).
+{
+  const aMapG = new Map()
+  const followedG = []
+  const ctxG = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapG.get(id), list: () => [...aMapG.values()] }
+      if (n === 'sessionController') return { resolveAgent: async () => ({ error: 'not-attached' }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxG, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxG.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const g = { session: fakeSession('g-refused'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: followedG, status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+  g.model = { current: () => ({ ...g.selection }), select(next) { g.selection = { ...next } } }
+  g.followup = (m) => { followedG.push(m) }
+  aMapG.set('g-refused', g)
+  const engineG = installConversationMode(ctxG, ctxG.logger(), () => CFG)
+  const refused = await engineG.injectBrief('g-refused', 'do X')
+  A('T150g a brief the Host refused to resolve is not reported as delivered',
+    refused.ok === false && refused.reason === 'resolve-refused' && followedG.length === 0,
+    JSON.stringify({ refused, followed: followedG.length }))
+  engineG.dispose()
+}
+
 // T150b: ROUTE EXISTENCE. T150 exercises the engine methods directly, so a
 // deleted or unwired route stays invisible to it (the same blind spot T123
 // closed for /revive-all). Assert the four hot routes and their engine
@@ -8053,6 +10206,88 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
     const after = listeners.get('goal/activation-changed')?.length ?? 0
    A('T162 dispose() removes the goal activation listener', before - after === 1, before + '->' + after)
  }
+
+
+// ---- T74u: a served conversation is skipped WITHOUT a claim (r18 S1) ------
+// The boot pass finds a pre-restart-active conversation whose demoted
+// episode is already open: there is nothing to do, so it is skipped. That
+// branch used to record a `bootRevived` claim anyway. Base read that claim as
+// "not boot-active" only; this PR turned it into an unconditional early skip
+// placed BEFORE `bootActive` is computed, so the claim had no clearing path at
+// all: the three send-failure releases all require an attempt that never
+// happens, and no `turn/end` ever arrives because no turn was opened. The
+// conversation then became invisible to BOTH the automatic tick and the
+// operator's explicit wake-all - a metered backup session silently dead until
+// the plan reset or the process restarted again (reviewer probe, head vs base
+// differential).
+//
+// The regression is "a claim that nothing can clear", so the assertion is on
+// the claim, not only on the skip.
+{
+  const aMapU = new Map()
+  const ctxU = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU.get(id), list: () => [...aMapU.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'u-1', createdAt: 9000, title: 'u-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'u-1' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapU.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const u = {
+    session: fakeSession('u-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(u.session, 'log', { get() { return u.session.__events } })
+  // Pre-restart activity: a demoted episode that is still open, with a clean
+  // turn/end a minute before boot. The conversation therefore reads as
+  // boot-active (it was live across the restart) AND already demoted.
+  u.session.__events.push(
+    { type: 'turn/start', time: NOW - 60000, data: { turn: 1 } },
+    demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, { provider: 'celestia', model: 'backup' }),
+    { type: 'turn/end', time: NOW - 59000, data: { turn: 1, reason: { kind: 'completed' } } },
+  )
+  // It is on the backup route now, which is what `stateOf().demoted` reports.
+  u.selection = { provider: 'celestia', model: 'backup' }
+  u.model = { current: () => ({ ...u.selection }), select(next) { u.selection = { ...next } } }
+  u.followup = (m) => { u.followed.push(m) }
+  aMapU.set('u-1', u)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 4, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineU = installConversationMode(ctxU, ctxU.logger(), () => CFG, { test: true })
+  // Seed the demoted episode the way the engine does: read the log.
+  await engineU._restoreSweep()
+  A('T74u fixture: the conversation is demoted with its episode open',
+    engineU.inspect().demoted.some(d => d.sessionId === 'u-1'),
+    JSON.stringify(engineU.inspect().demoted))
+  const first = await engineU.wakeAllAbnormal()
+  A('T74u a served conversation is not nudged a second time',
+    u.followed.length === 0,
+    JSON.stringify({ followed: u.followed.length, summary: first }))
+  // THE REGRESSION: the skip must not leave a claim nothing can clear.
+  A('T74u and the skip leaves no bootRevived claim behind',
+    !engineU._recovery.bootRevived.has('u-1'),
+    JSON.stringify([...engineU._recovery.bootRevived]))
+  // Now it is genuinely stuck (an open turn that never ended) and the
+  // operator asks for everything: the pass must CONSIDER it, not skip it at
+  // the served-conversation branch. (With the regression in place this reads
+  // considered=0, skipped=1 - the conversation is invisible forever.)
+  u.session.__events.push({ type: 'turn/start', time: NOW - 1000, data: { turn: 2 } })
+  const secondSummary = await engineU.wakeAllAbnormal({ operator: true })
+  A('T74u the operator wake-all still reaches it once it is stuck',
+    secondSummary.considered >= 1,
+    JSON.stringify({ summary: secondSummary, claimed: [...engineU._recovery.bootRevived] }))
+  engineU.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
