@@ -2921,7 +2921,7 @@ setPlan('zai', 'fiveHour', { percent: 0, resetsAt: new Date(NOW + 3600_000).toIS
     for (const slot of engineP._waiting.values()) { slot.until = Date.now() - 1 }
     planWindows = { zai: { windows: { fiveHour: { percent: 0 } } } }
     goalP = { id: 'goal-p2', revision: 5, phase: 'active', activation: 'disarmed' }
-    await engineP.wakeAllAbnormal()
+    await engineP.wakeAllAbnormal({ operator: true })
     A('T66b a parked conversation released by the wake pass gets its goal re-armed',
       resumedP.length === 1 && resumedP[0].id === 'p-1' && resumedP[0].ref.revision === 5,
       JSON.stringify(resumedP))
@@ -4074,7 +4074,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
 // A commit claimed to gate them and changed only the smoke — so this pins it.
 {
   const prod = installConversationMode(ctx, ctx.logger(), () => CFG, { appendPluginRecord: () => {} })
-  const faces = ['_recovery', '_waiting', '_bootFastLane', '_recoverySweep']
+  const faces = ['_recovery', '_waiting', '_bootFastLane', '_recoverySweep', '_restoreSweep']
   const leaked = faces.filter(name => name in prod)
   A('T74i a production engine carries none of the test-only faces', leaked.length === 0, JSON.stringify(leaked))
   const test = installConversationMode(ctx, ctx.logger(), () => CFG, { test: true })
@@ -4223,7 +4223,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     for (let i = 0; i < 8; i += 1) mkParkedAgent(aMap, 'p-' + i)
     const eng = installConversationMode(mkParkCtx(aMap), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
     for (let i = 0; i < 8; i += 1) eng._waiting.set('p-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
-    const pass = await eng.wakeAllAbnormal()
+    const pass = await eng.wakeAllAbnormal({ operator: true })
     const released = [...aMap.values()].filter(a => a.followed.length > 0).length
     A('T74k the operator wake-all releases at most wakeBatch parked per call', released === 1 && pass.submitted === 1, JSON.stringify({ released, pass }))
     A('T74k the rest stay parked for the next call', eng._waiting.size === 7, String(eng._waiting.size))
@@ -4236,7 +4236,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
     for (let i = 0; i < 5; i += 1) mkParkedAgent(aMap, 'r-' + i)
     const eng = installConversationMode(mkParkCtx(aMap, ['r-0']), { info() {}, warn() {}, error() {} }, () => CFG, { test: true })
     for (let i = 0; i < 5; i += 1) eng._waiting.set('r-' + i, { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
-    const pass = await eng.wakeAllAbnormal()
+    const pass = await eng.wakeAllAbnormal({ operator: true })
     const released = [...aMap.entries()].filter(([id, a]) => a.followed.length > 0).map(([id]) => id)
     A('T74k an archived parked entry does not spend the call\'s slot',
       released.length === 1 && released[0] !== 'r-0' && pass.submitted === 1,
@@ -4455,6 +4455,54 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   await sweepRun
   A('T74o after the lane lands the sweep runs on the shared snapshot', lists === 1 && sweepRan && engineO._recovery.fastLaneDone === true, JSON.stringify({ lists, sweepRan, done: engineO._recovery.fastLaneDone }))
   engineO.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
+// sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
+// fall into the operator-only release block (it keyed on `only === null`), so
+// a parked conversation was nudged and re-parked in the same pass on every
+// automatic tick. The release now needs an explicit `operator: true`.
+{
+  const aMapP2 = new Map()
+  let reads2 = 0
+  const ctxP2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapP2.get(id), list: () => [...aMapP2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'pk-1', createdAt: 9000, title: 'pk-1' }, live: false, persisted: true }], readSession: async (id) => { reads2 += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } } }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { const a = aMapP2.get(id); return { agent: a } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxP2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxP2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const pk = {
+    session: fakeSession('pk-1'),
+    selection: { provider: 'celestia', model: 'backup' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(pk.session, 'log', { get() { return pk.session.__events } })
+  pk.session.__events.push(...turnLog('open'))
+  pk.model = { current: () => ({ ...pk.selection }), select(next) { pk.selection = { ...next } } }
+  pk.followup = (m) => { pk.followed.push(m); Promise.resolve().then(() => pk.session.append('turn/start', { turn: 1 })) }
+  aMapP2.set('pk-1', pk)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineP2 = installConversationMode(ctxP2, ctxP2.logger(), () => CFG, { test: true })
+  // it is parked (plan drained) and the corpus lists it as interrupted
+  engineP2._waiting.set('pk-1', { until: Date.now() + 3600000, deadline: Date.now() + 3600000, since: Date.now(), entry: {} })
+  await engineP2._recoverySweep()
+  A('T74p the automatic sweep leaves a parked conversation parked', engineP2._waiting.has('pk-1') && pk.followed.length === 0, JSON.stringify({ parked: engineP2._waiting.has('pk-1'), followed: pk.followed.length }))
+  // the operator's explicit wake-all still releases it
+  await engineP2.wakeAllAbnormal({ operator: true })
+  A('T74p the operator wake-all releases it', !engineP2._waiting.has('pk-1') && pk.followed.length >= 1, JSON.stringify({ parked: engineP2._waiting.has('pk-1'), followed: pk.followed.length }))
+  engineP2.dispose()
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
@@ -6323,7 +6371,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   await engineV2.handleFailure('parked-112', { code: 'QUOTA', message: 'quota' })
   const parkedFirst = engineV2.inspect().waiting.some(w => w.sessionId === 'parked-112')
   const followedBefore = v2.followed.length
-  const summary = await engineV2.wakeAllAbnormal()
+  const summary = await engineV2.wakeAllAbnormal({ operator: true })
   A('T112 the parked-and-demoted state exists (precondition)',
     parkedFirst === true,
     JSON.stringify(engineV2.inspect().waiting.map(w => w.sessionId)))
