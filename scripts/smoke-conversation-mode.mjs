@@ -4496,6 +4496,62 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   Object.assign(CFG, saved)
 }
 
+
+// T74o-b: the sweep waits for the lane to FINISH, not only for the list to
+// land. T74o parks the cold list, so the read memo alone keeps the sweep off
+// a second list — a reviewer deleted the sweep's wait and T74o stayed green.
+// Here the list returns at once and the LANE is the one parked (inside
+// resolveAgent): only the sweep's own wait can hold it back.
+{
+  const aMapOb = new Map()
+  let readsOb = 0
+  let releaseResolve = null
+  const ctxOb = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapOb.get(id), list: () => [...aMapOb.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => [{ header: { id: 'ob-1', createdAt: 9000, title: 'ob-1' }, live: false, persisted: true }],
+        readSession: async (id) => { readsOb += 1; return { session: { id }, inheritedEventCount: 0, events: turnLog('interrupted') } },
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { await new Promise(r => { releaseResolve = r }); return { agent: aMapOb.get(id) } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxOb, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxOb.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const ob = {
+    session: fakeSession('ob-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(ob.session, 'log', { get() { return ob.session.__events } })
+  ob.session.__events.push(...turnLog('open'))
+  ob.model = { current: () => ({ ...ob.selection }), select(next) { ob.selection = { ...next } } }
+  ob.followup = (m) => { ob.followed.push(m); Promise.resolve().then(() => ob.session.append('turn/start', { turn: 1 })) }
+  aMapOb.set('ob-1', ob)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineOb = installConversationMode(ctxOb, ctxOb.logger(), () => CFG, { test: true })
+  const laneRun = engineOb._bootFastLane()
+  await settle()
+  // the list has landed; the lane is now parked inside resolveAgent
+  let sweepRan = false
+  const sweepRun = engineOb._recoverySweep().then(() => { sweepRan = true })
+  await settle()
+  A('T74o-b the sweep waits while the lane is still materializing', readsOb === 0 && !sweepRan, JSON.stringify({ reads: readsOb, sweepRan }))
+  releaseResolve()
+  await laneRun
+  await sweepRun
+  A('T74o-b once the lane lands the sweep proceeds', sweepRan && engineOb._recovery.fastLaneDone === true, JSON.stringify({ sweepRan, done: engineOb._recovery.fastLaneDone }))
+  engineOb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
 // sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
 // fall into the operator-only release block (it keyed on `only === null`), so
