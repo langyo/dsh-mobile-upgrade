@@ -5062,6 +5062,55 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// ---- T74r-f: wakeConversation itself must stop after its awaits (r18 S2-1)
+// `sendInto` gates nudges, but a retired engine still materialized the session
+// and re-armed a LIVE conversation's goal (`goals.resume`) when the dispose
+// landed inside the resolve await. T74r-b/d/c/e cover the lane and the pass,
+// not this function.
+{
+  const aMapWf = new Map()
+  const resumedWf = []
+  let goalWf = null
+  let releaseWf = null
+  const ctxWf = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapWf.get(id), list: () => [...aMapWf.values()] }
+      if (n === 'goals') return { get: () => goalWf, resume: (agent, ref) => { resumedWf.push(agent.session.id); goalWf = { ...goalWf, activation: 'armed' }; return true } }
+      if (n === 'sessionController') return { resolveAgent: async () => { await new Promise(r => { releaseWf = r }); return { agent: aMapWf.get('wf-1') } } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxWf, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxWf.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const wf = {
+    session: fakeSession('wf-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(wf.session, 'log', { get() { return wf.session.__events } })
+  wf.session.__events.push(...turnLog('open'))
+  // running: the already-running branch is the one that arms the goal
+  wf.status = 'running'
+  wf.model = { current: () => ({ ...wf.selection }), select(next) { wf.selection = { ...next } } }
+  wf.followup = (m) => { wf.followed.push(m) }
+  aMapWf.set('wf-1', wf)
+  goalWf = { id: 'goal-wf', revision: 3, phase: 'active', activation: 'disarmed' }
+  const engineWf = installConversationMode(ctxWf, ctxWf.logger(), () => CFG, { test: true })
+  const reviveRun = engineWf.reviveByIds(['wf-1'], {})
+  await settle()
+  engineWf.dispose()
+  releaseWf?.()
+  const reviveAnswer = await reviveRun.catch(() => null)
+  await settle()
+  A('T74r-f a dispose inside the resolve await stops wakeConversation arming the goal',
+    resumedWf.length === 0 && wf.followed.length === 0,
+    JSON.stringify({ resumed: resumedWf, followed: wf.followed.length, answer: reviveAnswer }))
+  engineWf.dispose()
+}
 // ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
 // sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
 // fall into the operator-only release block (it keyed on `only === null`), so
