@@ -5032,8 +5032,7 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   Object.assign(CFG, saved)
 }
 
-// ---- T74m-b: the lane's in-flight marker is cleared when it settles (r17 S2-1)
-// A stuck cold list used to leave `recovery.laneInFlight` non-null forever,
+// ---- T74m-b: the lane in-flight marker is cleared when it settles (r17 S2-1)
 // which bypassed the walk's 20 s list budget. The lane now clears the marker
 // in a `.then`, so a wedged list only delays one wait instead of wedging the
 // whole process.
