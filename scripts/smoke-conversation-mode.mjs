@@ -5031,6 +5031,38 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// ---- T74m-b: the lane's in-flight marker is cleared when it settles (r17 S2-1)
+// A stuck cold list used to leave `recovery.laneInFlight` non-null forever,
+// which bypassed the walk's 20 s list budget. The lane now clears the marker
+// in a `.then`, so a wedged list only delays one wait instead of wedging the
+// whole process.
+{
+  let releaseM = null
+  let settled = false
+  const aMapMb = new Map()
+  const ctxMb = {
+    get: (n) => {
+      if (n === 'sessionQuery') return { listSessions: async () => { lists = (lists || 0) + 1; return [] } }
+      return undefined
+    },
+    on: () => () => {},
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: () => undefined }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true })
+  const engineMb = installConversationMode(ctxMb, ctxMb.logger(), () => CFG, { test: true })
+  const run = engineMb._bootFastLane()
+  A('T74m-b fixture: the lane is in flight on a cold list', engineMb._recovery.laneInFlight !== null, 'inFlight set')
+  await run
+  await settle()
+  A('T74m-b the in-flight marker clears when the lane settles', engineMb._recovery.laneInFlight === null, 'inFlight=' + (engineMb._recovery.laneInFlight !== null))
+  engineMb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
 // ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
 // sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
 // fall into the operator-only release block (it keyed on `only === null`), so
