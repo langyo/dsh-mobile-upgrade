@@ -4838,6 +4838,87 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// T74s-c: restoreBatch's send-failure claim cleanup (r14 R32). The comment in
+// the source says all three doors drop the claim; only two were driven.
+// T74r-d: a dispose landing in the FIRST resolve stops the loop before the
+// second candidate (r14 N01: T74r-c has a single candidate).
+{
+  const aMapU = new Map()
+  const ctxU = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU.get(id), list: () => [...aMapU.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (const id of ['u-1']) {
+    const a = { session: fakeSession(id), selection: { provider: 'celestia', model: 'backup' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = () => { throw new Error('writer-held') }
+    aMapU.set(id, a)
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineU = installConversationMode(ctxU, ctxU.logger(), () => CFG, { test: true })
+  // a demoted episode, with the lane claim taken
+  await engineU.handleFailure('u-1', { code: 'QUOTA', message: 'plan exhausted' })
+  engineU._recovery.bootRevived.add('u-1')
+  await engineU.restoreNow({ batchSize: 1 })
+  A('T74s-c a restore whose nudge was refused does not keep the lane claim',
+    !engineU._recovery.bootRevived.has('u-1'), JSON.stringify([...engineU._recovery.bootRevived]))
+  engineU.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+{
+  const aMapV2 = new Map()
+  const traceV2 = []
+  let releaseV2 = null
+  const ctxV2 = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapV2.get(id), list: () => [...aMapV2.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => ['v-1', 'v-2'].map((id, i) => ({ header: { id, createdAt: 9000 - i, title: id }, live: false, persisted: true })), readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { traceV2.push('resolve:' + id); if (id === 'v-1') await new Promise(r => { releaseV2 = r }); return { agent: aMapV2.get(id) } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxV2, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxV2.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  for (const id of ['v-1', 'v-2']) {
+    const a = { session: fakeSession(id), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: [], status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+    Object.defineProperty(a.session, 'log', { get() { return a.session.__events } })
+    a.session.__events.push(...turnLog('open'))
+    a.model = { current: () => ({ ...a.selection }), select(next) { a.selection = { ...next } } }
+    a.followup = (m) => { a.followed.push(m) }
+    aMapV2.set(id, a)
+  }
+  const savedV2 = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+  const engineV2 = installConversationMode(ctxV2, ctxV2.logger(), () => CFG, { test: true })
+  const laneRun = engineV2._bootFastLane()
+  await settle()
+  engineV2.dispose()
+  releaseV2?.()
+  await laneRun.catch(() => {})
+  await settle()
+  A('T74r-d a dispose inside the first resolve stops the second from being resolved',
+    traceV2.filter(t => t === 'resolve:v-2').length === 0,
+    JSON.stringify(traceV2))
+  for (const key of Object.keys(CFG)) if (!(key in savedV2)) delete CFG[key]
+  Object.assign(CFG, savedV2)
+}
 // ---- T74p: the AUTOMATIC sweep never releases parked conversations (r10 S1)
 // sweepStep's wake pass calls wakeAllAbnormal() with no options; that used to
 // fall into the operator-only release block (it keyed on `only === null`), so
