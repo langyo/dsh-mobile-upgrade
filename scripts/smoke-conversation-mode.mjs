@@ -4115,6 +4115,15 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   const leaked = faces.filter(name => name in prod)
   A('T74i a production engine carries none of the test-only faces', leaked.length === 0, JSON.stringify(leaked))
   const test = installConversationMode(ctx, ctx.logger(), () => CFG, { test: true })
+  {
+    // dispose both: a live engine left on the shared listener bus leaks into
+    // later fixtures (T162 went red when these were left running)
+    const off = installConversationMode(ctx, ctx.logger(), () => ({ ...CFG, conversationModeBootFastLane: false }))
+    const on = installConversationMode(ctx, ctx.logger(), () => ({ ...CFG, conversationModeBootFastLane: true }))
+    A('T74i inspect reports whether the boot lane is on', off.inspect().bootFastLane === false && on.inspect().bootFastLane === true, 'bootFastLane surfaced')
+    off.dispose()
+    on.dispose()
+  }
   A('T74i a test install still gets them', faces.every(name => typeof test[name] === 'object' || typeof test[name] === 'function'), JSON.stringify(faces.map(n => typeof test[n])))
   prod.dispose()
   test.dispose()
