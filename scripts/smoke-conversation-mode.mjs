@@ -3072,31 +3072,38 @@ A('T66 the manual batch caps itself at the configured batch size',
   reqT.on_error?.(new Error('socket hang up'))
   const parsedT = resT.body === null ? null : JSON.parse(resT.body)
   A('T67b a torn request is answered, not left hanging', resT.code === 200 && parsedT?.ok === false && parsedT?.reason === 'request-error', JSON.stringify(parsedT))
-  // The same idempotent reply guards the OTHER two routes; a torn request on
-  // them must not take the host down either (r10 G2/G3). Each block is cut
-  // out and driven with the aborted-then-error sequence.
-  const routeSpecs = [
-    ['POST', '/conversation-mode/wake-all', { async wakeAllAbnormal() { return { submitted: 0 } } }],
-    ['GET', '/conversation-mode/models', { async listModels() { return [] } }],
-  ]
-  for (const [method, route, engineFace] of routeSpecs) {
-    const marker = `if (req.method === '${method}' && route === '${route}') {`
+  // The other two routes never read a body, so they cannot be torn mid-body
+  // and cannot double-reply; their idempotent guards are defence in depth.
+  // What CAN be pinned is that all three replies carry the guard — a route
+  // added later without it would be the next torn-request crash.
+  {
+    const guards = hostSrcR.match(/if \(res\.headersSent \|\| res\.writableEnded\) return/g) ?? []
+    // a reply whose body opens with the guard (the idempotent shape); other
+    // `const reply` helpers in the host belong to other plugins' blocks
+    const guarded = hostSrcR.match(/const reply = \(payload\) => \{\s*if \(res\.headersSent \|\| res\.writableEnded\) return/g) ?? []
+    A('T67b every route reply is idempotent', guarded.length === 3 && guards.length === 3, JSON.stringify({ guarded: guarded.length, guards: guards.length }))
+  }
+  // ...and the ONE caller that may release parked conversations passes the
+  // flag: a route that drops it makes the operator's button silently stop
+  // releasing (a reviewer reverted it and the whole suite stayed green).
+  {
+    const marker = "if (req.method === 'POST' && route === '/conversation-mode/wake-all') {"
     const at = hostSrcR.indexOf(marker)
-    if (at < 0) { A(`T67b ${route} block located`, false, 'not found'); continue }
+    A('T67b the wake-all block is located', at > 0, String(at))
     const open = hostSrcR.indexOf('{', at)
     let depth = 0, end = -1
     for (let i = open; i < hostSrcR.length; i += 1) {
       if (hostSrcR[i] === '{') depth += 1
       else if (hostSrcR[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
     }
-    const blockR = hostSrcR.slice(at, end + 1)
-    // wake-all awaits at the block's top level, so the runner must be async
+    const blockW = hostSrcR.slice(at, end + 1)
+    const seenW = []
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
-    const runR = new AsyncFunction('req', 'res', 'engine', 'route', blockR)
+    const runW = new AsyncFunction('req', 'res', 'engine', 'route', blockW)
     const reqW = makeReq(), resW = makeRes()
-    let threwW = null
-    try { void runR(reqW, resW, engineFace, route).catch(() => {}); reqW.on_aborted?.(); reqW.on_error?.(new Error('socket hang up')) } catch (error) { threwW = String(error) }
-    A(`T67b ${route} answers a torn request once and never throws`, threwW === null, JSON.stringify({ threwW, code: resW.code }))
+    await runW(reqW, resW, { async wakeAllAbnormal(options) { seenW.push(options); return { submitted: 0 } } }, '/conversation-mode/wake-all')
+    A('T67b the wake-all route passes operator:true so it can release parked conversations',
+      seenW.length === 1 && seenW[0]?.operator === true, JSON.stringify(seenW))
   }
 
   // The real sequence on a torn request is aborted THEN error (Node's order).
@@ -4558,6 +4565,57 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   await sweepRun
   A('T74o-b once the lane lands the sweep proceeds', sweepRan && engineOb._recovery.fastLaneDone === true, JSON.stringify({ sweepRan, done: engineOb._recovery.fastLaneDone }))
   engineOb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// ---- T74r-b: a lane disposed mid-list must not act when the list lands (r10 S1)
+// The lane checked `superseded` only at entry. A settings re-install disposes
+// the old engine while its cold list is pending; the retired lane then went on
+// to resolve, select and nudge live sessions — one lane member deeper than the
+// surviving engine would have gone (a reviewer probe).
+{
+  const aMapRb = new Map()
+  let releaseListRb = null
+  const traceRb = []
+  const ctxRb = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapRb.get(id), list: () => [...aMapRb.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return {
+        listSessions: async () => { await new Promise(r => { releaseListRb = r }); return [{ header: { id: 'rb-1', createdAt: 9000, title: 'rb-1' }, live: false, persisted: true }] },
+        readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }),
+      }
+      if (n === 'sessionController') return { resolveAgent: async (id) => { traceRb.push('resolve'); return { agent: aMapRb.get(id) } } }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxRb, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxRb.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const rb = {
+    session: fakeSession('rb-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(rb.session, 'log', { get() { return rb.session.__events } })
+  rb.session.__events.push(...turnLog('open'))
+  rb.model = { current: () => ({ ...rb.selection }), select(next) { traceRb.push('select'); rb.selection = { ...next } } }
+  rb.followup = (m) => { traceRb.push('followup'); rb.followed.push(m) }
+  aMapRb.set('rb-1', rb)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineRb = installConversationMode(ctxRb, ctxRb.logger(), () => CFG, { test: true })
+  const laneRun = engineRb._bootFastLane()
+  await settle()
+  // the settings re-install retires this engine while the cold list is pending
+  engineRb.dispose()
+  releaseListRb()
+  await laneRun
+  A('T74r-b a lane disposed mid-list does not resolve or touch any conversation', traceRb.length === 0 && rb.followed.length === 0 && engineRb._recovery.bootRevived.size === 0, JSON.stringify({ trace: traceRb, followed: rb.followed.length, claimed: [...engineRb._recovery.bootRevived] }))
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
