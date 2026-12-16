@@ -10207,6 +10207,88 @@ header[data-window-drag] [class*=_headerActions], header[data-window-drag] [clas
    A('T162 dispose() removes the goal activation listener', before - after === 1, before + '->' + after)
  }
 
+
+// ---- T74u: a served conversation is skipped WITHOUT a claim (r18 S1) ------
+// The boot pass finds a pre-restart-active conversation whose demoted
+// episode is already open: there is nothing to do, so it is skipped. That
+// branch used to record a `bootRevived` claim anyway. Base read that claim as
+// "not boot-active" only; this PR turned it into an unconditional early skip
+// placed BEFORE `bootActive` is computed, so the claim had no clearing path at
+// all: the three send-failure releases all require an attempt that never
+// happens, and no `turn/end` ever arrives because no turn was opened. The
+// conversation then became invisible to BOTH the automatic tick and the
+// operator's explicit wake-all - a metered backup session silently dead until
+// the plan reset or the process restarted again (reviewer probe, head vs base
+// differential).
+//
+// The regression is "a claim that nothing can clear", so the assertion is on
+// the claim, not only on the skip.
+{
+  const aMapU = new Map()
+  const ctxU = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapU.get(id), list: () => [...aMapU.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } }) }
+      if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 'u-1', createdAt: 9000, title: 'u-1' }, live: false, persisted: true }], readSession: async () => ({ session: { id: 'u-1' }, inheritedEventCount: 0, events: [] }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapU.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxU, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxU.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const u = {
+    session: fakeSession('u-1'),
+    selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+    selected: [], followed: [], status: 'idle',
+    inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+  }
+  Object.defineProperty(u.session, 'log', { get() { return u.session.__events } })
+  // Pre-restart activity: a demoted episode that is still open, with a clean
+  // turn/end a minute before boot. The conversation therefore reads as
+  // boot-active (it was live across the restart) AND already demoted.
+  u.session.__events.push(
+    { type: 'turn/start', time: NOW - 60000, data: { turn: 1 } },
+    demotionEvent({ provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, { provider: 'celestia', model: 'backup' }),
+    { type: 'turn/end', time: NOW - 59000, data: { turn: 1, reason: { kind: 'completed' } } },
+  )
+  // It is on the backup route now, which is what `stateOf().demoted` reports.
+  u.selection = { provider: 'celestia', model: 'backup' }
+  u.model = { current: () => ({ ...u.selection }), select(next) { u.selection = { ...next } } }
+  u.followup = (m) => { u.followed.push(m) }
+  aMapU.set('u-1', u)
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 4, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  const engineU = installConversationMode(ctxU, ctxU.logger(), () => CFG, { test: true })
+  // Seed the demoted episode the way the engine does: read the log.
+  await engineU._restoreSweep()
+  A('T74u fixture: the conversation is demoted with its episode open',
+    engineU.inspect().demoted.some(d => d.sessionId === 'u-1'),
+    JSON.stringify(engineU.inspect().demoted))
+  const first = await engineU.wakeAllAbnormal()
+  A('T74u a served conversation is not nudged a second time',
+    u.followed.length === 0,
+    JSON.stringify({ followed: u.followed.length, summary: first }))
+  // THE REGRESSION: the skip must not leave a claim nothing can clear.
+  A('T74u and the skip leaves no bootRevived claim behind',
+    !engineU._recovery.bootRevived.has('u-1'),
+    JSON.stringify([...engineU._recovery.bootRevived]))
+  // Now it is genuinely stuck (an open turn that never ended) and the
+  // operator asks for everything: the pass must CONSIDER it, not skip it at
+  // the served-conversation branch. (With the regression in place this reads
+  // considered=0, skipped=1 - the conversation is invisible forever.)
+  u.session.__events.push({ type: 'turn/start', time: NOW - 1000, data: { turn: 2 } })
+  const secondSummary = await engineU.wakeAllAbnormal({ operator: true })
+  A('T74u the operator wake-all still reaches it once it is stuck',
+    secondSummary.considered >= 1,
+    JSON.stringify({ summary: secondSummary, claimed: [...engineU._recovery.bootRevived] }))
+  engineU.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
 for (const dispose of disposers) { try { dispose() } catch { /* best effort */ } }
 Date.now = realDateNow
 
