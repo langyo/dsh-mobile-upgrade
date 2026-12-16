@@ -888,7 +888,7 @@ A('T11b a malformed schedule list is dropped, not fatal',
   }))
   const at = probe.inspect().laneAt(12 * 60).join(',')
   probe.dispose()
-  A('T11b a bad line does not void its good siblings (the lane is still chosen)', at === 'good/lane', at)
+  A('T11b a bad line does not void its good siblings (the lane is still chosen)', at === 'good/lane,plain/lane', at)
 }
 A('T11b a minute past 59 is rejected, not rolled over',
   (() => {
@@ -909,6 +909,39 @@ A('T11b a bad window line only drops itself, never its siblings',
     return seen.profiles.length === 1 && seen.profiles[0].windows.length === 1
       && seen.profiles[0].windows[0] === '09:00-18:00'
   })())
+
+// ---- T11c: a short schedule still falls through to the all-day tail (r13 S1)
+// The all-day lane is three members; the peak schedule names one. laneFor used
+// to return the schedule's list AS the whole chain, so demote() walked off the
+// end and parked with "backup models exhausted" while two all-day backups were
+// still available — exactly when the peak needed them.
+{
+  const probeC = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/deepseek-v4.1-flash-1017\ndeepseek-official/deepseek-flash',
+    conversationModeBuckets: 'zai:fiveHour',
+    conversationModeProfiles: JSON.stringify([
+      { name: 'peak', windows: ['00:00-23:59'], lane: 'bytedance/doubao-pro\ncelectia/backup' },
+    ]),
+  }))
+  const chain = probeC.inspect().laneAt(12 * 60)
+  probeC.dispose()
+  A('T11c a short schedule inherits the all-day tail instead of truncating the chain',
+    chain.length === 5
+      && chain[0] === 'bytedance/doubao-pro' && chain[1] === 'celectia/backup'
+      && chain[2] === 'zai-coding-cn/glm-5.3-flash' && chain[3] === 'celestia/deepseek-v4.1-flash-1017' && chain[4] === 'deepseek-official/deepseek-flash',
+    JSON.stringify(chain))
+  // a schedule that repeats an all-day member does not duplicate it
+  const probeD = installConversationMode(ctx, ctx.logger(), () => ({
+    conversationModeEnabled: true,
+    conversationModeLane: 'a/one\nb/two',
+    conversationModeProfiles: JSON.stringify([{ name: 'peak', windows: ['00:00-23:59'], lane: 'b/two\nc/three' }]),
+  }))
+  const chainD = probeD.inspect().laneAt(12 * 60)
+  probeD.dispose()
+  A('T11c a schedule member is not duplicated from the all-day tail',
+    chainD.join(',') === 'b/two,c/three,a/one', JSON.stringify(chainD))
+}
 A('T11b a wrapping window really matches on both sides of midnight',
   (() => {
     // The old probe only checked that the window PARSED. Flipping the wrap
@@ -923,7 +956,9 @@ A('T11b a wrapping window really matches on both sides of midnight',
       ]),
     }))
     const at = (h, m) => probe.inspect().laneAt(h * 60 + m).join(',')
-    const inside = at(23, 30) === 'night/lane' && at(3, 0) === 'night/lane'
+    // A schedule's lanes are the HEAD of the chain: the all-day lane follows as
+    // the fallback a shorter schedule never mentioned (r13 S1).
+    const inside = at(23, 30) === 'night/lane,plain/lane' && at(3, 0) === 'night/lane,plain/lane'
     const outside = at(21, 59) === 'plain/lane' && at(6, 0) === 'plain/lane'
     probe.dispose()
     return inside && outside
@@ -4709,7 +4744,97 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   await engineSb._wakeTick()
   A('T74s-b a release the agent refused does not keep the lane claim',
     !engineSb._recovery.bootRevived.has('sb-1'), JSON.stringify([...engineSb._recovery.bootRevived]))
-  engineSb.dispose()
+  // the OTHER two send-failure paths drop it too: restoreBatch and the
+  // operator's parked release (same shape, different door).
+  {
+    const aMapSc = new Map()
+    const ctxSc = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapSc.get(id), list: () => [...aMapSc.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxSc, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxSc.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const sc = {
+      session: fakeSession('sc-1'),
+      selection: { provider: 'celestia', model: 'backup' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(sc.session, 'log', { get() { return sc.session.__events } })
+    sc.model = { current: () => ({ ...sc.selection }), select(next) { sc.selection = { ...next } } }
+    sc.followup = () => { throw new Error('writer-held') }
+    aMapSc.set('sc-1', sc)
+    const saved = { ...CFG }
+    Object.assign(CFG, { conversationModeBootFastLane: false, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720 })
+    const engineSc = installConversationMode(ctxSc, ctxSc.logger(), () => CFG, { test: true })
+    // operator release of an already-demoted parked conversation
+    engineSc._waiting.set('sc-1', { until: Date.now() - 1, deadline: Date.now() + 3600000, since: Date.now(), entry: { demoted: true } })
+    engineSc._recovery.bootRevived.add('sc-1')
+    await engineSc.wakeAllAbnormal({ operator: true })
+    A('T74s-b an operator release the agent refused does not keep the lane claim',
+      !engineSc._recovery.bootRevived.has('sc-1'), JSON.stringify([...engineSc._recovery.bootRevived]))
+    engineSc.dispose()
+    for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+    Object.assign(CFG, saved)
+  }  engineSb.dispose()
+  for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
+  Object.assign(CFG, saved)
+}
+
+// T74r-c: dispose landing in the RESOLVE or PLAN-STATE window must also stop
+// the engine (r13 S1: T74r-b only sealed the cold-list window).
+{
+  const mkTrap = (trapB) => {
+    const aMapT = new Map()
+    const traceT = []
+    let releaseT = null
+    const ctxT = {
+      get: (n) => {
+        if (n === 'agents') return { get: id => aMapT.get(id), list: () => [...aMapT.values()] }
+        if (n === 'costMeter') return { getLocalState: async () => { if (trapB) await new Promise(r => { releaseT = r }); return { codingPlans: { zai: { windows: { fiveHour: { percent: 100 } } } } } } }
+        if (n === 'sessionQuery') return { listSessions: async () => [{ header: { id: 't-1', createdAt: 9000, title: 't-1' }, live: false, persisted: true }], readSession: async (id) => ({ session: { id }, inheritedEventCount: 0, events: [] }) }
+        if (n === 'sessionController') return { resolveAgent: async (id) => { if (!trapB) await new Promise(r => { releaseT = r }); traceT.push('resolve'); return { agent: aMapT.get(id) } } }
+        if (n === 'workspaceRegistry') return { archivedSessionIds: [] }
+        return undefined
+      },
+      on: (k, fn) => { on(ctxT, k, fn); return () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+      inject: (_d, fn) => fn({ get: ctxT.get }),
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+    }
+    const t1 = {
+      session: fakeSession('t-1'),
+      selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' },
+      selected: [], followed: [], status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() { return true } },
+    }
+    Object.defineProperty(t1.session, 'log', { get() { return t1.session.__events } })
+    t1.session.__events.push(...turnLog('open'))
+    t1.model = { current: () => ({ ...t1.selection }), select(next) { traceT.push('select'); t1.selection = { ...next } } }
+    t1.followup = (m) => { traceT.push('followup'); t1.followed.push(m) }
+    aMapT.set('t-1', t1)
+    return { ctxT, traceT, getRelease: () => releaseT, agent: t1 }
+  }
+  const saved = { ...CFG }
+  Object.assign(CFG, { conversationModeBootFastLane: true, conversationModeWakeBatch: 1, conversationModeReviveWindowMin: 720, conversationModeLane: 'zai-coding-cn/glm-5.3-flash\ncelestia/backup' })
+  for (const [label, trapB] of [['resolve', false], ['plan-state', true]]) {
+    const { ctxT, traceT, getRelease, agent } = mkTrap(trapB)
+    const engineT = installConversationMode(ctxT, ctxT.logger(), () => CFG, { test: true })
+    const laneRun = trapB ? engineT.wakeAllAbnormal({ operator: true }) : engineT._bootFastLane()
+    await settle()
+    engineT.dispose()
+    getRelease()?.()
+    await laneRun.catch(() => {})
+    await settle()
+    A(`T74r-c a dispose inside the ${label} window stops the engine`,
+      !traceT.includes('select') && !traceT.includes('followup') && agent.followed.length === 0 && engineT._recovery.bootRevived.size === 0,
+      JSON.stringify({ trace: traceT, followed: agent.followed.length }))
+  }
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
