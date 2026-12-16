@@ -4543,6 +4543,40 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   for (const key of Object.keys(CFG)) if (!(key in saved)) delete CFG[key]
   Object.assign(CFG, saved)
 }
+
+// T74q: a manual revive of an ARCHIVED conversation is refused, not un-archived
+// (base guard, never pinned: a reviewer mutation made reviveByIds un-archive
+// and nudge an archived conversation when the Host exposes an unarchive face).
+{
+  const aMapQ = new Map()
+  let unarchived = 0
+  const followedQ = []
+  const ctxQ = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapQ.get(id), list: () => [...aMapQ.values()] }
+      if (n === 'costMeter') return { getLocalState: async () => ({ codingPlans: { zai: { windows: { fiveHour: { percent: 0 } } } } }) }
+      if (n === 'sessionController') return { resolveAgent: async (id) => ({ agent: aMapQ.get(id) }) }
+      if (n === 'workspaceRegistry') return { archivedSessionIds: ['arch-q'], unarchiveSession: async () => { unarchived += 1; return true } }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxQ, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxQ.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const q = { session: fakeSession('arch-q'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: followedQ, status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+  Object.defineProperty(q.session, 'log', { get() { return q.session.__events } })
+  q.session.__events.push(...turnLog('open'))
+  q.model = { current: () => ({ ...q.selection }), select(next) { q.selection = { ...next } } }
+  q.followup = (m) => { followedQ.push(m) }
+  aMapQ.set('arch-q', q)
+  const engineQ = installConversationMode(ctxQ, ctxQ.logger(), () => CFG)
+  const revived = await engineQ.reviveByIds(['arch-q'], {})
+  A('T74q a manual revive of an archived conversation is refused and does not un-archive it',
+    revived.results[0].ok === false && revived.results[0].archived === true && followedQ.length === 0,
+    JSON.stringify({ result: revived.results[0], followed: followedQ.length }))
+  engineQ.dispose()
+}
 // ---- T79..T82: the review-round fixes --------------------------------------
 //
 // T79: the component check must ACCEPT a forwarded component — behaviorally,
@@ -7983,6 +8017,35 @@ A('T67 the restore route answers engine-unavailable instead of throwing',
   engineF.dispose()
   sessionQueryFace = undefined
   sessionControllerFace = undefined
+}
+
+// T150g: a brief whose session the Host REFUSES to resolve must not be
+// reported as delivered (base guard, never pinned — a reviewer mutation
+// turned a refused brief into ok:true plus a real message).
+{
+  const aMapG = new Map()
+  const followedG = []
+  const ctxG = {
+    get: (n) => {
+      if (n === 'agents') return { get: id => aMapG.get(id), list: () => [...aMapG.values()] }
+      if (n === 'sessionController') return { resolveAgent: async () => ({ error: 'not-attached' }) }
+      return undefined
+    },
+    on: (k, fn) => { on(ctxG, k, fn); return () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    inject: (_d, fn) => fn({ get: ctxG.get }),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+  }
+  const g = { session: fakeSession('g-refused'), selection: { provider: 'zai-coding-cn', model: 'glm-5.3-flash' }, selected: [], followed: followedG, status: 'idle', inbox: { nextTurn: [], nextStep: [], remove() { return true } } }
+  g.model = { current: () => ({ ...g.selection }), select(next) { g.selection = { ...next } } }
+  g.followup = (m) => { followedG.push(m) }
+  aMapG.set('g-refused', g)
+  const engineG = installConversationMode(ctxG, ctxG.logger(), () => CFG)
+  const refused = await engineG.injectBrief('g-refused', 'do X')
+  A('T150g a brief the Host refused to resolve is not reported as delivered',
+    refused.ok === false && refused.reason === 'resolve-refused' && followedG.length === 0,
+    JSON.stringify({ refused, followed: followedG.length }))
+  engineG.dispose()
 }
 
 // T150b: ROUTE EXISTENCE. T150 exercises the engine methods directly, so a
