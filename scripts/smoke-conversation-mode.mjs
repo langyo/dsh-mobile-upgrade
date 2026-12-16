@@ -3050,9 +3050,19 @@ A('T66 the manual batch caps itself at the configured batch size',
   const engineL = { setManualRun(o) { seen3.push(['setManualRun', o]) }, async restoreNow() { seen3.push(['restoreNow']); return { ok: true, restored: 9 } } }
   const reqL = makeReq(), resL = makeRes()
   run(reqL, resL, engineL, '/conversation-mode/restore-batch')
-  reqL.data(JSON.stringify({ batchSize: 1 }).padEnd(5000, ' '))
+  // the host hands Buffers; a CJK body is 3 bytes per character, so 2000 of
+  // them are 6000 bytes but only 2000 code units (r10 S3-2)
+  reqL.data(Buffer.from(JSON.stringify({ batchSize: 1, note: '中'.repeat(2000) }), 'utf8'))
   await reqL.end()
   const parsedL = resL.body === null ? null : JSON.parse(resL.body)
+  // and the cap is in bytes, not code units: a shorter-but-CJK body is refused too
+  const reqC = makeReq(), resC = makeRes()
+  run(reqC, resC, engineL, '/conversation-mode/restore-batch')
+  reqC.data(Buffer.from(JSON.stringify({ batchSize: 1, note: '中'.repeat(1500) }), 'utf8'))
+  await reqC.end()
+  const parsedC = resC.body === null ? null : JSON.parse(resC.body)
+  A('T67b a CJK body over the byte cap is refused (the cap counts bytes, not characters)',
+    parsedC?.ok === false && parsedC?.reason === 'body-too-long', JSON.stringify({ code: resC.code, parsedC }))
   A('T67b an over-long body is refused and never reaches the engine',
     resL.code === 200 && parsedL?.ok === false && parsedL?.reason === 'body-too-long' && seen3.length === 0,
     JSON.stringify({ code: resL.code, parsedL, seen3 }))
@@ -3062,6 +3072,33 @@ A('T66 the manual batch caps itself at the configured batch size',
   reqT.on_error?.(new Error('socket hang up'))
   const parsedT = resT.body === null ? null : JSON.parse(resT.body)
   A('T67b a torn request is answered, not left hanging', resT.code === 200 && parsedT?.ok === false && parsedT?.reason === 'request-error', JSON.stringify(parsedT))
+  // The same idempotent reply guards the OTHER two routes; a torn request on
+  // them must not take the host down either (r10 G2/G3). Each block is cut
+  // out and driven with the aborted-then-error sequence.
+  const routeSpecs = [
+    ['POST', '/conversation-mode/wake-all', { async wakeAllAbnormal() { return { submitted: 0 } } }],
+    ['GET', '/conversation-mode/models', { async listModels() { return [] } }],
+  ]
+  for (const [method, route, engineFace] of routeSpecs) {
+    const marker = `if (req.method === '${method}' && route === '${route}') {`
+    const at = hostSrcR.indexOf(marker)
+    if (at < 0) { A(`T67b ${route} block located`, false, 'not found'); continue }
+    const open = hostSrcR.indexOf('{', at)
+    let depth = 0, end = -1
+    for (let i = open; i < hostSrcR.length; i += 1) {
+      if (hostSrcR[i] === '{') depth += 1
+      else if (hostSrcR[i] === '}') { depth -= 1; if (depth === 0) { end = i; break } }
+    }
+    const blockR = hostSrcR.slice(at, end + 1)
+    // wake-all awaits at the block's top level, so the runner must be async
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+    const runR = new AsyncFunction('req', 'res', 'engine', 'route', blockR)
+    const reqW = makeReq(), resW = makeRes()
+    let threwW = null
+    try { void runR(reqW, resW, engineFace, route).catch(() => {}); reqW.on_aborted?.(); reqW.on_error?.(new Error('socket hang up')) } catch (error) { threwW = String(error) }
+    A(`T67b ${route} answers a torn request once and never throws`, threwW === null, JSON.stringify({ threwW, code: resW.code }))
+  }
+
   // The real sequence on a torn request is aborted THEN error (Node's order).
   // Both fire reply(); the second must be a no-op, or writeHead throws inside
   // the EventEmitter callback — outside the route's try — and the host's
